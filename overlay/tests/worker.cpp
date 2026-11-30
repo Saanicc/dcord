@@ -539,6 +539,11 @@ int main(){
         // Idle watchdog forces closure and returns focus, even if already hidden.
         request.mode=Mode::Widget; // Input mode returns before the UI/watchdog path.
         enabled=true;widgets_created=1;root_found=1;
+        // A pad timestamp newer than update's clock read is fresh input, not an unsigned wrap.
+        b.set_capture(true);oui::app::shown=true;
+        assert(capture.load()&&holding.load());
+        last_input_ms=now_ms()+60000;update_hook(nullptr);
+        assert(capture.load()&&holding.load()&&oui::app::shown);
         for(bool shown:{true,false})for(bool recording:{false,true}){
             b.set_capture(true);oui::app::shown=shown;
             b.set_recording(recording); // forced close must cancel even an active recorder
