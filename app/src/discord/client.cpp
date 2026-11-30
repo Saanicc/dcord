@@ -1047,6 +1047,7 @@ bool Client::take(Snapshot &out)
 
 void Client::publish()
 {
+    snapshot_.account = account_;
     snapshot_.now_ms = now_ms();
     ++version_;
 }
@@ -1362,6 +1363,47 @@ void Client::poll_state()
         return;
     }
     const std::string s = text(state, "state");
+    const Connection before = snapshot_.connection;
+    // Unlike transient login states, this survives a suspended UI or a whole
+    // account round-trip back to the same Discord user between state polls.
+    const bool has_session = state.contains("session") && state["session"].is_number_unsigned();
+    const std::uint64_t session = has_session ? state["session"].get<std::uint64_t>() : 0;
+    const bool session_changed = has_session && (!core_session_known_ || session != core_session_);
+    if (has_session)
+    {
+        core_session_ = session;
+        core_session_known_ = true;
+    }
+    // Signed in before, signing in now: another console user's turn, or signed out. The
+    // last account's servers, chats and DMs go.
+    const bool signing_in = s == "login" || s == "scanned" || s == "browser";
+    if (session_changed || (before == Connection::ready && (signing_in || s == "starting")) ||
+        (before == Connection::reconnecting && signing_in))
+    {
+        snapshot_ = Snapshot{};
+        events_next_ = -1;
+        chat_version_ = -1;
+        prefetched_ = false;
+        last_chat_ms_ = last_mentions_ms_ = 0;
+        last_voice_ms_ = 0;
+        been_ready_ = false;
+        open_ = Request{};
+        ++account_;
+        // Requests queued under the previous account must not run as the next one.
+        std::erase_if(queue_, [](const Request &r) {
+            using K = Request::Kind;
+            switch (r.kind)
+            {
+            case K::open_channel: case K::load_older: case K::send: case K::react: case K::open_dm:
+            case K::prefetch: case K::edit: case K::remove: case K::voice_join: case K::voice_call:
+            case K::voice_answer: case K::voice_decline: case K::voice_broadcast: case K::sign_out:
+                return true;
+            default:
+                return false; // console-side work (headset, prefs, updates, quit) stays
+            }
+        });
+    }
+    snapshot_.reinstall_needed = flag(state, "reinstall_needed", false);
     if (s == "stopped") // Discord ended the session for good: say why, not a spinner
     {
         snapshot_.connection = Connection::starting;
@@ -1371,7 +1413,6 @@ void Client::poll_state()
         publish();
         return;
     }
-    const Connection before = snapshot_.connection;
     if (signing_out_ && s != "login" && s != "scanned" && s != "browser")
     {
         // The old core still ending its calls; the new one not at the QR yet.
@@ -1383,21 +1424,6 @@ void Client::poll_state()
     }
     signing_out_ = false;
     snapshot_.waiting_title.clear();
-    // Signed in before, signing in now: another console user's turn, or signed out. The
-    // last account's servers, chats and DMs go.
-    const bool signing_in = s == "login" || s == "scanned" || s == "browser";
-    if ((before == Connection::ready && (signing_in || s == "starting")) ||
-        (before == Connection::reconnecting && signing_in))
-    {
-        snapshot_ = Snapshot{};
-        events_next_ = -1;
-        chat_version_ = -1;
-        prefetched_ = false;
-        last_voice_ms_ = 0;
-        been_ready_ = false;
-        open_ = Request{};
-        ++account_;
-    }
     if (s == "ready")
         snapshot_.connection = Connection::ready;
     else if (s == "login" || s == "scanned" || s == "browser")
@@ -1419,12 +1445,15 @@ void Client::poll_state()
     snapshot_.status_message.clear();
     snapshot_.reconnect_attempt = clamp_num(num(state, "attempt", 0.0), 0);
     if (snapshot_.connection == Connection::ready)
+    {
+        if (!been_ready_)
+            last_chat_ms_ = last_mentions_ms_ = 0; // first ready for this account
         been_ready_ = true;
+    }
     const bool was_ready = ready_;
     ready_ = snapshot_.connection == Connection::ready;
     if (ready_ && !was_ready)
     {
-        last_chat_ms_ = last_mentions_ms_ = 0; // fetch everything now
         chat_version_ = -1;
     }
     publish();
@@ -1501,14 +1530,18 @@ void Client::poll_chat()
     publish();
 }
 
-// GET /api/voice. A core without the route (or not answering) is idle.
+// GET /api/voice. Keep the last observation until the core answers successfully.
 void Client::poll_voice()
 {
     const Reply reply = http(port_, "GET", "/api/voice");
     last_voice_ms_ = now_ms();
-    const json v = reply.status == 200 ? json::parse(reply.body, nullptr, false) : json::object();
+    if (reply.status != 200)
+        return;
+    const json v = json::parse(reply.body, nullptr, false);
+    if (!v.is_object() || !v.contains("state") || !v["state"].is_string())
+        return;
     std::lock_guard<std::mutex> lock(mutex_);
-    voice_known_ |= reply.status == 200;
+    voice_known_ = true;
     Voice &voice = snapshot_.voice;
     voice = Voice{};
     if (v.is_object())
@@ -2205,6 +2238,7 @@ void Client::handle(const Request &request)
         }
         const bool reinstall = snapshot_.reinstall_needed;
         snapshot_ = Snapshot{};
+        ++account_;
         snapshot_.reinstall_needed = reinstall;
         snapshot_.waiting_title = "Signing out…";
         snapshot_.status_message = "Back to the QR code in a moment.";

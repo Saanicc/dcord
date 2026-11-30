@@ -69,10 +69,11 @@ struct ImeApi
     int (*init)(const ImeDialogParam *, void *) = nullptr;
     int (*status)() = nullptr; // 1: running, 2: finished
     int (*result)(ImeDialogResult *) = nullptr;
+    void (*abort)() = nullptr;
     int (*term)() = nullptr;
     bool ok() const
     {
-        return common_init && init && status && result && term;
+        return common_init && init && status && result && abort && term;
     }
 };
 
@@ -95,10 +96,11 @@ const ImeApi &ime_api()
     resolve(ime, "libSceImeDialog.sprx", "sceImeDialogInit", a.init);
     resolve(ime, "libSceImeDialog.sprx", "sceImeDialogGetStatus", a.status);
     resolve(ime, "libSceImeDialog.sprx", "sceImeDialogGetResult", a.result);
+    resolve(ime, "libSceImeDialog.sprx", "sceImeDialogAbort", a.abort);
     resolve(ime, "libSceImeDialog.sprx", "sceImeDialogTerm", a.term);
-    hui::sys::log("[IME] sysmodule=0x%08x common=0x%x ime=0x%x found=%d%d%d%d%d", static_cast<unsigned>(sys_rc),
+    hui::sys::log("[IME] sysmodule=0x%08x common=0x%x ime=0x%x found=%d%d%d%d%d%d", static_cast<unsigned>(sys_rc),
                   static_cast<unsigned>(common), static_cast<unsigned>(ime), !!a.common_init, !!a.init, !!a.status,
-                  !!a.result, !!a.term);
+                  !!a.result, !!a.abort, !!a.term);
     if (a.ok())
     {
         const int rc = a.common_init();
@@ -195,6 +197,23 @@ bool Ime::open(int user_id, const std::string &title, const std::string &initial
     if (rc < 0)
         return false;
     state_ = State::open;
+    return true;
+}
+
+bool Ime::close()
+{
+    if (state_ == State::open)
+    {
+        const ImeApi &api = ime_api();
+        if (api.status() == 1)
+            api.abort();
+        // Abort may finish asynchronously. Keep ownership until termination succeeds.
+        if (api.status() != 2 || api.term() < 0)
+            return false;
+    }
+    state_ = State::idle;
+    text_.clear();
+    buffer_[0] = title_[0] = 0;
     return true;
 }
 

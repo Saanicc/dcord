@@ -85,6 +85,8 @@ struct ArtSet
     // ponytail: rides on ArtSet as the screens' one platform-services handle.
     std::function<bool(const std::string &title)> keyboard_open;
     std::function<int(std::string &out)> keyboard_poll;
+    // Abort and discard native input; true only after the dialog is terminated.
+    std::function<bool()> keyboard_close;
 };
 
 struct Context

@@ -434,6 +434,9 @@ int main(void)
     if (pthread_create(&watcher, NULL, watch_user, NULL) == 0)
         pthread_detach(watcher);
     for (;;) {
+        // Every account switch and fresh sign-in, including a rejected token's retry.
+        // Gateway reconnects stay inside gateway_run and keep this generation.
+        status_session_begin();
         use_user(rp_foreground());
         gateway_switch(0);
         int code = GATEWAY_SWITCH;

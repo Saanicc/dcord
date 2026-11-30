@@ -20,6 +20,8 @@ class Ime
     };
     // Shows the keyboard over the app; false if the system refused.
     bool open(int user_id, const std::string &title, const std::string &initial);
+    // Abort and terminate before discarding input. False: retry next frame.
+    bool close();
     // Advances the dialog; call once a frame while open.
     State poll();
     const std::string &text() const

@@ -27,6 +27,45 @@
 #include "../src/ws.h"
 #include "../src/zstream.h"
 
+// Account generations survive missed starting/login observations. Normal gateway
+// reconnect/READY state changes must not look like another account.
+static double status_session_value(void)
+{
+    char *body = status_json(0, NULL);
+    cJSON *j = cJSON_Parse(body);
+    cJSON *session = cJSON_GetObjectItemCaseSensitive(j, "session");
+    assert(cJSON_IsNumber(session));
+    double value = session->valuedouble;
+    cJSON_Delete(j);
+    free(body);
+    return value;
+}
+
+static void test_status_session(void)
+{
+    double before = status_session_value();
+    status_session_begin(); // first sign-in
+    assert(status_session_value() == before + 1);
+    status_state("connecting");
+    status_state("ready");
+    assert(status_session_value() == before + 1);
+    status_state("connecting"); // normal reconnect, including a fresh READY
+    status_state("ready");
+    assert(status_session_value() == before + 1);
+    status_session_begin(); // switch away
+    status_state("ready");
+    status_session_begin(); // switch back to the same Discord account
+    status_state("ready");
+    assert(status_session_value() == before + 3);
+    status_session_begin(); // rejected token: sign in again on the same console user
+    assert(status_session_value() == before + 4);
+    char *body = status_json(0, NULL);
+    cJSON *j = cJSON_Parse(body);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "state")), "starting") == 0);
+    cJSON_Delete(j);
+    free(body);
+}
+
 static void test_ws_frame(void)
 {
     unsigned char out[300];
@@ -1487,6 +1526,7 @@ static void test_reinstall(void)
 
 int main(void)
 {
+    test_status_session();
     test_reinstall();
     test_resample();
     test_overlay_line();

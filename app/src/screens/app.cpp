@@ -320,6 +320,36 @@ class DiscordApp final : public app::Concept
     void update(const hui::InputFrame &input, float dt, app::Feedback &feedback) override
     {
         time_ += dt;
+        if (account_ != context_.snapshot.account)
+        {
+            banners_.clear(); // the previous account's banners must not stay up while the keyboard closes
+            if (!chat_.reset_account())
+                return; // retry next frame, before accepting any new-account input
+            account_ = context_.snapshot.account;
+            route_ = voice_from_ = settings_from_ = Route::home;
+            joining_.clear();
+            join_error_.clear();
+            leaving_ = join_seen_ = false;
+            voice_wait_ = 0.0f;
+            waiting_dm_.clear();
+            dismissed_ring_.clear();
+            cued_ring_.clear();
+            banners_.clear();
+            quitting_ = overlay_prompt_ = false;
+            fade_.snap(0.0f);
+        }
+        // VoiceRoom is entered only for an active call (or after joining), never
+        // as an idle preview. Also covers calls ended while Settings was open.
+        if (!context_.snapshot.voice.active())
+        {
+            if (route_ == Route::voice)
+            {
+                route_ = voice_from_;
+                fade_.snap(0.0f);
+            }
+            if (settings_from_ == Route::voice)
+                settings_from_ = voice_from_ == Route::settings ? Route::home : voice_from_;
+        }
         // Registration repair takes precedence over Home, login, calls and other dialogs.
         // No Back dismissal; reuse the normal core-then-app quit request exactly once.
         if (context_.snapshot.reinstall_needed)
@@ -653,7 +683,7 @@ class DiscordApp final : public app::Concept
             voice_.draw(context_.snapshot, frame.scene);
         else if (route_ == Route::settings)
             settings_.draw(context_.snapshot, context_.settings, frame.scene);
-        else
+        else if (account_ == context_.snapshot.account) // a pending reset keeps the old account's chat off screen
             chat_.draw(context_.snapshot, frame.scene);
         frame.scene.pop_opacity();
         if (reconnecting && route_ != Route::settings) // over the screen that was up, dimmed
@@ -705,6 +735,7 @@ class DiscordApp final : public app::Concept
     VoiceRoom voice_;
     SettingsScreen settings_;
     UpdateDialog update_;
+    unsigned account_ = 0;
     Route route_ = Route::home;
     Route settings_from_ = Route::home; // the screen Circle returns to from settings
     Route voice_from_ = Route::home; // the screen Circle returns to from the voice room

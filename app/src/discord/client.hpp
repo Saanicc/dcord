@@ -96,6 +96,8 @@ class Client
     std::uint64_t taken_ = 0;
     std::deque<Request> queue_;
     Request open_; // the last open_channel: the chat on screen (guarded by mutex_)
+    std::uint64_t core_session_ = 0; // last /api/state account/sign-in generation
+    bool core_session_known_ = false;
     std::atomic<unsigned> account_{0}; // grows when the account's data is reset
     std::deque<std::string> image_queue_; // guarded by mutex_
     std::vector<Image> images_;           // guarded by mutex_
