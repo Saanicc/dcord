@@ -147,7 +147,7 @@ int core_sign_out(void)
 // Play's teardown after it, the rest of 10 s.
 static void end_calls(void)
 {
-    voice_leave();
+    voice_leave_deferred(); // no console IPC may delay capture/controller teardown
     cv_stop();
     vau_usb_release();
     stream_stop();

@@ -9,7 +9,7 @@
 #define chat_token lifecycle_chat_token
 #define http_request lifecycle_http_request
 // end_calls' teardown, recorded in order (R14-7).
-#define voice_leave teardown_voice_leave
+#define voice_leave_deferred teardown_voice_leave
 #define cv_stop teardown_cv_stop
 #define vau_usb_release teardown_vau_usb_release
 #define stream_stop teardown_stream_stop
@@ -27,7 +27,7 @@
 #undef gateway_switching
 #undef chat_token
 #undef http_request
-#undef voice_leave
+#undef voice_leave_deferred
 #undef cv_stop
 #undef vau_usb_release
 #undef stream_stop

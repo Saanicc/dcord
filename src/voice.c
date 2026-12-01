@@ -84,9 +84,11 @@ static unsigned console_generation, mute_revision;
 static int console_dirty, console_want;
 static pthread_cond_t console_changed = PTHREAD_COND_INITIALIZER;
 static pthread_t console_thread;
-#define CONSOLE_STOP_MS 3000 // a release that keeps failing must not hold up quit
+// Quit keeps retrying owned releases, but a console mute service that never answers must
+// not keep the core alive forever: after this long it exits and logs the pending release.
+#define CONSOLE_STOP_MS 10000
 static int console_started, console_stopping;
-static int64_t console_stop_ms; // quit waits at most CONSOLE_STOP_MS for owned releases
+static int64_t console_stop_ms;
 static unsigned console_wake;
 static _Thread_local int console_draining;
 
@@ -268,7 +270,7 @@ static void flags_locked(void)
     }
 }
 
-// One serialized drain; leave/shutdown wait for the holder. Reentrant test hooks
+// One serialized drain; synchronous leave waits for the holder. Reentrant test hooks
 // only queue intent, which this drain reconciles before clearing software mute.
 static void console_drain(int wait)
 {
@@ -370,7 +372,10 @@ static void *console_main(void *unused)
         unsigned seen = console_wake;
         pthread_mutex_unlock(&lock);
         release_try();
-        vau_system_mute_poll();
+        pthread_mutex_lock(&lock);
+        int stopping = console_stopping;
+        pthread_mutex_unlock(&lock);
+        if (!stopping) vau_system_mute_poll();
         pthread_mutex_lock(&lock);
         int64_t delay = 250, now = release_now();
         for (mute_owner *job = releases; job; job = job->next)
@@ -403,7 +408,10 @@ void voice_mute_shutdown(void)
     console_stop_ms = mono_ms();
     console_notify_locked();
     pthread_mutex_unlock(&lock);
-    voice_leave();
+    // Teardown has already returned the controller. Do not cancel an in-flight
+    // mute: when it returns, the worker records the write and releases its owner.
+    // Keep the process alive while releases retry (up to CONSOLE_STOP_MS), not exit muted by us.
+    voice_leave_deferred();
     if (console_started)
         pthread_join(console_thread, NULL); // keep retrying owned releases before process exit
 }
@@ -515,7 +523,7 @@ void voice_refuse(const char *why)
     pthread_mutex_unlock(&lock);
 }
 
-void voice_leave(void)
+void voice_leave_deferred(void)
 {
     pthread_mutex_lock(&lock);
     stop_locked();
@@ -525,6 +533,11 @@ void voice_leave(void)
     err_text[0] = 0;
     set_state_locked(V_IDLE);
     pthread_mutex_unlock(&lock);
+}
+
+void voice_leave(void)
+{
+    voice_leave_deferred();
     // Wait through polling/other IPC; failures remain with the independent retry worker.
     console_drain(1);
 }
