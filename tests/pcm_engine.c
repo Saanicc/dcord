@@ -12,6 +12,17 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <time.h>
+
+static int fake_level_clock;
+static int64_t fake_level_ms;
+static int engine_clock_gettime(clockid_t clock, struct timespec *t)
+{
+    if (!fake_level_clock) return clock_gettime(clock, t);
+    t->tv_sec = fake_level_ms / 1000;
+    t->tv_nsec = (fake_level_ms % 1000) * 1000000;
+    return 0;
+}
 
 // Include the real engine to exercise its parser/routing and force partial writes.
 // Deterministic checks run before vau_init() starts the engine thread.
@@ -23,7 +34,9 @@ static int engine_encode(OpusEncoder *encoder, const opus_int16 *pcm, int frames
 #define overlay_state engine_overlay_state
 #define send engine_send
 #define opus_encode engine_encode
+#define clock_gettime engine_clock_gettime
 #include "../src/voice_audio.c"
+#undef clock_gettime
 #undef opus_encode
 #undef send
 #undef overlay_reload
@@ -83,6 +96,53 @@ static void onset_frame(int value)
     for (int i = 0; i < VAU_FRAME; i++)
         pcm[i] = (int16_t)(i % 2 ? value : -value);
     mic_frame(pcm, scratch);
+}
+
+// The actual mic processing path publishes pre-gain energy for every input owner.
+static void selected_input_levels(void)
+{
+    fake_level_clock = 1; fake_level_ms = 10000;
+    audio_clients.app.fd = 123; app_framed = 1; app_tx_len = 0;
+    attached = mic_wanted = 1; mute = system_mute = deaf = 0;
+    assert(prefs_set("mic_gain", 0) == 0);
+    const int owners[] = {ROUTE_APP, VAU_EXT_USB, VAU_EXT_BT};
+    for (unsigned i = 0; i < sizeof owners / sizeof owners[0]; ++i) {
+        input_owner = owners[i]; app_level_next_ms = 0;
+        onset_frame(3000);
+        assert(app_tx_len == 6 && !memcmp(app_tx, "L\0\2\0\xff\x7f", 6));
+        app_tx_len = 0;
+        onset_frame(6000); // A second capture at the same time is throttled.
+        assert(!app_tx_len);
+    }
+    // 20 ms capture cadence averages about 15 Hz, never one frame per grain.
+    app_level_next_ms = 0;
+    for (int i = 0; i < 50; ++i) {
+        fake_level_ms = 10000 + i * 20;
+        onset_frame(12000); // Saturates at LE16 full scale, even with gain zero.
+    }
+    assert(app_tx_len == 15 * 6);
+    for (size_t at = 0; at < app_tx_len; at += 6)
+        assert(!memcmp(app_tx + at, "L\0\2\0\xff\xff", 6));
+    app_tx_len = 0; app_level_next_ms = 0;
+    // Mute/deafen/no call all clear mic_wanted; legacy and absent links get no L.
+    for (int state = 0; state < 4; ++state) {
+        mute = state == 0; system_mute = state == 1; deaf = state == 2; attached = state != 3;
+        mic_wanted_update(); onset_frame(3000); assert(!app_tx_len);
+    }
+    attached = 1; mute = system_mute = deaf = 0; mic_wanted_update();
+    app_framed = 0; onset_frame(3000); assert(!app_tx_len);
+    app_framed = 1; audio_clients.app.fd = -1;
+    onset_frame(3000); assert(!app_tx_len);
+    audio_clients.app.fd = 123;
+    int16_t pcm[VAU_FRAME] = {0}; uint8_t scratch[VAU_MAX_PKT];
+    mic_process(pcm, scratch, 0); assert(!app_tx_len); // Synthetic gaps are not telemetry.
+    mic_frame(pcm, scratch);
+    assert(app_tx_len == 6 && !memcmp(app_tx, "L\0\2\0\0\0", 6));
+    audio_clients.app.fd = -1; app_framed = 0; app_tx_len = 0; app_level_next_ms = 0;
+    attached = mic_wanted = 0; mute = 1; input_owner = ROUTE_APP;
+    mic_state_reset();
+    assert(prefs_set("mic_gain", 5) == 0);
+    fake_level_clock = 0;
 }
 
 static uint64_t take_start(void)
@@ -2311,6 +2371,7 @@ int main(void)
     const unsigned char raw[32] = {0};
     assert(core_key_make(directory, raw) == 0);
     prefs_load(directory, 1);
+    selected_input_levels();
     universal_mute();
     speech_onsets();
     speaking_wakeup();

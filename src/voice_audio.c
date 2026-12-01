@@ -276,6 +276,7 @@ static voice_relay_parser app_parser, app_sent_parser;
 static uint8_t app_tx[32768];
 static size_t app_tx_len;
 static uint32_t app_generation;
+static int64_t app_level_next_ms;
 static int relay_control = -1, relay_discarding;
 static uint8_t relay_tx[32768];
 static size_t relay_tx_len;
@@ -759,7 +760,7 @@ static void client_drop_role(int usb)
     if (!usb) mic_owner_gone(&console_mic, MIC_APP);
     pcm_clients_drop(&audio_clients, usb);
     if (!usb) {
-        app_control = -1; app_framed = 0;
+        app_control = -1; app_framed = 0; app_level_next_ms = 0;
         app_parser = app_sent_parser = (voice_relay_parser){0}; app_tx_len = 0;
     }
     client_flags();
@@ -859,7 +860,7 @@ static void check_pending(void)
         return;
     }
     if (!pending_usb) {
-        app_control = -1; app_framed = framed;
+        app_control = -1; app_framed = framed; app_level_next_ms = 0;
         app_parser = app_sent_parser = (voice_relay_parser){0}; app_tx_len = 0;
     }
     client_flags();
@@ -1169,6 +1170,19 @@ static void mic_process(const int16_t *in, uint8_t *scratch, int captured)
         int v = raw * gain / 5;
         clipped += v > 32767 || v < -32768;
         pcm[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+    }
+    // Selected input, before gain/AGC; synthetic gap frames are not capture.
+    const int64_t level_ms = now_ms();
+    if (captured && mic_wanted && app_framed && audio_clients.app.fd >= 0 &&
+        level_ms >= app_level_next_ms) {
+        const double normalized = sqrt((double)energy / VAU_FRAME) / 6000.0;
+        const unsigned level = normalized >= 1.0 ? 65535 : (unsigned)(normalized * 65535.0);
+        const uint8_t payload[2] = {(uint8_t)level, (uint8_t)(level >> 8)};
+        if (app_queue('L', 0, payload, sizeof payload)) {
+            // Average ~15 Hz on the 20 ms engine clock, without catch-up bursts.
+            app_level_next_ms = (app_level_next_ms && level_ms - app_level_next_ms < 67)
+                                    ? app_level_next_ms + 67 : level_ms + 67;
+        }
     }
     int sp = vau_vad_frame(&vad, pcm, VAU_FRAME);
     // The VAD heard the mic as set; the call gets it at a normal speaking level. A new

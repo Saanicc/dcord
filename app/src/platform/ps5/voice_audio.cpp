@@ -105,7 +105,7 @@ int connect_core(std::uint16_t port)
     }
     // The key first (src/core_key.h), while the socket still blocks: 64 bytes on loopback.
     const std::string key = core_key();
-    const std::string hello = "@" + key; // Opt in to framed C/P/M/A on existing 9042.
+    const std::string hello = "@" + key; // Opt in to framed C/P/M/A/L on existing 9042.
     if (key.empty() || send(fd, hello.data(), hello.size(), 0) != static_cast<ssize_t>(hello.size()))
     {
         close(fd);
@@ -258,6 +258,46 @@ void VoiceAudio::mic_run()
     mic_finished_.store(true, std::memory_order_release);
 }
 
+float VoiceAudio::mic_level() const
+{
+    if (stop_.load(std::memory_order_relaxed) || !want_link_.load(std::memory_order_relaxed) ||
+        !want_mic_.load(std::memory_order_relaxed))
+        return 0.0f;
+    const auto at = core_level_at_.load(std::memory_order_acquire);
+    const auto now = sys::monotonic_us();
+    const float remote = at && now >= at && now - at < 500000
+                             ? core_level_.load(std::memory_order_relaxed) : 0.0f;
+    const float local = (mic_command_.load(std::memory_order_acquire) & 2)
+                            ? level_.load(std::memory_order_relaxed) : 0.0f;
+    return std::fmax(remote, local);
+}
+
+int VoiceAudio::link_frame(std::uint8_t type, std::uint8_t flags, const std::uint8_t *data,
+                          unsigned n, std::size_t &played)
+{
+    if (type == 'C') {
+        if (n != 4) return 0;
+        mic_command_.store((std::uint64_t(mic_owner_unpack(data)) << 32) | (flags & 2),
+                           std::memory_order_release);
+    } else if (type == 'L') {
+        if (n != 2) return 0;
+        if (want_link_.load(std::memory_order_relaxed) && want_mic_.load(std::memory_order_relaxed)) {
+            core_level_.store((data[0] | unsigned(data[1]) << 8) / 65535.0f,
+                              std::memory_order_relaxed);
+            core_level_at_.store(sys::monotonic_us(), std::memory_order_release);
+        }
+    } else if (type == 'P') {
+        if (n & 3) return 0;
+        if (want_playback_.load(std::memory_order_relaxed)) {
+            float stereo[VOICE_RELAY_MAX / 2];
+            for (unsigned i = 0; i < n / 2; ++i)
+                stereo[i] = static_cast<std::int16_t>(data[2*i] | data[2*i+1] << 8) / 32768.0f;
+            played += playback_.write(stereo, n / 4);
+        }
+    }
+    return 1;
+}
+
 void VoiceAudio::link_run()
 {
     int fd = -1;
@@ -268,21 +308,8 @@ void VoiceAudio::link_run()
     struct FrameContext { VoiceAudio *self; std::size_t *played; } context{this, &st_played};
     const auto frame = +[](void *opaque, std::uint8_t type, std::uint8_t flags,
                            const std::uint8_t *data, unsigned n) -> int {
-        auto &self = *static_cast<FrameContext *>(opaque)->self;
-        if (type == 'C') {
-            if (n != 4) return 0;
-            self.mic_command_.store((std::uint64_t(mic_owner_unpack(data)) << 32) | (flags & 2),
-                                    std::memory_order_release);
-        } else if (type == 'P') {
-            if (n & 3) return 0;
-            if (self.want_playback_.load(std::memory_order_relaxed)) {
-                float stereo[VOICE_RELAY_MAX / 2];
-                for (unsigned i = 0; i < n / 2; ++i)
-                    stereo[i] = static_cast<std::int16_t>(data[2*i] | data[2*i+1] << 8) / 32768.0f;
-                *static_cast<FrameContext *>(opaque)->played += self.playback_.write(stereo, n / 4);
-            }
-        }
-        return 1;
+        auto &ctx = *static_cast<FrameContext *>(opaque);
+        return ctx.self->link_frame(type, flags, data, n, *ctx.played);
     };
     std::int16_t mic[1024];
     std::uint8_t buf[4096];
@@ -305,6 +332,7 @@ void VoiceAudio::link_run()
     std::uint32_t disconnect_serial = 1;
     const auto drop = [&]
     {
+        core_level_at_.store(0, std::memory_order_release);
         // Close-before-socket-close: link loss never leaves capture running.
         // Unique local command: an earlier closed state must not satisfy this
         // barrier while a mic thread is still opening from an older grant.
