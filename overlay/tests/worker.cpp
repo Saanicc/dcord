@@ -68,6 +68,7 @@ static void* klass(void*,const char*,const char* name){
 static unsigned id_of(void* m){return static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(m));}
 static void* find_method(void* c,const char* name,int count){
     if(scenario==14&&!std::strcmp(name,"AddScene"))return nullptr;
+    if(scenario==23&&!std::strcmp(name,"GetData"))return nullptr;
     for(auto&d:table)if(d.cls==id_of(c)&&!std::strcmp(d.name,name)&&d.params==count)return ptr(d.id);
     return nullptr;}
 static void* method_sig(void* m){return m;}
@@ -92,10 +93,13 @@ static float fake_root_width=1920.f;
 static float getter_stub(void*){++getter_calls;pending_prop.clear();return 0.f;}
 // readable stand-in for compiled method memory (HOOKDIAG copies 16 bytes)
 alignas(16) static std::uint8_t fake_code[16]={0x55,0x48,0x89,0xe5,0x53,0x50,0x51,0x52,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90};
+static void* hook_code_page=nullptr;
+static std::size_t hook_code_size=0;
 static void* compile(void* m){
     if(scenario==5)return nullptr;
     if(accessor_kind.count(m))return accessor_kind[m]=='g'?reinterpret_cast<void*>(&getter_stub)
                                                           :reinterpret_cast<void*>(&setter_stub);
+    if(scenario==23&&id_of(m)==m_update&&hook_code_page)return hook_code_page;
     return fake_code;}
 static void* text(void*,const char* s){
     auto& slot=string_ptr[s];if(!slot)slot=ptr(0x30000+string_ptr.size());
@@ -189,14 +193,24 @@ static const char* name_none(void*){return nullptr;}
 static void* one_none(void*){return nullptr;}
 static unsigned offset_none(void*){return 0;}
 // The system menu's hold (hold_game/release_game): who has focus, and the impose flag.
-static int focus_now=0x60000001,impose_now=0;
-static int big_app_fake(){return 0x60000001;}
-static int impose_fake(int on){impose_now=on;return 0;}
-static int focus_fake(int app){focus_now=app;return 0;}
-static int query_fake(void*,void**,void**,int*){return -1;}
-static int mprotect_fake(void*,std::size_t,int){return 0;}
-static void* mmap_fake(void*,std::size_t,int,int,int,long){return nullptr;}
-static int munmap_fake(void*,std::size_t){return 0;}
+static int focus_now=0x60000001,impose_now=0,big_app_result=0x60000001;
+static int focus_rc=0,impose_rc=0;
+static unsigned focus_calls=0,impose_calls=0;
+static int big_app_fake(){return big_app_result;}
+static int impose_fake(int on){++impose_calls;if(impose_rc<0)return impose_rc;impose_now=on;return 0;}
+static int focus_fake(int app){++focus_calls;if(focus_rc<0)return focus_rc;focus_now=app;return 0;}
+static int query_fake(void* at,void** lo,void** hi,int* prot){
+    if(hook_code_page&&at==hook_code_page){*lo=hook_code_page;*hi=static_cast<char*>(hook_code_page)+hook_code_size;*prot=PROT_READ|PROT_EXEC;return 0;}
+    return -1;}
+static int mprotect_fake(void* at,std::size_t n,int prot){
+    if(hook_code_page)return mprotect(at,n,prot);
+    return 0;}
+static void* mmap_fake(void* at,std::size_t n,int p,int f,int fd,long off){
+    if(hook_code_page)return mmap(at,n,p,f,fd,off);
+    return nullptr;}
+static int munmap_fake(void* at,std::size_t n){
+    if(hook_code_page&&at)return munmap(at,n);
+    return 0;}
 static void* object_class_fake(void* o){return o==ptr(c_root_scene_obj)?ptr(c_runtime_root):o?ptr(60):nullptr;}
 static const char* class_name_fake(void*){return "FakeException";}
 static void* class_parent_fake(void* c){return c==ptr(70)?nullptr:nullptr;}
@@ -257,10 +271,18 @@ static void reset_runtime(){
     updates.store(0);pad_polls.store(0);scene_attempts.store(0);create_attempts.store(0);text_updates.store(0);
     share_events.store(0);chords.store(0);double_presses.store(0);last_buttons.store(0);last_share_at.store(0);
     game_found.store(0);root_found.store(0);widgets_created.store(0);widget_removed.store(0);
-    opening_buttons.store(bit_options);recording_buttons.store(false);gesture_release.store(false);
-    options_since.store(0);options_fired.store(false);options_hold_ms.store(600);
+    opening_buttons.store(bit_options);recording_buttons.store(false);
+    for(auto& rel:gesture_release)rel.store(false);
+    for(auto& s:options_since)s.store(0);
+    for(auto& f:options_fired)f.store(false);
+    options_hold_ms.store(600);
     gesture_requested.store(false);oui::app::reset();last_text[0]=0;
-    capture.store(false);pending_down.store(0);pad_logged.store(0);holding.store(false);
+    capture.store(false);pending_down.store(0);pad_logged.store(0);
+    holding.store(false);focus_held.store(false);impose_held.store(false);game_app.store(-1);
+    update_active.store(0);pad_active.store(0);
+    big_app_result=0x60000001;focus_rc=0;impose_rc=0;focus_calls=0;impose_calls=0;
+    for(auto& slot:log_slots)slot.state.store(0);
+    log_dropped.store(0);log_io_busy.clear();
     clear_deferred_down();for(auto& consumed:consumed_buttons)consumed.store(0);
     for(auto&slot:widget_slots)slot=WidgetSlot{};
     app_handle=0;root_scene_handle=0;scene_handle=0;
@@ -500,7 +522,7 @@ int main(){
         assert(pending_down.load()==0&&deferred_down[0].load()==0x80);
         pad_buttons_next|=bit_l3;pad_down_next=bit_l3;pad_hook(0);
         assert(pending_down.load()==0);
-        options_since=now_ms()-options_hold_ms.load();pad_down_next=0;pad_hook(0);
+        options_since[0]=now_ms()-options_hold_ms.load();pad_down_next=0;pad_hook(0);
         assert(gesture_requested.load()&&pending_down.load()==0&&deferred_down[0].load()==0);
         assert(consumed_buttons[0].load()==(0x80|bit_l3));
         pad_buttons_next=0;pad_hook(1);
@@ -568,6 +590,126 @@ int main(){
     // Input mode run(): hooks cannot prepare against the fake query, refusal stays clean.
     {scenario=0;reset_runtime();bind();request.mode=Mode::Input;
         State result=run();assert(result==State::Refused);assert(attaches==1&&detaches==1);}
+    // R9-24: missing or invalid RunningBigApp must not transfer focus/impose or set holding.
+    {scenario=0;reset_runtime();bind();request.shell_app=0x60000002;
+        focus_now=0x60000001;impose_now=0;
+        for(int bad_app:{0,-1,-2137784316}){
+            big_app_result=bad_app;
+            hold_game();
+            assert(!holding.load()&&game_app.load()==-1&&focus_now==0x60000001&&impose_now==0);
+            assert(focus_calls==0&&impose_calls==0);
+        }
+        request.functions[RunningBigApp]=0;big_app_result=0x60000001;
+        hold_game();
+        assert(!holding.load()&&game_app.load()==-1&&focus_now==0x60000001&&impose_now==0);
+        assert(focus_calls==0&&impose_calls==0);
+    }
+    // R9-6: release_game keeps holding until both focus and impose succeed, retrying only failed steps.
+    {scenario=0;reset_runtime();bind();request.shell_app=0x60000002;
+        focus_now=0x60000001;impose_now=0;
+        hold_game();
+        assert(holding.load()&&focus_now==0x60000002&&impose_now==1);
+        focus_rc=-1;impose_rc=0;focus_calls=0;impose_calls=0;
+        assert(!release_game("closed"));
+        assert(holding.load()&&game_app.load()==0x60000001&&impose_now==0&&focus_now==0x60000002);
+        assert(focus_calls==1&&impose_calls==1);
+        // Retry restores focus without re-calling impose.
+        focus_rc=0;
+        assert(release_game("retry"));
+        assert(!holding.load()&&game_app.load()==-1&&focus_now==0x60000001&&impose_now==0);
+        assert(focus_calls==2&&impose_calls==1);
+        // R9-6: drain_callbacks waits for an in-flight update_hook before returning.
+        struct DrainCtx{
+            std::atomic<bool> entered{false},allow_exit{false},drained{false};
+        };
+        static DrainCtx* drain_ctx=nullptr;
+        DrainCtx ctx;drain_ctx=&ctx;
+        enabled.store(true);
+        original.store([](Object*){});
+        // Park a thread inside update_hook by blocking inside a custom prior/callback:
+        // update_active is incremented after prior(), so block inside observe_scene via GcNew?
+        // Simpler: test drain_callbacks directly with an in-flight ActiveGuard on another thread.
+        pthread_t th{};
+        auto worker_fn=[](void* p)->void*{
+            auto* c=static_cast<DrainCtx*>(p);
+            ActiveGuard guard(update_active);
+            c->entered.store(true,std::memory_order_release);
+            while(!c->allow_exit.load(std::memory_order_acquire))usleep(1000);
+            return nullptr;
+        };
+        assert(pthread_create(&th,nullptr,worker_fn,&ctx)==0);
+        while(!ctx.entered.load(std::memory_order_acquire))usleep(1000);
+        pthread_t drainer{};
+        auto drain_fn=[](void* p)->void*{
+            auto* c=static_cast<DrainCtx*>(p);
+            drain_callbacks();
+            c->drained.store(true,std::memory_order_release);
+            return nullptr;
+        };
+        assert(pthread_create(&drainer,nullptr,drain_fn,&ctx)==0);
+        usleep(30000);
+        assert(!ctx.drained.load(std::memory_order_acquire)&&!enabled.load(std::memory_order_acquire));
+        ctx.allow_exit.store(true,std::memory_order_release);
+        pthread_join(th,nullptr);
+        pthread_join(drainer,nullptr);
+        assert(ctx.drained.load(std::memory_order_acquire)&&update_active.load()==0);
+        (void)drain_ctx;
+    }
+    // R9-5: idle polls on controller 1 must not reset controller 0's hold timer or gesture_release.
+    {scenario=0;reset_runtime();bind();
+        poll_open_gesture(bit_options,1000,0);
+        poll_open_gesture(0,1200,1);
+        poll_open_gesture(0,1400,1);
+        poll_open_gesture(bit_options,1599,0);
+        assert(chords.load()==0&&!gesture_requested.load());
+        poll_open_gesture(0,1600,1);
+        poll_open_gesture(bit_options,1600,0);
+        assert(chords.load()==1&&gesture_requested.load());
+        gesture_requested.store(false);
+        engine_set_open(nullptr,1,0x480);
+        // Controller 1 is idle, but controller 0 is still holding the new combo: pad 0 stays gated.
+        poll_open_gesture(0,2000,1);
+        poll_open_gesture(0x480,2000,0);
+        poll_open_gesture(0x480,3000,0);
+        assert(chords.load()==1&&!gesture_requested.load());
+        // Once controller 0 releases, it rearms and fires after options_hold_ms.
+        poll_open_gesture(0,3100,0);
+        poll_open_gesture(0x480,4000,0);
+        poll_open_gesture(0x480,4600,0);
+        assert(chords.load()==2&&gesture_requested.load());
+    }
+    // R9-3: note() and note_async() never spin behind held log_io_busy; overflow drops without blocking.
+    {scenario=0;reset_runtime();bind();
+        assert(!log_io_busy.test_and_set(std::memory_order_acquire));
+        note("queued while busy");
+        for(unsigned i=0;i<log_slot_count+5;i++)note_async("hook msg %u",i);
+        assert(log_dropped.load()>=6);
+        unsigned ready=0;
+        for(const auto& slot:log_slots)if(slot.state.load()==2)++ready;
+        assert(ready==log_slot_count);
+        log_io_busy.clear(std::memory_order_release);
+        note_flush();
+        assert(log_dropped.load()==0);
+        for(const auto& slot:log_slots)assert(slot.state.load()==0);
+    }
+    // R9-26: failed install_pad_hook in Widget mode must fail (Refused) and unwind Update hook.
+    {scenario=23;reset_runtime();bind();request.mode=Mode::Widget;
+        hook_code_size=std::size_t(sysconf(_SC_PAGESIZE));
+        hook_code_page=mmap(nullptr,hook_code_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        assert(hook_code_page!=MAP_FAILED);
+        std::memset(hook_code_page,0x90,32);
+        std::memcpy(hook_code_page,fake_code,16);
+        static_cast<std::uint8_t*>(hook_code_page)[16]=0xc3;
+        assert(mprotect(hook_code_page,hook_code_size,PROT_READ|PROT_EXEC)==0);
+        State result=run();
+        assert(result==State::Refused);
+        assert(update_hook_store.was_installed&&!update_hook_store.installed);
+        assert(!enabled.load()&&!input_enabled.load());
+        assert(std::memcmp(hook_code_page,update_hook_store.before,16)==0);
+        if(update_hook_store.trampoline)munmap(update_hook_store.trampoline,update_hook_store.page_size);
+        munmap(hook_code_page,hook_code_size);
+        hook_code_page=nullptr;hook_code_size=0;
+    }
     std::puts("PASS: fake Mono resolution/signature failures, thread detach, Update pass-through, bounded probes,"
               " GC roots, widget create/rollback/remove lifecycle, handle release, stop-before-create,"
               " pad/share pass-through and gestures; no console calls");

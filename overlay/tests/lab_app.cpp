@@ -26,9 +26,15 @@ int main(){
     auto table=vt;table.set_capture_fn=capture_test;table.send_fn=command_test;
     table.send_text_fn=outbox_test;table.text_width_fn=width_test;
     oui::Builder b{&table,nullptr};used=0;assert(build(b));
-    assert(host_capture&&editor_visible&&lab::get(lab::Height)==32&&have_shape);
+    // R9-15: build() queues initial PNG generation without writing synchronously on the UI thread.
+    assert(host_capture&&editor_visible&&lab::get(lab::Height)==32&&!have_shape&&!image_path[0]);
+    assert(pump_io());on_tick(lab_host_ms,b);
+    assert(have_shape&&image_path[0]&&access(image_path,F_OK)==0);
     assert(!std::strcmp(static_cast<Widget*>(time_label)->text,"12:34"));
-    auto tick=[&](unsigned ms){lab_host_ms+=ms;on_tick(lab_host_ms,b);};
+    auto tick=[&](unsigned ms){
+        lab_host_ms+=ms;on_tick(lab_host_ms,b);
+        while(pump_io()){on_tick(lab_host_ms,b);}
+    };
     tick(16);tick(16);tick(16);tick(160);
     assert(time_width>50); // maximum from 0 probes, not 8 probes
     const auto original_version=version;
@@ -52,7 +58,11 @@ int main(){
     selected=lab::LongTime;on_pad(kCross,0,0,b);
     assert(!std::strcmp(static_cast<Widget*>(time_label)->text,"1:02:45"));
     tick(1000);assert(!std::strcmp(static_cast<Widget*>(time_label)->text,"1:02:46"));
-    on_pad(kR2,0,0,b);assert(!dirty&&access(values,F_OK)==0);
+    // R9-15: R2 save queues to background worker instead of writing synchronously on the UI thread.
+    std::remove(values);
+    on_pad(kR2,0,0,b);assert(dirty&&access(values,F_OK)!=0);
+    assert(pump_io());on_tick(lab_host_ms,b);
+    assert(!dirty&&access(values,F_OK)==0);
     FILE* f=std::fopen(values,"r");assert(f);lab::preset(0);assert(lab::load(f));std::fclose(f);
     assert(lab::get(lab::LongTime)==1&&lab::get(lab::Preset)==1);
     on_pad(kCircle,0,0,b);assert(!host_capture&&!captured&&static_cast<Widget*>(background)->visible);

@@ -12,17 +12,17 @@ static int launch_state(uint64_t *at)
     pthread_mutex_unlock(&launch_mu);
     return busy;
 }
-// A payload from the app's assets to elfldr.
-static void send_elf(const char *path)
+// A payload from the app's assets to elfldr. Returns 1 when every byte was sent, 0 otherwise.
+static int send_elf(const char *path)
 {
     FILE *f = fopen(path, "rb");
     if (!f)
-        return;
+        return 0;
     const size_t cap = 1 << 20;
     char *elf = malloc(cap);
     if (!elf) {
         fclose(f);
-        return;
+        return 0;
     }
     const size_t n = fread(elf, 1, cap, f);
     const int valid = !ferror(f) && n > 0 && n < cap;
@@ -67,33 +67,38 @@ static void send_elf(const char *path)
     }
     free(elf);
     LOG("overlay: sent %s to elfldr (%zu of %zu bytes)", path, sent, n);
+    return valid && sent == n;
 }
 
 // The overlay service (overlay/, built into the app), when Settings have it on. A second
 // launch exits by itself (its lock). The engine loads once per system UI instance: after
 // a core restart it may need overlay_reload().
-static void launch_upload(void)
+static int launch_upload(void)
 {
-    send_elf(APP_ASSETS "/dcord-overlay.elf");
-    pthread_mutex_lock(&launch_mu);
-    launched_at = mono_ms();
-    pthread_mutex_unlock(&launch_mu);
+    const int ok = send_elf(APP_ASSETS "/dcord-overlay.elf");
+    if (ok) {
+        pthread_mutex_lock(&launch_mu);
+        launched_at = mono_ms();
+        pthread_mutex_unlock(&launch_mu);
+    }
+    return ok;
 }
 
 // Admission never waits behind an upload or a reload on the feed thread.
-static void launch(void)
+static int launch(void)
 {
     pthread_mutex_lock(&launch_mu);
     if (reloading || launching) {
         pthread_mutex_unlock(&launch_mu);
-        return;
+        return 0;
     }
     launching = 1;
     pthread_mutex_unlock(&launch_mu);
-    launch_upload();
+    const int ok = launch_upload();
     pthread_mutex_lock(&launch_mu);
     launching = 0;
     pthread_mutex_unlock(&launch_mu);
+    return ok;
 }
 
 static void *reload_thread(void *arg)
@@ -104,10 +109,33 @@ static void *reload_thread(void *arg)
         for (int i = 0; i < 60 && running(); i++)
             usleep(200000);
     }
-    send_elf(APP_ASSETS "/dcord-overlay-restart.elf");
+    if (!send_elf(APP_ASSETS "/dcord-overlay-restart.elf")) {
+        LOG("overlay: reload failed, restart payload not uploaded");
+        pthread_mutex_lock(&launch_mu);
+        launched_at = 0;
+        reloading = 0;
+        pthread_mutex_unlock(&launch_mu);
+        return NULL;
+    }
     sleep(30); // the home screen comes back
-    launch_upload();
+    if (!launch_upload()) {
+        LOG("overlay: reload failed, service payload not uploaded");
+        pthread_mutex_lock(&launch_mu);
+        launched_at = 0;
+        reloading = 0;
+        pthread_mutex_unlock(&launch_mu);
+        return NULL;
+    }
+    for (int i = 0; i < 100 && !running(); i++)
+        usleep(200000);
+    const int ready = running();
+    if (ready)
+        LOG("overlay: reload confirmed running");
+    else
+        LOG("overlay: reload timed out waiting for worker");
     pthread_mutex_lock(&launch_mu);
+    if (!ready)
+        launched_at = 0;
     reloading = 0;
     pthread_mutex_unlock(&launch_mu);
     return NULL;

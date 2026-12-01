@@ -12,14 +12,24 @@ static char fake_me[24];
 static char fake_token[256];
 static int fake_http_status = 200;
 static const char *fake_http_body = "[]";
-static int fake_http_calls = 0;
+static _Atomic int fake_http_calls = 0;
 static char fake_http_last_token[256];
 static int fake_reset_during_http = 0;
 static int fake_long_place = 0;
+static void (*fake_msg_sink)(const char *type, cJSON *d, int mention) = NULL;
+static int fake_sink_sets = 0;
+static void (*fake_http_hook)(void) = NULL;
 
 void log_printf(const char *fmt, ...)
 {
     (void)fmt;
+}
+
+void chat_set_message_sink(void (*sink)(const char *type, cJSON *d, int mention))
+{
+    fake_msg_sink = sink;
+    if (sink)
+        fake_sink_sets++;
 }
 
 int chat_me_id(char *out, size_t cap)
@@ -81,6 +91,11 @@ http_response http_request(const char *method, const char *path, const char *jso
         fake_reset_during_http = 0;
         overlay_account_reset();
     }
+    if (fake_http_hook) {
+        void (*hook)(void) = fake_http_hook;
+        fake_http_hook = NULL;
+        hook();
+    }
     http_response r = {fake_http_status, NULL, 0};
     if (fake_http_body) {
         r.body_len = strlen(fake_http_body);
@@ -100,13 +115,98 @@ char *chat_message_json(const char *channel, const char *text, const char *nonce
 
 static void run_fetch(const char *chan, const char *around, uint64_t gen)
 {
-    fetch_job *job = malloc(sizeof *job);
+    fetch_job *job = calloc(1, sizeof *job);
     assert(job);
     snprintf(job->chan, sizeof job->chan, "%s", chan);
     snprintf(job->around, sizeof job->around, "%s", around);
     job->gen = gen;
     fetch_thread(job);
 }
+
+static void inject_live_msg_during_fetch(void)
+{
+    cJSON *ev = cJSON_Parse("{\"id\":\"505\",\"channel_id\":\"910\",\"content\":\"arrived mid-fetch\"}");
+    assert(ev);
+    on_message("MESSAGE_CREATE", ev, 0);
+    cJSON_Delete(ev);
+}
+
+static void switch_channel_during_fetch(void)
+{
+    open_chat("920 921");
+}
+
+static int fail_create_on_call = 0, create_attempt = 0;
+static int fault_thread_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *), void *arg)
+{
+    if (++create_attempt == fail_create_on_call)
+        return EAGAIN;
+    return pthread_create(t, attr, fn, arg);
+}
+
+static char shutdown_test_dir[128];
+static void *test_feed_worker(void *arg)
+{
+    (void)arg;
+    while (!feed_wait_ms(1))
+        (void)write_line_live_to(shutdown_test_dir, "3|c1|o|0||0||||||");
+    feed_mark_exited(&feed_exited);
+    return NULL;
+}
+static void *test_avatar_worker(void *arg)
+{
+    (void)arg;
+    while (!feed_wait_ms(5)) {}
+    feed_mark_exited(&avatar_exited);
+    return NULL;
+}
+static void *test_mentions_worker(void *arg)
+{
+    (void)arg;
+    while (!feed_wait_ms(5)) {}
+    feed_mark_exited(&mentions_exited);
+    return NULL;
+}
+
+static pthread_mutex_t post_gate_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t post_gate_cv = PTHREAD_COND_INITIALIZER;
+static int post_gate_blocked = 0, post_gate_entered = 0;
+static void block_first_post(void)
+{
+    pthread_mutex_lock(&post_gate_mu);
+    post_gate_entered = 1;
+    pthread_cond_broadcast(&post_gate_cv);
+    while (post_gate_blocked)
+        pthread_cond_wait(&post_gate_cv, &post_gate_mu);
+    pthread_mutex_unlock(&post_gate_mu);
+}
+
+static int lc_launch_calls, lc_stop_calls, lc_reload_calls, lc_notify_calls;
+static int lc_up_state, lc_outdated_state;
+static void lc_reset_fakes(int up)
+{
+    lc_launch_calls = lc_stop_calls = lc_reload_calls = lc_notify_calls = 0;
+    lc_up_state = up;
+    lc_outdated_state = 0;
+}
+static int lc_fake_launch(void) { lc_launch_calls++; return 1; }
+static void lc_fake_stop(void) { lc_stop_calls++; }
+static int lc_fake_reload(void) { lc_reload_calls++; return 0; }
+static int lc_fake_running(void) { return lc_up_state; }
+static int lc_fake_outdated(void) { return lc_outdated_state; }
+static void lc_fake_notify(const char *title, const char *body)
+{
+    assert(title && body && strstr(body, "5 seconds"));
+    lc_notify_calls++;
+}
+static const overlay_lifecycle_ops lc_ops = {
+    .launch = lc_fake_launch,
+    .stop_service = lc_fake_stop,
+    .reload = lc_fake_reload,
+    .running = lc_fake_running,
+    .outdated = lc_fake_outdated,
+    .notify = lc_fake_notify,
+};
 
 int main(void)
 {
@@ -249,6 +349,290 @@ int main(void)
     chat_back();
     mentions_seen();
 
-    puts("overlay account reset: state clear, generation-gated fetches and restartable mentions passed");
+    // 6. R8-10: REST fetch merges live gateway messages arriving during the fetch instead of dropping them.
+    {
+        overlay_account_reset();
+        snprintf(fake_token, sizeof fake_token, "tokM");
+        overlay_note_channel("910");
+        const uint64_t gen = account_gen;
+        // Case A: channel 910 not yet loaded; message arrives into fetch_live while fetch is in flight.
+        pthread_mutex_lock(&chat_mu);
+        fetch_busy = 1;
+        fetch_seq++;
+        snprintf(fetch_chan, sizeof fetch_chan, "910");
+        fetch_around[0] = 0;
+        fetch_nlive = 0;
+        const uint64_t seq = fetch_seq;
+        pthread_mutex_unlock(&chat_mu);
+        fake_http_status = 200;
+        fake_http_body = "[{\"id\":\"502\",\"channel_id\":\"910\",\"content\":\"rest newer\"},"
+                         "{\"id\":\"501\",\"channel_id\":\"910\",\"content\":\"rest older\"}]";
+        fake_http_hook = inject_live_msg_during_fetch;
+        fetch_job *job = calloc(1, sizeof *job);
+        assert(job);
+        snprintf(job->chan, sizeof job->chan, "910");
+        job->gen = gen;
+        job->seq = seq;
+        fetch_thread(job);
+        assert(fetch_busy == 0 && strcmp(chat_chan, "910") == 0);
+        assert(chat_state.nmsg == 3);
+        assert(strcmp(chat_state.msgs[0].id, "501") == 0 &&
+               strcmp(chat_state.msgs[1].id, "502") == 0 &&
+               strcmp(chat_state.msgs[2].id, "505") == 0);
+        // Case B: channel 910 already loaded with newer live message 506; another REST fetch preserves 506.
+        cJSON *ev2 = cJSON_Parse("{\"id\":\"506\",\"channel_id\":\"910\",\"content\":\"live 506\"}");
+        assert(ev2);
+        on_message("MESSAGE_CREATE", ev2, 0);
+        cJSON_Delete(ev2);
+        run_fetch("910", "", gen);
+        assert(chat_state.nmsg == 4 && strcmp(chat_state.msgs[3].id, "506") == 0);
+    }
+
+    // 7. R8-16: same-account channel/focus change while fetch is in flight discards stale response.
+    {
+        overlay_account_reset();
+        snprintf(fake_token, sizeof fake_token, "tokS");
+        open_chat("910 911");
+        const uint64_t gen = account_gen;
+        fake_http_status = 200;
+        fake_http_body = "[{\"id\":\"601\",\"channel_id\":\"910\",\"content\":\"stale chan 910\"}]";
+        fake_http_hook = switch_channel_during_fetch; // switches open_chan to "920", open_focus to "921"
+        fetch_busy = 1;
+        run_fetch("910", "911", gen);
+        assert(fetch_busy == 0);
+        assert(chat_state.nmsg == 0 && chat_chan[0] == 0 && loaded_focus[0] == 0);
+        // Same-account failed fetch for stale selection must not poison fail_chan either.
+        fake_http_status = 500;
+        fake_http_body = "";
+        fetch_busy = 1;
+        run_fetch("910", "911", gen);
+        assert(fetch_busy == 0 && fail_chan[0] == 0);
+    }
+
+    // 8. R8-6 (partial): overlay_read_command enforces exact size, EOF, magic and NUL-termination.
+    {
+        char cmd_tmpl[] = "/tmp/overlay-cmd-XXXXXX";
+        int fd = mkstemp(cmd_tmpl);
+        assert(fd >= 0);
+        close(fd);
+        overlay_command c = {.signature = OVERLAY_MAGIC, .seq = 42, .text = "mute"};
+        FILE *f = fopen(cmd_tmpl, "wb");
+        assert(f && fwrite(&c, 1, sizeof c, f) == sizeof c && fclose(f) == 0);
+        char out[48] = "";
+        assert(overlay_read_command(cmd_tmpl, out, sizeof out) == 42 && strcmp(out, "mute") == 0);
+        // Trailing byte fails EOF check.
+        f = fopen(cmd_tmpl, "ab");
+        assert(f && fputc('X', f) == 'X' && fclose(f) == 0);
+        assert(overlay_read_command(cmd_tmpl, out, sizeof out) == 0);
+        // Non-NUL-terminated text fails validation.
+        memset(c.text, 'A', sizeof c.text);
+        f = fopen(cmd_tmpl, "wb");
+        assert(f && fwrite(&c, 1, sizeof c, f) == sizeof c && fclose(f) == 0);
+        assert(overlay_read_command(cmd_tmpl, out, sizeof out) == 0);
+        unlink(cmd_tmpl);
+    }
+
+    // 9. R8-9: status.bin freshness handles permitted future timestamps without uint64 underflow.
+    {
+        assert(overlay_status_fresh(10000, 10000) == 1);
+        assert(overlay_status_fresh(10500, 10000) == 1); // +500 ms ahead: permitted
+        assert(overlay_status_fresh(11000, 10000) == 1); // +1000 ms boundary: permitted
+        assert(overlay_status_fresh(11001, 10000) == 0); // > +1000 ms ahead: rejected
+        assert(overlay_status_fresh(7001, 10000) == 1);  // 2999 ms old: fresh
+        assert(overlay_status_fresh(7000, 10000) == 0);  // 3000 ms old: stale
+        char st_tmpl[] = "/tmp/overlay-status-XXXXXX";
+        int fd = mkstemp(st_tmpl);
+        assert(fd >= 0);
+        close(fd);
+        struct { uint64_t signature, token, at_ms, updates; int32_t state; } st = {
+            OVERLAY_MAGIC, 1, 20500, 5, 2
+        };
+        FILE *f = fopen(st_tmpl, "wb");
+        assert(f && fwrite(&st, 1, sizeof st, f) == sizeof st && fclose(f) == 0);
+        status_last_ok = 0;
+        assert(running_at(st_tmpl, 20000) == 1); // +500 ms future timestamp accepted
+        st.at_ms = 17000;
+        f = fopen(st_tmpl, "wb");
+        assert(f && fwrite(&st, 1, sizeof st, f) == sizeof st && fclose(f) == 0);
+        assert(running_at(st_tmpl, 20000) == 0); // 3000 ms stale rejected
+        unlink(st_tmpl);
+    }
+
+    // 10. R8-18: failed thread creation unwinds partial workers and does not register message sink.
+    {
+        overlay_thread_create = fault_thread_create;
+        for (int fail_at_call = 1; fail_at_call <= 4; fail_at_call++) {
+            fail_create_on_call = fail_at_call;
+            create_attempt = 0;
+            fake_msg_sink = NULL;
+            fake_sink_sets = 0;
+            assert(overlay_start_workers(test_feed_worker, test_avatar_worker, test_mentions_worker) == -1);
+            assert(fake_msg_sink == NULL && fake_sink_sets == 0);
+            assert(!feed_started && !post_started && !avatar_started && !mentions_started);
+        }
+        overlay_thread_create = pthread_create;
+        fail_create_on_call = 0;
+    }
+
+    // 11. R8-7 & R8-8: bounded single-worker POST queue and synchronized shutdown drain + IDLE_LINE.
+    {
+        char dir_tmpl[] = "/tmp/overlay-shut-XXXXXX";
+        assert(mkdtemp(dir_tmpl));
+        snprintf(shutdown_test_dir, sizeof shutdown_test_dir, "%s", dir_tmpl);
+        fake_msg_sink = NULL;
+        fake_sink_sets = 0;
+        assert(overlay_start_workers(test_feed_worker, test_avatar_worker, test_mentions_worker) == 0);
+        assert(fake_msg_sink == on_message && fake_sink_sets == 1);
+
+        // R8-7: block the single post_worker on the 1st message, fill all 16 queue slots, verify 17th drops.
+        snprintf(fake_token, sizeof fake_token, "tokQ");
+        fake_http_status = 200;
+        fake_http_body = "{}";
+        post_gate_blocked = 1;
+        post_gate_entered = 0;
+        fake_http_hook = block_first_post;
+        const int posts_before = fake_http_calls;
+        assert(outgoing_enqueue(outgoing_new("800", "first")) == 0);
+        pthread_mutex_lock(&post_gate_mu);
+        while (!post_gate_entered)
+            pthread_cond_wait(&post_gate_cv, &post_gate_mu);
+        pthread_mutex_unlock(&post_gate_mu);
+        for (int i = 0; i < OVERLAY_POST_Q_CAP; i++)
+            assert(outgoing_enqueue(outgoing_new("800", "queued")) == 0);
+        // Queue is full: next message is cleanly dropped (returns -1) instead of spawning a thread.
+        assert(outgoing_enqueue(outgoing_new("800", "overflow")) == -1);
+        // Account reset drops stale queued items immediately.
+        overlay_account_reset();
+        pthread_mutex_lock(&post_mu);
+        assert(post_count == 0);
+        pthread_mutex_unlock(&post_mu);
+        // Unblock the single worker so it finishes the 1st POST cleanly.
+        pthread_mutex_lock(&post_gate_mu);
+        post_gate_blocked = 0;
+        pthread_cond_broadcast(&post_gate_cv);
+        pthread_mutex_unlock(&post_gate_mu);
+        // Enqueue one fresh message and let the worker deliver it.
+        snprintf(fake_token, sizeof fake_token, "tokQ2");
+        assert(outgoing_enqueue(outgoing_new("800", "fresh")) == 0);
+        for (int i = 0; i < 100 && fake_http_calls < posts_before + 2; i++)
+            usleep(10000);
+        assert(fake_http_calls == posts_before + 2);
+
+        // R8-8: shutdown drains feed/avatar/mentions/post workers and publishes IDLE_LINE without race.
+        overlay_stop_workers(shutdown_test_dir);
+        assert(!feed_started && !post_started && !avatar_started && !mentions_started);
+        assert(write_line_live_to(shutdown_test_dir, "3|c9|o|0||0||||||") == -1);
+        char text_path[256];
+        assert(snprintf(text_path, sizeof text_path, "%s/text.bin", shutdown_test_dir) < (int)sizeof text_path);
+        FILE *f = fopen(text_path, "rb");
+        assert(f);
+        char content[64] = "";
+        const size_t got = fread(content, 1, sizeof content - 1, f);
+        fclose(f);
+        content[got] = 0;
+        assert(strcmp(content, IDLE_LINE) == 0);
+        unlink(text_path);
+        rmdir(shutdown_test_dir);
+    }
+
+    // 12. R14-11: toggle-off keeps stop_service(); toggle-on after a stop in the same ShellUI
+    //     session calls the 5 s reload path once; first enable, startup, and account switch do not.
+    {
+        const uint64_t gen = account_gen;
+
+        // First enable (was never running/stopped) launches normally and never auto-reloads.
+        lc_reset_fakes(0);
+        overlay_lifecycle lc = {.started = 1000};
+        overlay_lifecycle_step(&lc, 1000, gen, 0, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 2500, gen, 0, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_stop_calls == 0 && lc_launch_calls == 0 && lc_reload_calls == 0 && lc_notify_calls == 0);
+        overlay_lifecycle_step(&lc, 5000, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_launch_calls == 1 && lc_reload_calls == 0 && lc_notify_calls == 0);
+        overlay_lifecycle_step(&lc, 16000, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 35000, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_launch_calls == 1 && lc_reload_calls == 0 && lc_notify_calls == 0);
+
+        // Startup (enabled at boot with autoload=0) launches once and never auto-reloads.
+        lc_reset_fakes(0);
+        lc = (overlay_lifecycle){.started = 1000};
+        overlay_lifecycle_step(&lc, 1000, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 4200, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 20000, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 35000, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_launch_calls == 1 && lc_reload_calls == 0 && lc_notify_calls == 0);
+
+        // Off-then-on after a stop in the same session calls stop_service(), notifies, and reloads once.
+        lc_reset_fakes(1);
+        lc = (overlay_lifecycle){.started = 1000, .launched = 1};
+        overlay_lifecycle_step(&lc, 10000, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 11000, gen, 0, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 11800, gen, 0, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_stop_calls == 0);
+        overlay_lifecycle_step(&lc, 12200, gen, 0, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_stop_calls == 1 && lc_reload_calls == 0 && lc_notify_calls == 0);
+        lc_up_state = 0;
+        overlay_lifecycle_step(&lc, 12400, gen, 0, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 13000, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_notify_calls == 1 && lc_reload_calls == 0 && lc_launch_calls == 0);
+        overlay_lifecycle_step(&lc, 17800, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_notify_calls == 1 && lc_reload_calls == 0 && lc_launch_calls == 0);
+        overlay_lifecycle_step(&lc, 18000, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_notify_calls == 1 && lc_reload_calls == 1 && lc_launch_calls == 0);
+        // Does not re-trigger reload or launch on subsequent ticks if worker stays down.
+        overlay_lifecycle_step(&lc, 25000, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 45000, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_notify_calls == 1 && lc_reload_calls == 1 && lc_launch_calls == 0);
+
+        // Toggling off during the 5 s countdown cancels it; re-enabling still reloads once.
+        lc_reset_fakes(1);
+        lc = (overlay_lifecycle){.started = 1000, .launched = 1};
+        overlay_lifecycle_step(&lc, 2000, gen, 0, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 3200, gen, 0, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_stop_calls == 1);
+        lc_up_state = 0;
+        overlay_lifecycle_step(&lc, 3400, gen, 0, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 4000, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_notify_calls == 1 && lc_reload_calls == 0);
+        overlay_lifecycle_step(&lc, 6000, gen, 0, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 10000, gen, 0, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_reload_calls == 0);
+        overlay_lifecycle_step(&lc, 11000, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 16000, gen, 1, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_notify_calls == 2 && lc_reload_calls == 1);
+
+        // Account switch after a stop (or during an armed countdown) does not auto-reload.
+        lc_reset_fakes(1);
+        lc = (overlay_lifecycle){.started = 1000, .launched = 1};
+        const uint64_t gen_user_a = account_gen;
+        overlay_lifecycle_step(&lc, 2000, gen_user_a, 0, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 3200, gen_user_a, 0, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_stop_calls == 1);
+        lc_up_state = 0;
+        overlay_lifecycle_step(&lc, 3400, gen_user_a, 0, 0, lc_up_state, 0, &lc_ops);
+        overlay_account_reset();
+        const uint64_t gen_user_b = account_gen;
+        assert(gen_user_b != gen_user_a);
+        overlay_lifecycle_step(&lc, 4000, gen_user_b, 1, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 10000, gen_user_b, 1, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 25000, gen_user_b, 1, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_reload_calls == 0 && lc_notify_calls == 0);
+
+        lc_reset_fakes(1);
+        lc = (overlay_lifecycle){.started = 1000, .launched = 1};
+        const uint64_t gen_c1 = account_gen;
+        overlay_lifecycle_step(&lc, 2000, gen_c1, 0, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 3200, gen_c1, 0, 0, lc_up_state, 0, &lc_ops);
+        lc_up_state = 0;
+        overlay_lifecycle_step(&lc, 3400, gen_c1, 0, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 4000, gen_c1, 1, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_notify_calls == 1 && lc_reload_calls == 0);
+        overlay_account_reset();
+        const uint64_t gen_c2 = account_gen;
+        overlay_lifecycle_step(&lc, 6000, gen_c2, 1, 0, lc_up_state, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 10000, gen_c2, 1, 0, lc_up_state, 0, &lc_ops);
+        assert(lc_reload_calls == 0);
+    }
+
+    puts("overlay account reset, fetch merge/selection, cmd EOF, status freshness, bounded post queue and worker lifecycle passed");
     return 0;
 }
