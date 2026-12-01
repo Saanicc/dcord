@@ -8,7 +8,7 @@ fetch() {
     local url=$1 sha=$2 archive=$3
     if [[ ! -f $archive ]]; then
         curl --fail --location --connect-timeout 20 --max-time 300 \
-            --retry 3 --retry-max-time 600 "$url" -o "$archive.part"
+            --retry 5 --retry-all-errors --retry-delay 10 --retry-max-time 600 "$url" -o "$archive.part"
         printf '%s  %s\n' "$sha" "$archive.part" | sha256sum --check --quiet
         mv -- "$archive.part" "$archive"
     fi
