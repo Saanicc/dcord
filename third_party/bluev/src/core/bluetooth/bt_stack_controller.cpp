@@ -284,11 +284,13 @@ bool BtStack::start()
     }
     if (m_external && !bringUpAdapterFirmware())
     {
+        m_transport.close(); // a retry must not leak the open device
         return false;
     }
     readBufferSize();
     if (!identifyController())
     {
+        m_transport.close(); // a retry must not leak the open device
         return false;
     }
     logControllerSettings();
