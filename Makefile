@@ -207,7 +207,7 @@ test: $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUI
 		$(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/gif-frames-test \
 		$(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/bt-bounds-test $(HOST_BUILD)/crash-hook-test $(HOST_BUILD)/release-test $(HOST_BUILD)/usb-headset-rescue-test \
 		$(HOST_BUILD)/uac-review-test $(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test \
-		$(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test $(HOST_BUILD)/ds5-usb-test \
+		$(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/usb-headset-driver-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test $(HOST_BUILD)/ds5-usb-test \
 		$(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test \
 		$(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test $(HOST_BUILD)/client-session-test $(HOST_BUILD)/ime-reset-test $(HOST_BUILD)/chat-actions-test capture-test controller-audio-test
 	./$(HOST_BUILD)/app-mic-owner-test
@@ -232,6 +232,7 @@ test: $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUI
 	./$(HOST_BUILD)/bt-profile-test
 	./$(HOST_BUILD)/resample-test
 	./$(HOST_BUILD)/usb-headset-test
+	./$(HOST_BUILD)/usb-headset-driver-test
 	./$(HOST_BUILD)/call-mix-test
 	./$(HOST_BUILD)/uac-desc-test
 	./$(HOST_BUILD)/pcm-engine-test
@@ -346,6 +347,10 @@ $(HOST_BUILD)/resample-test: tests/resample.c src/resample.c src/resample.h
 $(HOST_BUILD)/usb-headset-test: tests/usb_headset.c src/usb_headset_audio.h src/uac_desc.h
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -o $@ $< -lm $(HOST_LDFLAGS)
+
+$(HOST_BUILD)/usb-headset-driver-test: tests/usb_headset_driver.cpp src/usb_headset.cpp src/usb_headset.h src/usb_headset_audio.h src/uac_desc.h src/usb_headset_rescue.h src/call_mix.h src/audio_limiter.h src/headset_volume.h $(wildcard tests/usb_driver_stubs/dev/usb/*.h)
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -pthread -Itests/usb_driver_stubs -Isrc -I$(CJSON) $(OPUS_INCLUDES) $(HOST_DAVE_INC) -o $@ $< -lm $(HOST_LDFLAGS)
 
 $(HOST_BUILD)/call-mix-test: tests/call_mix.cpp src/call_mix.h src/audio_limiter.h src/voice_audio_format.h src/prefs.h
 	@mkdir -p $(@D)
