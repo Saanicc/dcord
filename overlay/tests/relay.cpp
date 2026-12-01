@@ -53,7 +53,9 @@ static void hook_diagnostics(){
     for(auto& c:counters){c.in=0;c.out=0;c.stage=0;}
     last_upd_ms=0;logs.clear();
 }
-static unsigned personal_opens,main_opens,closes;
+static unsigned personal_opens,main_opens,closes, mic_opens;
+static int mic_close_failures;
+static std::vector<std::uint8_t> sent;
 static int user_rc,foreground_user,personal_rc,main_rc;
 static int init(){return 0;}
 static int foreground(int* user){*user=foreground_user;return user_rc;}
@@ -65,7 +67,8 @@ static int open(int user,int type,int index,unsigned grain,unsigned rate,unsigne
 static int close(int handle){assert(handle==17||handle==18);++closes;return 0;}
 static ssize_t send(int,const void* bytes,size_t n,int){
     auto* frame=static_cast<const std::uint8_t*>(bytes);
-    assert(n==4&&frame[0]=='S'&&frame[1]==relay_worker.status());return ssize_t(n);
+    assert((n==4&&frame[0]=='S'&&frame[1]==relay_worker.status()) || (n==8&&frame[0]=='A'));
+    sent.insert(sent.end(),frame,frame+n);return ssize_t(n);
 }
 static void ports(){
     static_assert(optional(UserGetForegroundUser)&&optional(AudioOutOpen));
@@ -97,6 +100,52 @@ static void ports(){
     r.wanted=1;assert(r.update_audio()&&r.out==18&&personal_opens==0);
     r.close_audio();r.fd=-1;
 }
+static int mic_open(int user,int type,int index,unsigned grain,unsigned rate,unsigned format){
+    assert(user==foreground_user&&type==0&&index==0&&grain==256&&rate==48000&&format==1);
+    ++mic_opens;return 23;
+}
+static int mic_close(int handle){
+    assert(handle==23);++closes;
+    if(mic_close_failures<0)return -1;
+    if(mic_close_failures){--mic_close_failures;return -1;}
+    return 0;
+}
+static void mic_ownership(){
+    auto& r=relay_worker;r.fd=42;r.wanted=0;r.in=-1;r.out=-1;r.tx_len=0;
+    request.functions[AudioInOpen]=reinterpret_cast<std::uintptr_t>(mic_open);
+    request.functions[AudioInClose]=reinterpret_cast<std::uintptr_t>(mic_close);
+    foreground_user=7;user_rc=0;mic_opens=closes=0;mic_close_failures=0;sent.clear();
+    assert(r.update_audio()&&mic_opens==0); // Default-closed before any core grant.
+    const std::uint8_t generation[]={9,0,0,0};
+    assert(RelayWorker::frame(&r,'C',2,generation,4));
+    assert(r.update_audio()&&r.in==23&&mic_opens==1);
+    assert(RelayWorker::frame(&r,'C',0,generation,4));
+    mic_close_failures=1;sent.clear();
+    assert(r.update_audio()&&r.in==-1&&closes==2);
+    assert(sent.size()==12&&sent[0]=='S'&&!(sent[1]&2));
+    assert(sent[4]=='A'&&sent[8]==9); // ACK follows successful close, carries generation.
+    sent.clear();assert(r.update_audio()&&sent.empty()&&mic_opens==1);
+    assert(!RelayWorker::frame(&r,'C',2,nullptr,0)); // Legacy control cannot grant capture.
+    assert(RelayWorker::frame(&r,'C',2,generation,4));
+    assert(r.update_audio()&&r.in==23&&mic_opens==2);
+    assert(r.close_audio()&&r.in==-1);
+    assert(RelayWorker::frame(&r,'C',2,generation,4));
+    assert(r.update_audio()&&r.in==23);
+    mic_close_failures=-1;sent.clear();logs.clear();
+    unsigned before=closes;
+    assert(RelayWorker::frame(&r,'C',0,generation,4));
+    assert(r.update_audio()&&r.in==-1&&closes==before+3);
+    assert(sent.size()==12&&sent[4]=='A'&&sent[8]==9);
+    assert(logs.back().find("treating as closed")!=std::string::npos);
+    // Disconnect/teardown releases output too, even when all mic closes fail.
+    r.in=23;r.out=18;before=closes;
+    assert(r.close_audio()&&r.in==-1&&r.out==-1&&closes==before+4);
+    r.mic_ack_pending=true;r.mic_generation=123;
+    r.reset_link();sent.clear();
+    assert(!r.mic_ack_pending&&!r.mic_generation&&r.update_audio()&&sent.empty());
+    r.fd=-1;
+}
+
 }
 static unsigned frames,play_bytes;
 static int frame(void*,std::uint8_t type,std::uint8_t flags,const std::uint8_t*,unsigned n){
@@ -204,4 +253,4 @@ static void jitter(){
     }
     assert(played>1800&&primes==1);
 }
-int main(){relay_test::hook_diagnostics();relay_test::ports();framing();drift();priming();jitter();puts("PASS: relay MAIN-only safety, failure and reopen, fragmented/unknown/oversize frames, Q16 drift, phase continuity, queue cap, priming, jitter, dropout-only underruns");}
+int main(){relay_test::hook_diagnostics();relay_test::ports();relay_test::mic_ownership();framing();drift();priming();jitter();puts("PASS: relay MAIN-only safety, failure and reopen, fragmented/unknown/oversize frames, Q16 drift, phase continuity, queue cap, priming, jitter, dropout-only underruns");}

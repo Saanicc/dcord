@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Two threads, neither ever waits on the other or on the game thread:
-//   mic thread:  opens sceAudioIn while wanted, reads 256-frame grains, keeps
+//   mic thread:  opens sceAudioIn while wanted and granted, reads grains, keeps
 //                the level meter, pushes mono S16 into a ring. Opens and
 //                closes the port itself (nothing else touches the handle).
 //   link thread: owns the socket to 127.0.0.1:9042 (non-blocking). Sends mic
@@ -38,8 +38,8 @@ class VoiceAudio
     void start(int user);
     void stop();
 
-    // Called once a frame. link: the core says connected. mic: connected and
-    // not muted. playback: connected and not deafened.
+    // Called once a frame. link: the core says connected. mic: call intent,
+    // also gated by the core's exclusive grant. playback: not deafened.
     void set_wanted(bool link, bool mic, bool playback)
     {
         want_link_.store(link, std::memory_order_relaxed);
@@ -106,6 +106,9 @@ class VoiceAudio
     std::atomic<bool> want_link_{false};
     std::atomic<bool> want_mic_{false};
     std::atomic<bool> want_playback_{false};
+    // Generation-tagged command; ACK follows close or bounded failure retirement.
+    std::atomic<std::uint64_t> mic_command_{256}, mic_closed_{256};
+    std::atomic<bool> mic_finished_{false};
     std::atomic<float> level_{0.0f};
     PcmRing mic_ring_;
     audio::StreamRing playback_{1u << 14};

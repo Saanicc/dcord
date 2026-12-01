@@ -95,29 +95,36 @@ little-endian. Payloads are at most 4,096 bytes.
 
 | Direction | Type | Payload and flags |
 | --- | --- | --- |
-| Core to relay | `C` | No payload. Bit 0 requests playback; bit 1 requests microphone capture. |
+| Core to relay | `C` | LE32 ownership generation. Bit 0 requests playback; bit 1 grants exclusive microphone capture. |
+| Relay to core | `A` | LE32 generation acknowledging microphone close (or retirement after three failed close attempts). |
 | Core to relay | `P` | Stereo S16LE, 48 kHz; length divisible by four. |
 | Relay to core | `M` | Mono S16LE, 48 kHz; even length. |
 | Relay to core | `S` | No payload. Bits 0/1 report AudioOut/AudioIn open; bit 2 reports mic unavailable. |
 
 Unknown frame types are consumed and skipped. Invalid sizes disconnect.
-Partial headers, payloads and writes preserve framing. A full transmit queue
-disconnects rather than dropping part of a frame.
+Partial headers, payloads and writes preserve framing. On core playback queue
+pressure, whole unsent playback frames are discarded; partial frames and controls
+are retained. The socket stays open for control messages and eventual EOF.
 The wire contract is in `../../../src/voice_relay.h`.
 
-### Routing and microphone liveness
+### Routing and microphone ownership
 
 TV / Controller is picker choice 1, using the existing `ROUTE_APP` owner.
 Each direction chooses its transport independently:
 
 - Output uses the connected relay, otherwise the app PCM socket.
-- Input prefers the connected app if mic bytes arrived within 500 ms, or capture
-  became wanted less than 1,000 ms ago. Capture is wanted only during a call,
-  while unmuted and not deafened. Each transition to wanted renews that grace.
-- Otherwise Input uses the relay if connected and its mic is available.
-  If not, it falls back to the app socket.
-- Both used and discarded app mic bytes refresh liveness. A resumed app can
-  take input back even though its socket stayed connected during suspension.
+- Console input prefers a connected relay with an available mic, otherwise the app.
+  The relay is a persistent ShellUI service; panel visibility and app suspension
+  do not change this priority.
+- Capture is wanted only during an unmuted, undeafened call with TV / Controller
+  selected as input. External USB/BT inputs require neither native AudioIn port.
+- The core revokes the old producer and waits for `A(generation)` before granting
+  another. A connected suspended producer remains reachable; no timeout alone
+  proves closure. A hard socket/protocol failure retires the unreachable owner.
+- Each producer tries AudioIn close at most three times, logs persistent failure,
+  then treats the handle as closed so handoff and teardown can finish.
+- The native app opts into this framing on port 9042 with `@` before its core key.
+  App, core and relay must use matching protocol versions.
 
 Automatic keeps normal device priority. Its app fallback uses these same relay rules.
 A lost relay does not rewrite saved picks. Transport changes clear stale playback
@@ -133,7 +140,8 @@ with a controller connected by Bluetooth or USB.
 
 The core sends directional control changes. Standby closes AudioOut and AudioIn.
 Mute and deafen close the directions they disable. The relay keeps its mic closed
-while app input wins. Mic failure is latched unavailable for that connection.
+unless the core grants it exclusive capture. Mic failure is latched unavailable
+for that connection.
 
 ### Loading and pending picks
 

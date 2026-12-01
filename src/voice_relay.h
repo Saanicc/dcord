@@ -5,6 +5,13 @@
 #include <stddef.h>
 #include <string.h>
 #define VOICE_RELAY_MAX 4096
+/* Shared by relay :9046 and framed app :9042 ("@" before the 64-byte key).
+ * C: flags bit 0 playback, bit 1 exclusive mic grant; LE32 revoke generation.
+ * A: LE32 generation acknowledged after close or bounded close-failure retirement.
+ * P/M: stereo playback / mono capture S16 PCM. S: relay port status.
+ * Native clients must ship with the matching core; legacy raw PCM has no
+ * AudioIn ownership protocol and is retained for non-native PCM producers.
+ */
 /* Incremental, bounded framing; unknown types still consume their whole payload. */
 typedef struct {
     uint8_t header[4], payload[VOICE_RELAY_MAX];
@@ -32,6 +39,25 @@ static inline int voice_relay_feed(voice_relay_parser *p, const uint8_t *bytes, 
         }
     }
     return 1;
+}
+/* Drop only whole unsent playback frames. Preserve the remainder of a frame
+ * already on the wire and all control frames, including close ACKs. */
+static inline size_t voice_relay_prune_playback(uint8_t *tx, size_t length,
+                                               const voice_relay_parser *sent)
+{
+    size_t keep = 0;
+    if (sent->used) {
+        uint8_t header[4]; memcpy(header, sent->header, 4);
+        if (sent->used < 4) memcpy(header + sent->used, tx, 4 - sent->used);
+        keep = 4 + (header[2] | (unsigned)header[3] << 8) - sent->used;
+    }
+    size_t at = keep, write = keep;
+    while (at < length) {
+        size_t n = 4 + (tx[at + 2] | (unsigned)tx[at + 3] << 8);
+        if (tx[at] != 'P') { memmove(tx + write, tx + at, n); write += n; }
+        at += n;
+    }
+    return write;
 }
 static inline void voice_relay_header(uint8_t *out, uint8_t type, uint8_t flags, unsigned len)
 {
