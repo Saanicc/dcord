@@ -689,6 +689,8 @@ bool Chat::update(const discord::Snapshot &s, const hui::InputFrame &input, floa
         const std::vector<OnMessage> here = on_message(fm);
         const int quick = kActionCount, on = kActionCount + kReactionCount;
         const int entries = on + static_cast<int>(here.size());
+        // The focused reaction (or action) can go while the menu is open: keep the focus in it.
+        action_ = std::clamp(action_, 0, entries - 1);
         const Act at = action_ < kActionCount ? acts[static_cast<std::size_t>(action_)].act : Act::react;
         auto chosen = [&](Act a) { return input.is_pressed(Action::confirm) && action_ < kActionCount && at == a; };
         if (input.nav != Direction::none)
@@ -795,7 +797,10 @@ bool Chat::update(const discord::Snapshot &s, const hui::InputFrame &input, floa
                 r.emoji = kReactions[action_ - quick];
             else // one already on the message: yours comes off, else it is added
             {
-                const OnMessage &o = here[static_cast<std::size_t>(action_ - on)];
+                const auto index = static_cast<std::size_t>(action_ - on);
+                if (index >= here.size())
+                    return true;
+                const OnMessage &o = here[index];
                 r.emoji = o.id.empty() ? o.text : o.text + ":" + o.id;
                 r.remove = o.me;
             }

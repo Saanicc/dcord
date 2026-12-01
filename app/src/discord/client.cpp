@@ -199,30 +199,35 @@ Reply failed(Reply reply, const char *stage, int fd = -1)
     return reply;
 }
 
-std::atomic<bool> g_fallback{false}; // the previous version's core was sent
+std::atomic<bool> g_fallback{false}; // a compatible fallback answered this launch
+bool g_fallback_sent = false; // a complete fallback upload awaits a usable state
+std::string g_fallback_version; // bind retention to the version that answered
+std::chrono::steady_clock::time_point g_last_start{};
 
 // The core ships inside the app: when nothing answers on its port, hand the
 // bundled payload to elfldr on this console. A core that finds the port taken
 // exits, so a retry while one is starting does no harm. The fourth send in a row with
 // no answer between is the previous version's core (if the update left one): the new
-// one does not run. A sign-out or a core replacement that starts one is no such row.
+// one does not run. Once confirmed compatible, keep using it for this launch,
+// including retries after a disconnect. An explicit update restarts the app.
 static int sends = 0; // since a core last answered
 void start_core()
 {
-    static auto last = std::chrono::steady_clock::time_point{};
+    auto &last = g_last_start;
     const auto now = std::chrono::steady_clock::now();
-    if (last != decltype(last){} && now - last < std::chrono::seconds(20))
+    if (last != std::chrono::steady_clock::time_point{} && now - last < std::chrono::seconds(20))
         return;
     last = now;
     FILE *f = nullptr;
-    if (++sends >= 4) {
+    if (++sends >= 4 || g_fallback) {
         f = std::fopen("/app0/assets/dcord.prev.elf", "rb");
         // ponytail: a pre-Dcord fallback core runs without overlay or Go Live (it asks for the old
         // asset names); it only has to get the user back in to update or roll back.
         if (!f) // Updaters through v0.6.0-alpha.2 keep the old core under this name.
             f = std::fopen("/app0/assets/ps5-discord.prev.elf", "rb");
     }
-    g_fallback = f != nullptr;
+    const bool fallback = f != nullptr;
+    g_fallback_sent = false;
     if (!f)
         f = std::fopen("/app0/assets/dcord.elf", "rb");
     if (!f) // An older package or a partially swapped assets directory.
@@ -249,8 +254,9 @@ void start_core()
         for (ssize_t w; sent < elf.size() && (w = send(fd, elf.data() + sent, elf.size() - sent, 0)) > 0;)
             sent += static_cast<std::size_t>(w);
     close(fd);
+    g_fallback_sent = fallback && !elf.empty() && sent == elf.size();
     hui::sys::log("[CLIENT] core not answering: sent the %s core to elfldr (%zu of %zu bytes)",
-                  g_fallback ? "previous (fallback)" : "bundled", sent, elf.size());
+                  fallback ? "previous (fallback)" : "bundled", sent, elf.size());
 }
 
 // The version the app and its bundled core were built as (tools/build.sh); "" on the host.
@@ -1296,8 +1302,19 @@ void Client::poll_state()
     // and the bundled one starts once it is gone. Not in the middle of a call unless the old
     // core cannot serve this app at all; once per launch, so a mismatched build cannot loop.
     const std::string theirs = text(state, "version");
+    // An attempted upload is not proof that its core started. Confirm only a usable,
+    // compatible state after a complete fallback send; HTTP errors cannot bless it.
+    if (g_fallback_sent && api_ok && !theirs.empty() && theirs != bundled_version())
+    {
+        g_fallback = true;
+        g_fallback_version = theirs;
+    }
+    g_fallback_sent = false;
+    if (g_fallback && (!api_ok || theirs != g_fallback_version))
+        g_fallback = false;
+    const bool keep_fallback = g_fallback && api_ok && theirs == g_fallback_version;
     // The old one on its way out (Go Live gives the controller back first: up to 30 s).
-    if (replaced_core_ && theirs == replaced_version_ && now_ms() - replaced_ms_ < 60000)
+    if (!keep_fallback && replaced_core_ && theirs == replaced_version_ && now_ms() - replaced_ms_ < 60000)
     {
         core_connection_.restart();
         snapshot_.connection = Connection::starting;
@@ -1307,7 +1324,7 @@ void Client::poll_state()
         publish();
         return;
     }
-    const bool other_core = !replaced_core_ && !bundled_version().empty() && theirs != bundled_version();
+    const bool other_core = !replaced_core_ && !keep_fallback && !bundled_version().empty() && theirs != bundled_version();
     if (other_core && api_ok && !voice_known_)
     {
         // Whether a call keeps the old core is not known yet: wait for /api/voice rather than

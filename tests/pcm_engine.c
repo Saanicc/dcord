@@ -1446,7 +1446,7 @@ static void r6_before_hook(int32_t user, int muted)
     } else if (r6_race_mode == 2 && muted) {
         r6_race_mode = 0;
         system_mute_before_hook = NULL;
-        voice_leave();
+        voice_leave_deferred(); // quit queues release while the mute write is in flight
     } else if (r6_race_mode == 4 && muted) {
         r6_race_mode = 0;
         system_mute_before_hook = NULL;
@@ -2211,7 +2211,8 @@ static void gated_mute_end(void)
 
 static void *end_call_thread(void *quitting)
 {
-    if (quitting) voice_mute_shutdown();
+    if (quitting == (void *)2) voice_leave_deferred();
+    else if (quitting) voice_mute_shutdown();
     else voice_leave();
     pthread_mutex_lock(&mute_gate);
     leave_done = 1;
@@ -2250,6 +2251,17 @@ static void threaded_mute(void)
     close(app);
     wait_flag(0, 0);
     pthread_t leaving;
+    // Quit's call-end step must finish while poll IPC still owns sys_mu.
+    // Replacing deferred leave with the old synchronous leave times out here.
+    assert(pthread_create(&leaving, NULL, end_call_thread, (void *)2) == 0);
+    mute_gate_wait(&leave_done);
+    assert(pthread_join(leaving, NULL) == 0);
+    assert(!voice_wanted() && sim_user_muted[0] == 1);
+    voice_op4 request;
+    assert(voice_take_request(&request) && !request.channel[0]);
+    pthread_mutex_lock(&mute_gate);
+    leave_done = 0;
+    pthread_mutex_unlock(&mute_gate);
     assert(pthread_create(&leaving, NULL, end_call_thread, NULL) == 0);
     for (int i = 0; i < 3000 && voice_wanted(); ++i) usleep(1000);
     assert(!voice_wanted());
@@ -2290,6 +2302,8 @@ static void threaded_mute(void)
     assert(pthread_create(&leaving, NULL, end_call_thread, (void *)1) == 0);
     for (int i = 0; i < 3000 && sim_user_failures[0] == failures; ++i) usleep(1000);
     assert(sim_user_failures[0] > failures);
+    // Failed releases must survive the old three-second shutdown cutoff.
+    usleep(3500000);
     pthread_mutex_lock(&mute_gate);
     assert(!leave_done); // quit barrier cannot return after failed release
     pthread_mutex_unlock(&mute_gate);

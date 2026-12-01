@@ -11,7 +11,7 @@ SDK := $(abspath $(PS5_PAYLOAD_SDK))
 CXX_PS5 := $(SDK)/bin/prospero-clang++
 CC_PS5 := $(SDK)/bin/prospero-clang
 export LLVM_CONFIG
-HASH_SOURCES := src/core/hook_diagnostics.hpp src/core/worker.cpp src/core/relay_worker.inc src/core/relay_audio.hpp ../src/voice_relay.h src/core/protocol.hpp src/core/hook.hpp src/core/parent.cpp src/core/log_rotation.hpp \
+HASH_SOURCES := src/core/hook_diagnostics.hpp src/core/worker.cpp src/core/relay_worker.inc src/core/relay_audio.hpp ../src/voice_relay.h src/core/protocol.hpp src/core/hook.hpp src/core/parent.cpp src/core/legacy_locks.hpp ../src/data_path_errors.h src/core/log_rotation.hpp \
              src/app/overlay_ui.hpp src/app/overlay_buttons.hpp ../src/settings_help.h ../src/settings_help_lookup.h src/app/overlay_app.cpp src/app/discord_app.inc src/app/live_pill.hpp vendor/shellui-loader/prologue.hpp
 LAB_SOURCES := $(filter-out src/app/discord_app.inc,$(HASH_SOURCES)) src/app/pill_lab.inc src/app/pill_lab_model.hpp
 LAB_BUILD_ID := $(shell cat $(LAB_SOURCES) | sha256sum | cut -c1-16)
@@ -137,10 +137,15 @@ $(HOST_BUILD)/log-rotation-test: tests/log_rotation.cpp src/core/log_rotation.hp
 $(HOST_BUILD)/remote-call-test: tests/remote_call.cpp $(VENDOR)/remote_call.cpp $(VENDOR)/remote_call.hpp $(VENDOR)/pt.c $(VENDOR)/pt.h tests/fake/machine/reg.h
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) $(HOST_LDFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror $(HOST_LEGACY_ASAN) -fno-omit-frame-pointer -I$(VENDOR) -Itests/fake tests/remote_call.cpp -o $@
+$(HOST_BUILD)/legacy-locks-test: tests/legacy_locks.cpp src/core/legacy_locks.hpp ../src/data_path_errors.h
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_CXXFLAGS) $(HOST_LDFLAGS) -std=c++20 -Wall -Wextra -Werror $(HOST_LEGACY_ASAN) $< -o $@
 $(HOST_BUILD)/stable-injector-test: tests/stable_injector.cpp $(VENDOR)/stable_shellui_injector.cpp $(VENDOR)/payload_args.inc $(VENDOR)/payload_resources.h $(VENDOR)/pt.h $(VENDOR)/remote_call.hpp $(VENDOR)/stable_shellui_injector.hpp tests/fake/machine/reg.h tests/fake/ps5/kernel.h tests/fake/ps5/nid.h
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) $(HOST_LDFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror $(HOST_LEGACY_ASAN) -fno-omit-frame-pointer -I$(VENDOR) -Itests/fake tests/stable_injector.cpp -o $@
-test: $(HOST_BUILD)/stable-injector-test $(HOST_BUILD)/log-rotation-test $(HOST_BUILD)/remote-call-test $(HOST_BUILD)/relay-test $(HOST_BUILD)/safety-test $(HOST_BUILD)/worker-test $(HOST_BUILD)/discord-app-test $(HOST_BUILD)/lab-raster-test $(HOST_BUILD)/lab-app-test
+
+test: $(HOST_BUILD)/legacy-locks-test $(HOST_BUILD)/stable-injector-test $(HOST_BUILD)/log-rotation-test $(HOST_BUILD)/remote-call-test $(HOST_BUILD)/relay-test $(HOST_BUILD)/safety-test $(HOST_BUILD)/worker-test $(HOST_BUILD)/discord-app-test $(HOST_BUILD)/lab-raster-test $(HOST_BUILD)/lab-app-test
+	./$(HOST_BUILD)/legacy-locks-test
 	./$(HOST_BUILD)/log-rotation-test
 	./$(HOST_BUILD)/remote-call-test
 	./$(HOST_BUILD)/stable-injector-test

@@ -84,9 +84,11 @@ static unsigned console_generation, mute_revision;
 static int console_dirty, console_want;
 static pthread_cond_t console_changed = PTHREAD_COND_INITIALIZER;
 static pthread_t console_thread;
-#define CONSOLE_STOP_MS 3000 // a release that keeps failing must not hold up quit
-static int console_started, console_stopping;
-static int64_t console_stop_ms; // quit waits at most CONSOLE_STOP_MS for owned releases
+// Quit keeps retrying owned releases, but a console mute service that never answers must
+// not keep the core alive forever: after this long it exits and logs the pending release.
+#define CONSOLE_STOP_MS 10000
+static int console_started, console_stopping, console_exited;
+static int64_t console_stop_ms;
 static unsigned console_wake;
 static _Thread_local int console_draining;
 
@@ -268,7 +270,7 @@ static void flags_locked(void)
     }
 }
 
-// One serialized drain; leave/shutdown wait for the holder. Reentrant test hooks
+// One serialized drain; synchronous leave waits for the holder. Reentrant test hooks
 // only queue intent, which this drain reconciles before clearing software mute.
 static void console_drain(int wait)
 {
@@ -364,13 +366,17 @@ static void *console_main(void *unused)
         if (console_stopping && ((!console_owner && !releases) || mono_ms() - console_stop_ms > CONSOLE_STOP_MS)) {
             if (console_owner || releases)
                 LOG("voice: quitting with a console mic release still pending");
+            console_exited = 1;
             pthread_mutex_unlock(&lock);
             return NULL;
         }
         unsigned seen = console_wake;
         pthread_mutex_unlock(&lock);
         release_try();
-        vau_system_mute_poll();
+        pthread_mutex_lock(&lock);
+        int stopping = console_stopping;
+        pthread_mutex_unlock(&lock);
+        if (!stopping) vau_system_mute_poll();
         pthread_mutex_lock(&lock);
         int64_t delay = 250, now = release_now();
         for (mute_owner *job = releases; job; job = job->next)
@@ -403,9 +409,26 @@ void voice_mute_shutdown(void)
     console_stop_ms = mono_ms();
     console_notify_locked();
     pthread_mutex_unlock(&lock);
-    voice_leave();
-    if (console_started)
-        pthread_join(console_thread, NULL); // keep retrying owned releases before process exit
+    // Teardown has already returned the controller. Do not cancel an in-flight
+    // mute: when it returns, the worker records the write and releases its owner.
+    // Keep the process alive while releases retry (up to CONSOLE_STOP_MS), not exit muted by us.
+    voice_leave_deferred();
+    if (!console_started)
+        return;
+    // The worker checks its deadline between attempts; a mute IPC call that never returns
+    // would hold it forever, so quit waits a little longer than that and then moves on.
+    int exited = 0;
+    for (int64_t start = mono_ms(); !exited && mono_ms() - start < CONSOLE_STOP_MS + 2000; usleep(20000)) {
+        pthread_mutex_lock(&lock);
+        exited = console_exited;
+        pthread_mutex_unlock(&lock);
+    }
+    if (exited) {
+        pthread_join(console_thread, NULL);
+    } else {
+        LOG("voice: console mute call did not return; quitting without it");
+        pthread_detach(console_thread);
+    }
 }
 
 void voice_join(const char *guild_id, const char *channel_id)
@@ -515,7 +538,7 @@ void voice_refuse(const char *why)
     pthread_mutex_unlock(&lock);
 }
 
-void voice_leave(void)
+void voice_leave_deferred(void)
 {
     pthread_mutex_lock(&lock);
     stop_locked();
@@ -525,6 +548,11 @@ void voice_leave(void)
     err_text[0] = 0;
     set_state_locked(V_IDLE);
     pthread_mutex_unlock(&lock);
+}
+
+void voice_leave(void)
+{
+    voice_leave_deferred();
     // Wait through polling/other IPC; failures remain with the independent retry worker.
     console_drain(1);
 }
