@@ -27,6 +27,7 @@ namespace bluev
 class UsbHciTransport final : public IHciTransport
 {
   public:
+    bool aclOutBusy() const override { return m_pending[kAclOut]; }
     // `consoleNode`: the node used when select() names none (the console's own chip).
     UsbHciTransport(IUsbDevice& device, IClock& clock, const char* consoleNode);
     ~UsbHciTransport() override;

@@ -203,7 +203,7 @@ $(HOST_BUILD)/%.o: %.c
 	@mkdir -p $(@D)
 	@$(HOST_CC) $(if $(filter .deps/%,$<),-w) $(HOST_CFLAGS) $(if $(filter src/% tests/%,$<),-Werror) -MMD -MP -c $< -o $@
 
-test: $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUILD)/app-mic-owner-test $(HOST_BUILD)/mic-owner-test $(HOST_BUILD)/relay-mic-test $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/overlay-account-test \
+test: $(HOST_BUILD)/bt-radio-test $(HOST_BUILD)/bt-storage-test $(HOST_BUILD)/aacp-decoder-test $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUILD)/app-mic-owner-test $(HOST_BUILD)/mic-owner-test $(HOST_BUILD)/relay-mic-test $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/overlay-account-test \
 		$(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/gif-frames-test \
 		$(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/bt-bounds-test $(HOST_BUILD)/crash-hook-test $(HOST_BUILD)/release-test $(HOST_BUILD)/usb-headset-rescue-test \
 		$(HOST_BUILD)/uac-review-test $(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test \
@@ -217,6 +217,9 @@ test: $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUI
 	./$(HOST_BUILD)/release-test
 	./$(HOST_BUILD)/usb-headset-rescue-test
 	./$(HOST_BUILD)/uac-review-test
+	./$(HOST_BUILD)/bt-radio-test
+	./$(HOST_BUILD)/bt-storage-test
+	./$(HOST_BUILD)/aacp-decoder-test
 	./$(HOST_BUILD)/bt-session-test
 	./$(HOST_BUILD)/bt-bounds-test
 	./$(HOST_BUILD)/png-decode-test
@@ -316,18 +319,40 @@ BT_BOUNDS_SBC := $(addprefix $(HOST_BUILD)/tests/bt_sbc/,sbc.o sbc_primitives.o)
 BT_BOUNDS_INPUTS := $(BLUEV)/src/core/bluetooth/bt_stack_controller.cpp src/bt/hfp_ag.cpp src/bt/hfp_ag.hpp $(BLUEV)/src/core/bluetooth/bt_stack_events.cpp \
 	$(BLUEV)/src/core/bluetooth/bt_stack_sco.cpp $(BLUEV)/src/core/bluetooth/bt_stack.hpp \
 	$(BLUEV)/src/core/audio/a2dp_streamer.cpp $(BLUEV)/src/core/audio/a2dp_params.cpp
-$(HOST_BUILD)/bt-bounds-test: tests/bt_bounds.cpp $(BT_BOUNDS_INPUTS) $(BT_BOUNDS_SUPPORT) $(BT_BOUNDS_SBC)
+$(HOST_BUILD)/bt-bounds-test: tests/bt_bounds.cpp $(HOST_BUILD)/src/resample.o src/bt/hfp_sdp.hpp $(BT_BOUNDS_INPUTS) $(BT_BOUNDS_SUPPORT) $(BT_BOUNDS_SBC)
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) \
 		-ffunction-sections -fdata-sections $(HEADSET_INC) -I$(CJSON) -Wl,--gc-sections \
-		-o $@ $< $(BT_BOUNDS_SUPPORT) $(BT_BOUNDS_SBC) $(HOST_LDFLAGS)
+		-o $@ $< $(BT_BOUNDS_SUPPORT) $(BT_BOUNDS_SBC) $(HOST_BUILD)/src/resample.o -lm $(HOST_LDFLAGS)
 
 
-BT_SESSION_INPUTS := $(addprefix $(BLUEV)/src/core/bluetooth/,bt_stack.cpp bt_stack_events.cpp bt_stack_l2cap.cpp bt_stack_link.cpp usb_hci_transport.cpp hci_packet_queue.cpp)
+BT_SESSION_INPUTS := $(BLUEV)/src/core/audio/a2dp_session.cpp src/bt/hfp_sdp.hpp $(addprefix $(BLUEV)/src/core/bluetooth/,bt_stack.cpp bt_stack_events.cpp bt_stack_l2cap.cpp bt_stack_link.cpp usb_hci_transport.cpp hci_packet_queue.cpp)
 $(HOST_BUILD)/bt-session-test: tests/bt_session.cpp $(HOST_BUILD)/src/resample.o $(BT_SESSION_INPUTS) $(BT_BOUNDS_SUPPORT) $(BT_BOUNDS_INPUTS) src/bt/aacp_mic.cpp src/bt/aacp_mic.hpp src/bt/aacp_control.hpp $(BLUEV)/src/platform/ps5/ugen_device.cpp $(BLUEV)/src/platform/ps5/ugen_device.hpp $(BLUEV)/src/core/hfp/iso.hpp $(wildcard tests/usb_stubs/dev/usb/*.h) $(wildcard $(BLUEV)/src/core/ports/*.hpp) $(BLUEV)/src/core/bluetooth/usb_hci_transport.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) \
-		-ffunction-sections -fdata-sections $(HEADSET_INC) -I$(CJSON) -Itests/usb_stubs -Wl,--gc-sections \
+		-ffunction-sections -fdata-sections $(HEADSET_INC) -I$(CJSON) -Itests/usb_stubs -Wl,--gc-sections -Wl,--wrap=open,--wrap=close,--wrap=fopen \
+		-o $@ $< $(BT_BOUNDS_SUPPORT) $(BLUEV)/src/core/bluetooth/hci_packet_queue.cpp $(HOST_BUILD)/src/resample.o -lm $(HOST_LDFLAGS)
+
+$(HOST_BUILD)/bt-storage-test: tests/bt_storage.cpp $(BLUEV)/src/core/bluetooth/realtek_firmware.cpp $(BLUEV)/src/platform/posix/file_bond_store.cpp src/bt/hfp_sdp.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) \
+		-ffunction-sections -fdata-sections $(HEADSET_INC) -Wl,--gc-sections -o $@ $< $(HOST_LDFLAGS)
+
+# The radio harness supplies concrete-port virtual stubs for UBSan RTTI.
+BT_RADIO_PORT_HEADERS := $(wildcard $(BLUEV)/src/core/ports/*.hpp) \
+	$(BLUEV)/src/core/bluetooth/usb_hci_transport.hpp $(BLUEV)/src/platform/ps5/ugen_device.hpp \
+	$(BLUEV)/src/platform/ps5/ps5_usb_directory.hpp $(BLUEV)/src/platform/posix/file_bond_store.hpp \
+	$(BLUEV)/src/platform/posix/file_firmware_store.hpp
+$(HOST_BUILD)/bt-radio-test: tests/bt_radio.cpp $(BT_RADIO_PORT_HEADERS) $(BLUEV)/src/core/bluetooth/address.cpp $(wildcard tests/usb_stubs/dev/usb/*.h) src/bt/headset.cpp src/bt/audio_clock.hpp src/bt/hfp_retry.hpp $(wildcard src/bt/*.hpp) $(wildcard $(BLUEV)/src/core/audio/*.hpp) $(wildcard $(BLUEV)/src/core/bluetooth/*.hpp)
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) \
+		-ffunction-sections -fdata-sections $(HEADSET_INC) -I$(CJSON) $(HOST_DAVE_INC) $(OPUS_INCLUDES) -Itests/usb_stubs -Wl,--gc-sections -pthread \
+		-o $@ $< $(BLUEV)/src/core/bluetooth/address.cpp -lm $(HOST_LDFLAGS)
+
+$(HOST_BUILD)/aacp-decoder-test: tests/aacp_decoder.cpp tests/bt_session.cpp $(BT_SESSION_INPUTS) $(BT_BOUNDS_INPUTS) $(BT_BOUNDS_SUPPORT) $(HOST_BUILD)/src/resample.o $(wildcard tests/bt_stubs/libav*/*.h) src/bt/aacp_mic.cpp src/bt/aacp_mic.hpp $(wildcard tests/usb_stubs/dev/usb/*.h)
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) \
+		-ffunction-sections -fdata-sections $(HEADSET_INC) -I$(CJSON) -Itests/usb_stubs -Itests/bt_stubs -Wl,--gc-sections -Wl,--wrap=open,--wrap=close,--wrap=fopen \
 		-o $@ $< $(BT_BOUNDS_SUPPORT) $(BLUEV)/src/core/bluetooth/hci_packet_queue.cpp $(HOST_BUILD)/src/resample.o -lm $(HOST_LDFLAGS)
 
 $(HOST_BUILD)/tests/bt_sbc/%.o: $(BLUEV)/third_party/sbc/sbc/%.c $(BLUEV)/src/compat/config.h

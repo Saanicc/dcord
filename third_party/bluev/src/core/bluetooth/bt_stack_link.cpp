@@ -36,7 +36,7 @@ void setPageVariant(CreateConn req, int attempt)
 // came (successful or not: m_connStatus tells).
 bool BtStack::pageAttempts(std::uint8_t* req)
 {
-    for (int attempt = 1; attempt <= 4; attempt++)
+    for (int attempt = 1; attempt <= 4 && !cancelled(); attempt++)
     {
         setPageVariant(req, attempt);
         if (!cmd(hci::kCreateConn, req, kCreateConnLength))
@@ -62,8 +62,8 @@ bool BtStack::pageAttempts(std::uint8_t* req)
 }
 
 // The controller says an ACL link to this device exists. It may be ours,
-// completing late: wait for its event. If not, drop every leftover link and
-// page again.
+// completing late: wait for its event. Otherwise retire the observed handle,
+// or reopen our external adapter before paging again.
 bool BtStack::recoverExistingLink(std::uint8_t* req)
 {
     clearConnectResult();
@@ -72,13 +72,27 @@ bool BtStack::recoverExistingLink(std::uint8_t* req)
         logLine("connection: the earlier attempt completed");
         return true;
     }
-    logLine("ACL already exists, dropping leftover links on this controller");
+    if (cancelled()) return false;
     cmd(hci::kCreateConnCancel, m_target.data(), 6);
-    dropAllLinks(120);
-    poll(400);
-    clearConnectResult();
-    m_handle = 0;
-    m_disconnected = false;
+    bool cleared = false;
+    if (m_lastLinkHandle != 0 && m_lastLinkPeer == m_target)
+    {
+        m_retired = false;
+        sendDisconnect(m_lastLinkHandle);
+        cleared = wait([this] { return m_retired; }, 2000, false);
+    }
+    if (!cleared)
+    {
+        // An external adapter belongs to us. Reset it through the normal reopen
+        // and firmware path when no observed handle can be retired conclusively.
+        if (!m_external || cancelled()) return false;
+        const auto peer = m_target;
+        m_transport.close();
+        if (!start()) return false;
+        m_target = peer;
+        setBond(peer);
+    }
+    resetLinkState();
     if (!cmd(hci::kCreateConn, req, kCreateConnLength))
     {
         return false;
@@ -234,6 +248,8 @@ bool BtStack::connectTo(const BdAddr& peer)
 
     resetLinkState();
     m_target = peer;
+    m_explicitPeer = true;
+    struct Selection { bool& flag; ~Selection() { flag = false; } } selection{m_explicitPeer};
     setBond(peer);
     if (d != nullptr)
     {

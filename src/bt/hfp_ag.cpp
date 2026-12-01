@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "hfp_ag.hpp"
+#include "hfp_sdp.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -23,6 +24,19 @@ namespace
 constexpr std::uint16_t kRfcommPsm = 0x0003;
 constexpr std::uint8_t kSabm = 0x2f, kUa = 0x63, kDm = 0x0f, kDisc = 0x43, kUih = 0xef, kPf = 0x10;
 constexpr std::uint8_t kPn = 0x20, kMsc = 0x38, kRpn = 0x24, kRls = 0x14, kTest = 0x08, kNsc = 0x04;
+
+int codecNumber(const std::string& token)
+{
+    if (token.empty()) return 0;
+    int number = 0;
+    for (char digit : token)
+    {
+        if (digit < '0' || digit > '9') return 0;
+        number = number * 10 + digit - '0';
+        if (number > 255) return 0;
+    }
+    return number;
+}
 
 // TS 07.10 frame check: CRC-8, reversed polynomial 0xe0
 std::uint8_t fcs(const std::uint8_t* p, int n)
@@ -83,7 +97,8 @@ void HfpAg::reset()
     m_sdpOut.reset();
     m_sdpReply.clear();
     m_codecs.clear();
-    m_codec = 0;
+    m_codec = m_offeredCodec = 0;
+    m_wideAvailable = false;
 }
 
 void HfpAg::listen()
@@ -180,6 +195,15 @@ void HfpAg::discardPending()
     m_pendingText.clear();
     m_received = m_theirCredits = 0;
     m_dlciOpen = m_slc = false;
+    m_line.clear();
+    m_lineOverflow = false;
+    m_hfFeatures = 0;
+    m_codecs.clear();
+    m_codec = m_offeredCodec = 0;
+    m_wideAvailable = false;
+    m_creditFlow = false;
+    m_pnDone = false;
+    std::memset(m_ua, 0, sizeof m_ua);
 }
 
 void HfpAg::reply(const std::string& text)
@@ -238,9 +262,7 @@ void HfpAg::onFrame(const std::uint8_t* d, int n)
         sendFrame(dlci, kUa | kPf, !m_initiator, nullptr, 0);
         if (dlci == 0 || dlci == m_dlci)
         {
-            m_pendingText.clear();
-            m_dlciOpen = false;
-            m_slc = false;
+            discardPending();
         }
         break;
     case kUa:
@@ -417,12 +439,33 @@ void HfpAg::onAt(const std::string& line)
     else if (line.rfind("AT+BAC=", 0) == 0)
     {
         m_codecs = line.substr(7);
-        ok();
+        m_codec = m_offeredCodec = 0;
+        m_wideAvailable = false;
+        bool valid = !m_codecs.empty();
+        std::size_t at = 0;
+        while (valid && at < m_codecs.size())
+        {
+            const auto end = m_codecs.find(',', at);
+            const auto token = m_codecs.substr(at, end == std::string::npos ? end : end - at);
+            const int codec = codecNumber(token);
+            valid = codec != 0;
+            if (codec == 2) m_wideAvailable = true;
+            if (end == std::string::npos) break;
+            at = end + 1;
+            if (at == m_codecs.size()) valid = false;
+        }
+        if (!valid) { m_wideAvailable = false; reply("ERROR"); }
+        else ok();
     }
     else if (line.rfind("AT+BCS=", 0) == 0)
     {
-        m_codec = std::atoi(line.c_str() + 7);
-        ok();
+        const int codec = codecNumber(line.substr(7));
+        if ((codec == 1 || codec == 2) && codec == m_offeredCodec)
+        {
+            m_codec = m_offeredCodec;
+            ok();
+        }
+        else reply("ERROR");
     }
     else if (line == "AT+CIND=?")
     {
@@ -479,27 +522,31 @@ int HfpAg::findHandsFreeChannel()
     m_sdpOut.reset();
     m_sdpReply.clear();
     if (!m_bt.openChannel(m_sdpOut, 0x0001, [this](std::uint32_t, const std::uint8_t* d, int n) {
-            m_sdpReply.assign(d, d + n);
+            if (n > 0 && n <= 1100 && m_sdpReply.empty()) m_sdpReply.assign(d, d + n);
         }))
     {
         logLine("hfp: sdp channel to the headset failed");
         return 0;
     }
-    // Service Search Attribute: pattern {0x111e}, up to 1024 bytes, attribute 0x0004
-    const std::uint8_t req[] = {0x06, 0x00, 0x01, 0x00, 0x0f, 0x35, 0x03, 0x19, 0x11, 0x1e, 0x04,
-                                0x00, 0x35, 0x05, 0x0a, 0x00, 0x04, 0x00, 0x04, 0x00};
-    m_bt.send(m_sdpOut.theirCid, req, sizeof req);
-    m_bt.wait([this] { return !m_sdpReply.empty(); }, 5000);
+    HfpSdpReply reply;
     int channel = 0;
-    for (std::size_t i = 0; i + 4 < m_sdpReply.size(); i++)
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (unsigned transaction = 1; transaction <= 8 && !m_bt.cancelled(); ++transaction)
     {
-        if (m_sdpReply[i] == 0x19 && m_sdpReply[i + 1] == 0x00 && m_sdpReply[i + 2] == 0x03 &&
-            m_sdpReply[i + 3] == 0x08)
-        {
-            channel = m_sdpReply[i + 4];
-        }
+        std::vector<std::uint8_t> request = {6, 0, static_cast<std::uint8_t>(transaction), 0, 15,
+            0x35, 3, 0x19, 0x11, 0x1e, 4, 0, 0x35, 5, 0x0a, 0, 4, 0, 4};
+        request.push_back(static_cast<std::uint8_t>(reply.continuation.size()));
+        request.insert(request.end(), reply.continuation.begin(), reply.continuation.end());
+        request[4] = static_cast<std::uint8_t>(request.size() - 5);
+        m_sdpReply.clear();
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0 || !m_bt.send(m_sdpOut.theirCid, request.data(), static_cast<int>(request.size())) ||
+            !m_bt.wait([this] { return !m_sdpReply.empty(); }, static_cast<std::uint32_t>(left)) ||
+            !reply.append(m_sdpReply, transaction)) break;
+        if (reply.continuation.empty()) { channel = reply.channel(); break; }
     }
-    logLine("hfp: the headset's SDP answer: %zu bytes, hands-free on RFCOMM channel %d", m_sdpReply.size(), channel);
+    logLine("hfp: bounded SDP answer: %zu bytes, RFCOMM channel %d", reply.attributes.size(), channel);
     m_bt.closeChannel(m_sdpOut);
     return channel;
 }
@@ -523,14 +570,25 @@ bool HfpAg::connectOut()
     if (!m_bt.openChannel(m_ch, kRfcommPsm, [this](std::uint32_t, const std::uint8_t* d, int n) { onFrame(d, n); }))
     {
         logLine("hfp: rfcomm channel to the headset failed");
+        m_bt.closeChannel(m_ch);
+        m_ch.reset();
+        discardPending();
+        m_initiator = false;
         return false;
     }
+    const auto fail = [this] {
+        m_bt.closeChannel(m_ch);
+        m_ch.reset();
+        discardPending();
+        m_initiator = false;
+        return false;
+    };
     m_initiator = true;
     sendFrame(0, kSabm | kPf, true, nullptr, 0);
     if (!m_bt.wait([this] { return m_ua[0]; }, 5000))
     {
         logLine("hfp: no UA for dlci 0");
-        return false;
+        return fail();
     }
     m_dlci = static_cast<std::uint8_t>(channel << 1); // the initiator's direction bit is 0
     const std::uint8_t pn[8] = {m_dlci, 0xf0, 7, 0, 0x4a, 0x01, 0, 7}; // credit flow, mtu 330, 7 credits
@@ -538,13 +596,13 @@ bool HfpAg::connectOut()
     if (!m_bt.wait([this] { return m_pnDone; }, 5000))
     {
         logLine("hfp: no PN answer");
-        return false;
+        return fail();
     }
     sendFrame(m_dlci, kSabm | kPf, true, nullptr, 0);
     if (!m_bt.wait([this] { return m_ua[m_dlci]; }, 5000))
     {
         logLine("hfp: no UA for dlci %u", m_dlci);
-        return false;
+        return fail();
     }
     m_dlciOpen = true;
     const std::uint8_t msc[2] = {static_cast<std::uint8_t>((m_dlci << 2) | 2 | 1), 0x8d};
@@ -556,6 +614,7 @@ bool HfpAg::connectOut()
 
 bool HfpAg::connect()
 {
+    if (m_bt.cancelled()) return false;
     // a headset that dialled in opens RFCOMM itself; one we called waits for us
     if (!m_outAttempted &&
         !m_bt.wait([this] { return slcUp() || (m_ch.theirCid != 0 && !m_ch.closed); }, 4000) && m_bt.linkUp())
@@ -574,23 +633,25 @@ bool HfpAg::connect()
 
 int HfpAg::openAudio(bool allowWide, const std::function<bool()>& beforeSco)
 {
-    if (!slcUp())
+    if (m_bt.cancelled() || !slcUp())
     {
         return 0;
     }
     reply("+VGS: 12");
     reply("+VGM: 8"); // the AirPods distort at 15
-    bool wide = allowWide && m_codecs.find('2') != std::string::npos;
+    bool wide = allowWide && m_wideAvailable;
     if (wide)
     {
         // Slow headsets (Noise Master Buds 2: 3 s, right after an A2DP suspend) answer late.
         // The link must match what the headset agreed, or one side decodes the other's
         // audio with the wrong codec: wait longer, and with no answer agree CVSD explicitly.
         m_codec = 0;
+        m_offeredCodec = 2;
         reply("+BCS: 2");
         m_bt.wait([this] { return m_codec != 0; }, 8000);
         if (m_codec == 0)
         {
+            m_offeredCodec = 1;
             reply("+BCS: 1");
             m_bt.wait([this] { return m_codec != 0; }, 3000);
         }
@@ -599,6 +660,7 @@ int HfpAg::openAudio(bool allowWide, const std::function<bool()>& beforeSco)
     {
         // Narrowband by choice: a headset that negotiates codecs may still be on mSBC.
         m_codec = 0;
+        m_offeredCodec = 1;
         reply("+BCS: 1");
         m_bt.wait([this] { return m_codec != 0; }, 3000);
     }
@@ -607,12 +669,14 @@ int HfpAg::openAudio(bool allowWide, const std::function<bool()>& beforeSco)
         logLine("hfp: no agreed audio codec or service level connection lost; keeping A2DP");
         return 0;
     }
-    wide = m_codec == 2; // also a late answer to the first offer
+    wide = m_codec == 2;
     logLine("hfp: codec agreed %d (%s)", wide ? 2 : 1, wide ? "mSBC" : "CVSD");
     if (!beforeSco() || !slcUp())
     {
         return 0;
     }
+    wide = m_codec == 2; // beforeSco may poll and receive a new BAC.
+    if (!m_codecs.empty() && m_codec == 0) return 0;
     struct Setting
     {
         std::uint16_t packets;
@@ -630,13 +694,28 @@ int HfpAg::openAudio(bool allowWide, const std::function<bool()>& beforeSco)
     const int count = wide ? 2 : 4;
     // voice setting: transparent for mSBC; CVSD from 8-bit two's complement samples
     const std::uint16_t voice = wide ? 0x0063 : 0x0040;
-    for (int i = 0; i < count && m_bt.linkUp(); i++)
+    for (int i = 0; i < count && m_bt.linkUp() && !m_bt.cancelled(); i++)
     {
         const int status = m_bt.setupSco(chain[i].packets, chain[i].latency, chain[i].retransmission, voice);
         logLine("hfp: voice link %s (%s) -> %d", chain[i].name, wide ? "mSBC" : "CVSD", status);
         if (status == 0)
         {
             return wide ? 2 : 1;
+        }
+    }
+    if (wide && slcUp())
+    {
+        m_codec = 0;
+        m_offeredCodec = 1;
+        reply("+BCS: 1");
+        if (m_bt.wait([this] { return m_codec == 1; }, 3000) && slcUp())
+        {
+            for (const auto& setting : cvsd)
+            {
+                if (!m_bt.linkUp()) break;
+                if (m_bt.setupSco(setting.packets, setting.latency, setting.retransmission, 0x0040) == 0)
+                    return 1;
+            }
         }
     }
     return 0;
@@ -663,8 +742,13 @@ HfpVoice::HfpVoice(bool wide, std::uint16_t handle) : m_wide(wide), m_handle(han
 {
     if (wide)
     {
-        sbc_init_msbc(&m_enc, 0);
-        sbc_init_msbc(&m_dec, 0);
+        m_ready = sbc_init_msbc(&m_enc, 0) == 0;
+        if (m_ready) m_ready = sbc_init_msbc(&m_dec, 0) == 0;
+        if (!m_ready)
+        {
+            if (m_enc.priv) sbc_finish(&m_enc);
+            if (m_dec.priv) sbc_finish(&m_dec);
+        }
     }
     rs_init(&m_up, wide ? 3 : 6, 1);   // to 48 kHz
     rs_init(&m_down, 1, wide ? 3 : 6); // from 48 kHz
@@ -673,7 +757,7 @@ HfpVoice::HfpVoice(bool wide, std::uint16_t handle) : m_wide(wide), m_handle(han
 
 HfpVoice::~HfpVoice()
 {
-    if (m_wide)
+    if (m_wide && m_ready)
     {
         sbc_finish(&m_enc);
         sbc_finish(&m_dec);
@@ -682,6 +766,7 @@ HfpVoice::~HfpVoice()
 
 void HfpVoice::receive(const std::uint8_t* bytes, int n, const std::function<void(const std::int16_t*, int)>& mic)
 {
+    if (!m_ready) return;
     m_in.insert(m_in.end(), bytes, bytes + n);
     // HCI SCO packets: handle (12 bits) and flags, a length byte, the data
     while (m_in.size() >= 3)
@@ -754,6 +839,7 @@ void HfpVoice::receive(const std::uint8_t* bytes, int n, const std::function<voi
 
 void HfpVoice::play(const float* mono, int n)
 {
+    if (!m_ready) return;
     float out[2048];
     std::int16_t pcm[2048];
     const int volume = prefs_get("headset_volume");
@@ -810,14 +896,17 @@ void HfpVoice::packet(std::uint8_t* out)
 
 void HfpVoice::pump(bool output)
 {
+    if (!m_ready) return;
     if (!output && m_output)
     {
         m_play.clear();
-        m_out.clear();
+        // Keep the unfinished encoded frame: the peer still needs its remaining bytes.
     }
     m_output = output;
     // 24 bytes are 3 ms either way (8000 bytes a second)
-    while (nowUs() + 30000 > m_nextUs)
+    const auto now = nowUs();
+    if (m_nextUs < now) m_nextUs = now;
+    for (int budget = 10; budget > 0 && now + 30000 > m_nextUs; --budget)
     {
         std::uint8_t pkt[3 + kPacket];
         pkt[0] = static_cast<std::uint8_t>(m_handle);

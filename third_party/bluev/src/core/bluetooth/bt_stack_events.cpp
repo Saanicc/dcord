@@ -297,6 +297,11 @@ void BtStack::onConnectionComplete(const std::uint8_t* e)
 {
     const BdAddr peer = addressFrom(e + 3);
 
+    if (m_explicitPeer && peer != m_target)
+    {
+        if (e[0] == 0) sendDisconnect(getLe16(e + 1) & 0xfff);
+        return;
+    }
     // a paired device that dialed in while we were busy with something else
     // still counts
     if (e[0] == 0 && !m_connDone && peer != m_target && hasBond(peer))
@@ -311,6 +316,9 @@ void BtStack::onConnectionComplete(const std::uint8_t* e)
         m_connStatus = e[0];
         if (e[0] == 0)
         { // a fresh link: clean slate
+            m_lastLinkPeer = peer;
+            m_lastLinkHandle = m_handle;
+            m_retired = false;
             m_connGen++;
             m_disconnected = false;
             clearSecurity();
@@ -343,6 +351,7 @@ void BtStack::onConnectionRequest(const std::uint8_t* e)
         logLine("sco: the device asks for a voice link (link type %u); not answered", e[9]);
         return;
     }
+    if (m_explicitPeer && peer != m_target) return;
     if ((m_key.have && m_key.peer == peer) || peer == m_target)
     {
         m_target = peer;
@@ -385,6 +394,7 @@ void BtStack::onConnectionRequest(const std::uint8_t* e)
 
 void BtStack::onDisconnectionComplete(const std::uint8_t* e)
 {
+    if (e[0] == 0 && (getLe16(e + 1) & 0xfff) == m_lastLinkHandle) m_retired = true;
     if (m_scoHandle != 0 && (getLe16(e + 1) & 0xfff) == m_scoHandle)
     {
         m_scoHandle = 0;
@@ -442,6 +452,12 @@ void BtStack::onEncryptionChange(const std::uint8_t* e)
     m_reassembler.reset();
     m_encStatus = e[0];
     m_encOn = m_encStatus == 0 && e[3] != 0;
+    if (!m_encOn)
+    {
+        m_outgoing.clear();
+        for (int i = 0; i < m_channelCount; ++i)
+            if (m_channels[i]->psm != 1 && m_channels[i]->onClosed) m_channels[i]->onClosed();
+    }
     logLine("encryption change: %s, %s", hciStatusName(e[0]), e[3] ? "on" : "off");
 }
 
@@ -501,6 +517,7 @@ void BtStack::onCommandStatus(const std::uint8_t* e)
 
 void BtStack::onCompletedPackets(const std::uint8_t* e, int n)
 {
+    const int before = m_credits;
     for (int i = 0; i < e[0]; i++)
     {
         const std::uint8_t* r = e + 1 + i * 4;
@@ -538,6 +555,8 @@ void BtStack::onCompletedPackets(const std::uint8_t* e, int n)
     {
         m_credits = m_creditsMax;
     }
+    if (before == 0 && m_credits > 0)
+        logLine("hci: completed packets restored credits 0 -> %d, in-flight=%d", m_credits, m_ifCount);
 }
 
 void BtStack::onLinkKeyNotification(const std::uint8_t* e)
