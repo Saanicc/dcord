@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <deque>
 #include <initializer_list>
 #include <string>
 #include <string_view>
@@ -81,6 +82,10 @@ bool BtStack::send(std::uint32_t, const std::uint8_t* p, int n, std::uint32_t)
     lastSend.assign(p, p + n);
     return true;
 }
+bool BtStack::queueSend(std::uint32_t cid, const std::uint8_t* p, int n) { return send(cid, p, n, 0); }
+bool BtStack::refuseNestedPoll() { return false; }
+void BtStack::flushOutgoing() {}
+void BtStack::servicePendingChannels() {}
 bool BtStack::hciSync(std::uint16_t op, const std::uint8_t*, std::uint8_t, int)
 {
     return m_ccOp == op && m_ccLen > 5 && m_cc[5] == 0;
@@ -335,6 +340,11 @@ static void aclBounds(BtStack& bt)
     const std::uint8_t packet[] = {0, 0x20, 4, 0, 0, 0, 2, 0};
     bt.handleAcl(packet, 7);
     assert(records == 0);
+    bt.handleAcl(packet, sizeof packet);
+    assert(records == 0 && bt.m_earlyAcl.size() == 1); // hold ACL until Connection Complete
+    bt.m_connDone = true;
+    bt.m_handle = 0;
+    bt.m_earlyAcl.clear();
     bt.handleAcl(packet, sizeof packet);
     assert(records == 1);
 }

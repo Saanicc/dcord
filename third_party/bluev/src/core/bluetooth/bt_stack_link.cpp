@@ -199,6 +199,14 @@ void BtStack::resetLinkState()
     clearSecurity();
     m_disconnected = false;
     m_reassembler.reset();
+    m_outgoing.clear();
+    m_earlyAcl.clear();
+    for (int i = 0; i < m_channelCount; ++i)
+    {
+        m_channels[i]->closed = true;
+        if (m_channels[i]->onClosed) m_channels[i]->onClosed();
+    }
+    for (auto& pending : m_pendingChannels) pending = {};
     resetCredits();
 }
 

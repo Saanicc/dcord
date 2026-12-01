@@ -60,6 +60,11 @@ class UgenDevice final : public IUsbDevice
 
     int m_fd = -1;
     int m_error = 0;
+    bool m_failed = false;
+    unsigned m_isoConsecutiveErrors[kIsoSlots] = {};
+    bool m_isoFailed = false;
+    bool m_isoStopping[kIsoSlots] = {};
+    bool isoSubmit(int slot);
     int m_transfers = 0;
     usb_fs_endpoint m_eps[kUsbTransfers + kIsoSlots]; // what the kernel reads and fills in, see USB_FS_INIT
     std::uint8_t m_isoBuf[kIsoSlots][kIsoFrames][kIsoFrameMax];

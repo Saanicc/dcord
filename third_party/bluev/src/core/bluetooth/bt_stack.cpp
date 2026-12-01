@@ -144,6 +144,18 @@ bool BtStack::hciSync(std::uint16_t opcode, const std::uint8_t* params, std::uin
 
 bool BtStack::wait(const std::function<bool()>& done, std::uint32_t timeoutMs, bool stopOnLinkLoss)
 {
+    if (refuseNestedPoll()) return false;
+    if (m_waiting)
+    {
+        if (!m_nestedLogged)
+        {
+            logLine("bt: nested poll/wait refused");
+            m_nestedLogged = true;
+        }
+        return false;
+    }
+    m_waiting = true;
+    struct Reset { bool& flag; ~Reset() { flag = false; } } reset{m_waiting};
     const std::uint64_t deadline = m_clock.nowMs() + timeoutMs;
 
     while (!done())
@@ -158,13 +170,65 @@ bool BtStack::wait(const std::function<bool()>& done, std::uint32_t timeoutMs, b
         {
             left = 100;
         }
-        poll(static_cast<std::uint32_t>(left));
+        if (!poll(static_cast<std::uint32_t>(left)))
+        {
+            return false;
+        }
         if (stopOnLinkLoss && m_disconnected)
         {
             return false;
         }
     }
     return true;
+}
+
+bool BtStack::refuseNestedPoll()
+{
+    // poll() is allowed inside wait(), but no user callback may enter either.
+    if (!m_polling)
+    {
+        return false;
+    }
+    if (!m_nestedLogged)
+    {
+        logLine("bt: nested poll/wait refused");
+        m_nestedLogged = true;
+    }
+    return true;
+}
+
+bool BtStack::queueSend(std::uint32_t cid, const std::uint8_t* data, int length)
+{
+    if (length < 0 || length > maxFrame() || m_outgoing.size() >= 64 || m_disconnected)
+    {
+        logLine("bt: control send queue refused frame");
+        return false;
+    }
+    m_outgoing.push_back({cid, std::vector<std::uint8_t>(data, data + length)});
+    flushOutgoing();
+    return true;
+}
+
+bool BtStack::drainChannel(const L2Channel& channel, std::uint32_t timeoutMs)
+{
+    return wait([this, &channel] {
+        for (const auto& frame : m_outgoing)
+            if (frame.cid == channel.theirCid) return false;
+        return true;
+    }, timeoutMs);
+}
+
+void BtStack::flushOutgoing()
+{
+    while (!m_outgoing.empty() && !m_disconnected && canSend())
+    {
+        const auto& frame = m_outgoing.front();
+        if (!send(frame.cid, frame.data.data(), static_cast<int>(frame.data.size()), 0))
+        {
+            break; // USB out still busy: retry on the next outer poll.
+        }
+        m_outgoing.pop_front();
+    }
 }
 
 // ------------------------------------------------------------------
@@ -210,6 +274,10 @@ bool BtStack::send(std::uint32_t cid, const std::uint8_t* data, int len, std::ui
 {
     std::uint8_t pkt[4 + 1096];
     const int total = len + 4;
+    if (m_polling && timeoutMs != 0)
+    {
+        return queueSend(cid, data, len); // receive/tick callbacks must not wait for USB
+    }
 
     if (len >= 0x445 || (m_aclMtu != 0 && total > static_cast<int>(m_aclMtu)))
     {
@@ -265,7 +333,7 @@ bool BtStack::canSend()
 {
     const std::uint64_t now = m_clock.nowMs();
 
-    while (m_ifCount >= 5 && now - m_inflight[m_ifHead] >= 150)
+    while (m_ifCount > 0 && (m_ifCount >= 5 || m_credits <= 0) && now - m_inflight[m_ifHead] >= 150)
     {
         popInFlight();
         if (m_credits < m_creditsMax)

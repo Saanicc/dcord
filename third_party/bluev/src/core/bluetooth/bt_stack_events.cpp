@@ -20,24 +20,61 @@ namespace
 constexpr int kPacketMax = 0x44c;
 }
 
-void BtStack::poll(std::uint32_t timeoutMs)
+bool BtStack::poll(std::uint32_t timeoutMs)
 {
+    if (refuseNestedPoll())
+    {
+        return false;
+    }
+    m_polling = true;
+    struct Reset { bool& flag; ~Reset() { flag = false; } } reset{m_polling};
     std::uint8_t evt[kPacketMax] = {};
     std::uint8_t acl[kPacketMax] = {};
     int n;
 
     m_transport.pump(timeoutMs);
+    if (m_transport.failed())
+    {
+        m_disconnected = true;
+        clearSecurity();
+        m_outgoing.clear();
+        m_earlyAcl.clear();
+        m_reassembler.reset();
+        for (auto& pending : m_pendingChannels) pending = {};
+        for (int i = 0; i < m_channelCount; ++i)
+        {
+            m_channels[i]->closed = true;
+            if (m_channels[i]->onClosed) m_channels[i]->onClosed();
+        }
+        return false;
+    }
 
     while ((n = m_transport.nextEvent(evt, kPacketMax)) > 0)
     {
         handleEvent(evt, n);
     }
 
+    // Replay only after HCI identifies our handle; handleAcl rejects other links.
+    if (m_connDone)
+    {
+        while (!m_earlyAcl.empty())
+        {
+            auto packet = std::move(m_earlyAcl.front());
+            m_earlyAcl.pop_front();
+            if (linkUp()) handleAcl(packet.data(), static_cast<int>(packet.size()));
+        }
+    }
     // ACL side: L2CAP reassembly and dispatch
     while ((n = m_transport.nextAcl(acl, kPacketMax)) >= 1)
     {
         handleAcl(acl, n);
     }
+
+    servicePendingChannels();
+    flushOutgoing();
+    for (int i = 0; i < m_channelCount; ++i)
+        if (m_channels[i]->onWritable) m_channels[i]->onWritable();
+    flushOutgoing();
 
     // the once a second callback (setTick)
     if (m_tick)
@@ -48,8 +85,10 @@ void BtStack::poll(std::uint32_t timeoutMs)
         {
             m_lastTick = now;
             m_tick();
+            flushOutgoing();
         }
     }
+    return true;
 }
 
 bool BtStack::isOurLink(const std::uint8_t* e) const
@@ -275,6 +314,15 @@ void BtStack::onConnectionComplete(const std::uint8_t* e)
             m_connGen++;
             m_disconnected = false;
             clearSecurity();
+            m_outgoing.clear();
+            for (auto& pending : m_pendingChannels) pending = {};
+            m_reassembler.reset();
+            m_sdp.reset();
+            for (int i = 0; i < m_channelCount; ++i)
+            {
+                m_channels[i]->reset();
+                if (m_channels[i]->onClosed) m_channels[i]->onClosed();
+            }
             resetCredits();
             logLine("connection complete: handle %#05x", m_handle);
         }
@@ -337,10 +385,28 @@ void BtStack::onConnectionRequest(const std::uint8_t* e)
 
 void BtStack::onDisconnectionComplete(const std::uint8_t* e)
 {
+    if (m_scoHandle != 0 && (getLe16(e + 1) & 0xfff) == m_scoHandle)
+    {
+        m_scoHandle = 0;
+        m_scoDone = false;
+        m_scoStatus = -1;
+        return; // SCO loss must leave the ACL/A2DP session alive
+    }
     if (isOurLink(e))
     {
         logLine("disconnected: %s (reason %#04x)", hciStatusName(e[3]), e[3]);
         m_disconnected = true;
+        clearSecurity();
+        m_outgoing.clear();
+        for (auto& pending : m_pendingChannels) pending = {};
+        m_earlyAcl.clear();
+        m_reassembler.reset();
+        m_sdp.reset();
+        for (int i = 0; i < m_channelCount; ++i)
+        {
+            m_channels[i]->closed = true;
+            if (m_channels[i]->onClosed) m_channels[i]->onClosed();
+        }
     }
     else
     {
@@ -373,11 +439,9 @@ void BtStack::onEncryptionChange(const std::uint8_t* e)
     {
         return;
     }
+    m_reassembler.reset();
     m_encStatus = e[0];
-    if (m_encStatus == 0)
-    {
-        m_encOn = e[3] != 0;
-    }
+    m_encOn = m_encStatus == 0 && e[3] != 0;
     logLine("encryption change: %s, %s", hciStatusName(e[0]), e[3] ? "on" : "off");
 }
 
@@ -522,15 +586,13 @@ void BtStack::handleAcl(const std::uint8_t* acl, int n)
     const std::uint16_t dlen = getLe16(acl + 2);
     const std::uint8_t* pl = acl + 4;
 
-    // The event and ACL pipes are separate, so an ACL packet can arrive before
-    // the connection complete event; until a link of ours is known every
-    // handle is accepted. Say so when it happens, because the console's own
-    // links (game controllers) share this controller and their packets must
-    // never be mistaken for ours.
-    if (!m_connDone && m_otherAclLogged < 20)
+    // ACL and event endpoints can complete out of order. Do not signal with
+    // handle zero or adopt the console's unrelated ACL traffic as our link.
+    if (!m_connDone)
     {
-        m_otherAclLogged++;
-        logLine("ACL from handle %#05x (len %u) before a link of ours", hf & 0xfff, dlen);
+        if (dlen + 4 <= n && m_earlyAcl.size() < 16)
+            m_earlyAcl.emplace_back(acl, acl + n);
+        return;
     }
     if ((hf & 0xfff) != m_handle && m_connDone)
     {

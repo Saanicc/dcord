@@ -15,6 +15,7 @@ struct IsoPort
 {
     std::function<bool()> start; // arm the reads; false when the endpoints are not open
     std::function<void()> stop;
+    std::function<bool()> healthy; // false requests SCO-only fallback; ACL may remain healthy
     // bytes that came in on the in endpoint (the HCI SCO packet stream), at most `max`
     std::function<int(std::uint8_t* out, int max)> read;
     // queue bytes for the out endpoint (whole HCI SCO packets)

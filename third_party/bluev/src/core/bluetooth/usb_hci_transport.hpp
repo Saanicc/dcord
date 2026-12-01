@@ -19,6 +19,7 @@
 #include "core/ports/clock.hpp"
 #include "core/ports/hci_transport.hpp"
 #include "core/ports/usb_device.hpp"
+#include "core/ports/usb_errors.hpp"
 
 namespace bluev
 {
@@ -37,6 +38,7 @@ class UsbHciTransport final : public IHciTransport
     void close() override;
     bool command(std::uint16_t opcode, const std::uint8_t* params, std::uint8_t length) override;
     bool pump(std::uint32_t timeoutMs) override;
+    bool failed() const override { return m_failed; }
     int nextEvent(std::uint8_t* out, int max) override;
     int nextAcl(std::uint8_t* out, int max) override;
     bool sendAcl(const std::uint8_t* packet, std::uint32_t length, std::uint32_t timeoutMs = 1000) override;
@@ -59,6 +61,10 @@ class UsbHciTransport final : public IHciTransport
     IUsbDevice& m_device;
     IClock& m_clock;
     bool m_open = false;
+    bool m_failed = false;
+    UsbErrorRun m_transferErrors[kUsbTransfers];
+    bool m_outCompleted = false;
+    void startError(int transfer);
     std::string m_consoleNode;
     std::string m_node;
     HciLayout m_layout{0, 0x82, 0x81, 0x01}; // until select(): how the console's chip is laid out on most units

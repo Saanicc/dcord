@@ -23,6 +23,8 @@ class HfpAg
   public:
     explicit HfpAg(bluev::BtStack& bt) : m_bt(bt)
     {
+        m_ch.onClosed = [this] { discardPending(); };
+        m_ch.onWritable = [this] { flushText(); };
     }
     void listen(); // accept RFCOMM (psm 3) from a headset that opens it itself
     void reset();
@@ -41,9 +43,11 @@ class HfpAg
     void onFrame(const std::uint8_t* d, int n);
     void onMcc(const std::uint8_t* d, int n);
     void onAt(const std::string& line);
-    void sendFrame(std::uint8_t dlci, std::uint8_t control, bool cr, const std::uint8_t* data, int length,
+    bool sendFrame(std::uint8_t dlci, std::uint8_t control, bool cr, const std::uint8_t* data, int length,
                    int credits = -1);
     void sendMcc(std::uint8_t type, bool command, const std::uint8_t* data, int length);
+    void discardPending();
+    void flushText();
     void sendText(const std::string& text);
     void reply(const std::string& text); // "\r\n<text>\r\n"
     void ok();
@@ -57,6 +61,7 @@ class HfpAg
     bool m_creditFlow = false;
     int m_theirCredits = 0;
     int m_received = 0; // their frames since we last granted credits
+    std::deque<std::string> m_pendingText;
     std::string m_line;
     bool m_lineOverflow = false;
     bool m_slc = false;

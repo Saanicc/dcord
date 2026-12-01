@@ -36,6 +36,8 @@ class IHciTransport
     // Let the transport work for at most `timeoutMs`; true when a packet is
     // waiting. This is where time passes.
     virtual bool pump(std::uint32_t timeoutMs) = 0;
+    // Sticky fatal session error, distinct from an ordinary pump timeout.
+    virtual bool failed() const { return false; }
 
     // The next whole packet, copied to `out` (at most `max` bytes); the
     // length, or 0 when there is none. An event starts with its code, an ACL

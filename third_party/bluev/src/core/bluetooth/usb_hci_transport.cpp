@@ -75,6 +75,9 @@ int UsbHciTransport::openTransfers(int first, int last, std::uint8_t endpoint, s
 
 bool UsbHciTransport::open()
 {
+    m_failed = false;
+    for (auto& errors : m_transferErrors) errors = {};
+    m_outCompleted = false;
     m_dgComplete = m_dgData = m_dgEmpty = m_dgError = m_dgStartError = 0;
     m_dgCommands = m_dgEventData = m_dgAclData = 0;
 
@@ -142,6 +145,7 @@ std::string UsbHciTransport::describe(const char* why)
 
 bool UsbHciTransport::command(std::uint16_t opcode, const std::uint8_t* params, std::uint8_t length)
 {
+    if (m_failed || !m_open) return false;
     std::uint8_t pkt[4 + 255];
 
     pkt[0] = opcode & 0xff;
@@ -164,7 +168,7 @@ bool UsbHciTransport::command(std::uint16_t opcode, const std::uint8_t* params, 
 // running.
 void UsbHciTransport::armReads(int first, int count, std::uint32_t length)
 {
-    for (int i = first; i < first + count; i++)
+    for (int i = first; !m_failed && i < first + count; i++)
     {
         if (m_pending[i])
         {
@@ -176,9 +180,19 @@ void UsbHciTransport::armReads(int first, int count, std::uint32_t length)
         }
         else
         {
+            startError(i);
             m_dgStartError++;
             logLine("hci: USB_FS_START %d errno=%d", i, m_device.lastError());
         }
+    }
+}
+
+void UsbHciTransport::startError(int transfer)
+{
+    const int error = m_device.lastError();
+    if (usbDeviceGone(error) || (!usbRetryable(error) && m_transferErrors[transfer].failed(m_clock.nowMs())))
+    {
+        m_failed = true;
     }
 }
 
@@ -186,26 +200,28 @@ void UsbHciTransport::armReads(int first, int count, std::uint32_t length)
 // (true) or the timeout to expire (false).
 bool UsbHciTransport::pump(std::uint32_t timeoutMs)
 {
+    m_outCompleted = false;
     const std::uint64_t deadline = m_clock.nowMs() + timeoutMs;
 
     for (;;)
     {
+        if (m_failed || !m_open) return false;
         armReads(kEventFirst, m_eventReads, m_eventLength);
         armReads(kAclFirst, m_aclReads, kUsbTransferBytes);
 
         const std::uint32_t r = reap();
+        if (m_failed) return false;
 
-        if (m_events.count() != 0 || m_acl.count() != 0)
+        if (m_outCompleted || m_events.count() != 0 || m_acl.count() != 0)
         {
             return true;
         }
+        if (m_clock.nowMs() >= deadline)
+        {
+            return false;
+        }
         if (r == 0)
         {
-            // nothing completed: pump for at most timeoutMs
-            if (m_clock.nowMs() >= deadline)
-            {
-                return false;
-            }
             m_device.wait(1000);
         }
     }
@@ -217,9 +233,15 @@ std::uint32_t UsbHciTransport::reap()
 {
     std::uint32_t reaped = 0;
 
-    for (;;)
+    // Bound each drain too: isochronous completions can continually refill.
+    for (int count = 0; !m_failed && count < kUsbTransfers; count++)
     {
         const int t = m_device.complete();
+        if (t == -2)
+        {
+            logLine("hci: device completion failed, errno=%d", m_device.lastError());
+            m_failed = true;
+        }
 
         if (t < 0)
         {
@@ -231,6 +253,7 @@ std::uint32_t UsbHciTransport::reap()
             onTransferComplete(t);
         }
     }
+    return reaped;
 }
 
 // The kernel finished transfer `t`: count it, and queue the packets it carried.
@@ -240,8 +263,21 @@ void UsbHciTransport::onTransferComplete(int t)
 
     m_dgComplete++;
     m_pending[t] = false;
+    if (result.status != 0)
+    {
+        if (m_transferErrors[t].failed(m_clock.nowMs()))
+        {
+            logLine("hci: repeated transfer %d failure, status=%d", t, result.status);
+            m_failed = true;
+        }
+    }
+    else
+    {
+        m_transferErrors[t] = {};
+    }
     if (t == kAclOut)
     {
+        m_outCompleted = true;
         if (result.status != 0)
         {
             logLine("hci: ACL out status=%d", result.status);
@@ -284,12 +320,14 @@ void UsbHciTransport::onTransferComplete(int t)
 
 bool UsbHciTransport::sendAcl(const std::uint8_t* packet, std::uint32_t length, std::uint32_t timeoutMs)
 {
+    if (m_failed || !m_open) return false;
     if (length >= static_cast<std::uint32_t>(kUsbTransferBytes) + 1)
     {
         logLine("hci: packet of %u bytes exceeds the transfer buffer", length);
         return false;
     }
 
+    if (timeoutMs == 0 && m_pending[kAclOut]) return false;
     const std::uint64_t deadline = m_clock.nowMs() + timeoutMs;
     const auto startErrors = m_dgStartError; // arm in the wait loop until a start fails once
     while (m_pending[kAclOut])
@@ -303,6 +341,7 @@ bool UsbHciTransport::sendAcl(const std::uint8_t* packet, std::uint32_t length, 
             armReads(kAclFirst, m_aclReads, kUsbTransferBytes);
         }
         reap();
+        if (m_failed) return false;
         if (!m_pending[kAclOut])
         {
             break;
@@ -318,6 +357,7 @@ bool UsbHciTransport::sendAcl(const std::uint8_t* packet, std::uint32_t length, 
     std::memcpy(m_device.buffer(kAclOut), packet, length);
     if (!m_device.start(kAclOut, length))
     {
+        startError(kAclOut);
         logLine("hci: USB_FS_START %d errno=%d", kAclOut, m_device.lastError());
         return false;
     }
@@ -347,7 +387,7 @@ int UsbHciTransport::detectRoles(std::uint32_t timeoutMs)
 
     m_detected = 0;
     m_detecting = true;
-    while (m_clock.nowMs() < deadline && m_detected == 0)
+    while (!m_failed && m_clock.nowMs() < deadline && m_detected == 0)
     {
         if (m_clock.nowMs() >= nextCommand)
         {
