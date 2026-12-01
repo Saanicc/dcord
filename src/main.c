@@ -140,11 +140,14 @@ int core_sign_out(void)
 // Quit (the app's Quit, or a sign out with forget_token): Go Live gives the USB
 // controller back and the call ends first. After a sign out the app starts the core
 // again, at the QR code.
-// Go Live gives the USB controller back, then the call ends. Exiting while the controller
-// is still detached from the system's drivers could leave it dead until a reboot, so the
-// handback gets up to 30 s; Remote Play's teardown after it, the rest of 10 s.
+// The call ends first: kept through the capture teardown below, it would stay up with
+// no app audio (on quit) and hold the console mic mute. Then Go Live gives the
+// USB controller back. Exiting while the controller is still detached from the system's
+// drivers could leave it dead until a reboot, so the handback gets up to 30 s; Remote
+// Play's teardown after it, the rest of 10 s.
 static void end_calls(void)
 {
+    voice_leave_deferred(); // no console IPC may delay capture/controller teardown
     cv_stop();
     vau_usb_release();
     stream_stop();
@@ -157,7 +160,6 @@ static void end_calls(void)
         LOG("quit: the controller was not given back in 30 s");
     if (cv_holds_controller())
         LOG("quit: automatic controller audio did not release within 30 s");
-    voice_leave();
 }
 
 void core_end_calls(void)

@@ -67,6 +67,7 @@ class Client
     bool quit_wanted() const { return quit_; }
 
   private:
+    friend struct ClientTestAccess;
     void run();
     void poll_state();
     void poll_chat();

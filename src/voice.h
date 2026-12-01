@@ -19,9 +19,13 @@ void voice_init(const char *data_dir); // where our last gateway session id is k
 void voice_on_ready(cJSON *ready);      // READY: rejoin the wanted call or leave our own ghost
 void voice_join(const char *guild_id, const char *channel_id); // guild_id NULL for DM calls
 void voice_leave(void);
+// End the call now; the controller worker retains and releases console mute ownership.
+// No console IPC or transaction-lock wait: safe before capture/controller teardown.
+void voice_leave_deferred(void);
 void voice_account_reset(void); // after leaving the previous account
 void voice_mute_start(void); // once at initialization, independent of the gateway
-void voice_mute_shutdown(void); // stop new calls, release ownership, join retry worker
+void voice_mute_shutdown(void); // after capture/controller teardown; retries owned mute releases for up to
+                                // ~10 s (12 s if a console call hangs), then returns even if one is still owned
 void voice_console_unmuted(int32_t user); // controller lock held; cancel obsolete releases
 // 1 while a call is wanted (joining, in it, or rejoining after a drop).
 int voice_wanted(void);

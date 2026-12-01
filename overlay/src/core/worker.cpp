@@ -744,7 +744,9 @@ void update_hook(Object* instance){
     if(holding.load()&&[&]{
         const auto now=now_ms(); // reuse this existing clock read only
         hook_diag::last_upd_ms.store(now,std::memory_order_relaxed);
-        return now-last_input_ms.load()>hold_idle_ms;
+        // The pad thread can store a newer clock than ours: future input is fresh, not a wrap.
+        const auto last=last_input_ms.load();
+        return now>last&&now-last>hold_idle_ms;
     }()){
         // Nothing reached us for a while: maybe ShellUI sees no pad without focus. Close.
         forced_close=true;
