@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -533,7 +534,8 @@ static int running_at(const char *path, uint64_t now)
 
 static pthread_mutex_t feed_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t feed_cv = PTHREAD_COND_INITIALIZER;
-static int feed_quitting;
+static _Atomic int feed_quitting;
+static pthread_mutex_t feed_write_mu = PTHREAD_MUTEX_INITIALIZER;
 static int feed_started, feed_exited, avatar_started, avatar_exited, mentions_started, mentions_exited;
 static pthread_t feed_tid, avatar_tid, mentions_tid;
 
@@ -583,9 +585,11 @@ static int write_line_unlocked(const char *dir, const char *line)
 
 static int write_line_live_to(const char *dir, const char *line)
 {
-    pthread_mutex_lock(&feed_mu);
+    if (feed_quitting)
+        return -1;
+    pthread_mutex_lock(&feed_write_mu);
     const int rc = feed_quitting ? -1 : write_line_unlocked(dir, line);
-    pthread_mutex_unlock(&feed_mu);
+    pthread_mutex_unlock(&feed_write_mu);
     return rc;
 }
 #endif
@@ -1336,6 +1340,7 @@ static void overlay_join_or_detach(pthread_t tid, int *started, int exited, cons
 
 static void overlay_stop_workers(const char *dir)
 {
+    const uint64_t deadline = mono_ms() + 2000;
     pthread_mutex_lock(&feed_mu);
     feed_quitting = 1;
     pthread_cond_broadcast(&feed_cv);
@@ -1346,7 +1351,6 @@ static void overlay_stop_workers(const char *dir)
     pthread_cond_broadcast(&post_cv);
     pthread_mutex_unlock(&post_mu);
 
-    const uint64_t deadline = mono_ms() + 2000;
     for (;;) {
         pthread_mutex_lock(&feed_mu);
         const int f_done = !feed_started || feed_exited;
@@ -1374,11 +1378,21 @@ static void overlay_stop_workers(const char *dir)
     overlay_join_or_detach(mentions_tid, &mentions_started, m_exited, "mentions");
 
     if (dir && dir[0]) {
-        // Serialized with write_line_live_to() under feed_mu; feed_quitting prevents late overwrites.
-        pthread_mutex_lock(&feed_mu);
-        (void)write_line_unlocked(dir, IDLE_LINE);
-        pthread_mutex_unlock(&feed_mu);
+        // A stalled live write must not hold up shutdown. Quit blocks subsequent writers.
+        int locked;
+        while ((locked = pthread_mutex_trylock(&feed_write_mu)) != 0 && mono_ms() < deadline)
+            usleep(10000);
+        if (locked == 0) {
+            (void)write_line_unlocked(dir, IDLE_LINE);
+            pthread_mutex_unlock(&feed_write_mu);
+        } else
+            LOG("overlay: skipping final IDLE write; feed writer still busy");
     }
+}
+
+void overlay_shutdown(void)
+{
+    overlay_stop_workers(OVERLAY_DIR); // the overlay stays loaded; it hides until the core is back
 }
 
 static int overlay_start_workers(void *(*feed_fn)(void *), void *(*avatar_fn)(void *), void *(*mentions_fn)(void *))
@@ -1640,9 +1654,9 @@ static void chat_tick(void)
     extra_count = more;
     pthread_mutex_unlock(&avatar_mu);
     overlay_chat_feed(feed, sizeof feed, &snap, now);
-    pthread_mutex_lock(&feed_mu);
+    pthread_mutex_lock(&feed_write_mu);
     const int wrote = !feed_quitting && strcmp(feed, last) != 0 && overlay_write_file(OVERLAY_DIR "/chat.bin", feed) == 0;
-    pthread_mutex_unlock(&feed_mu);
+    pthread_mutex_unlock(&feed_write_mu);
     if (wrote)
         memcpy(last, feed, strlen(feed) + 1);
 }
@@ -1858,12 +1872,6 @@ done:
     return NULL;
 }
 
-void overlay_shutdown(void)
-{
-    chat_set_message_sink(NULL);
-    overlay_stop_workers(OVERLAY_DIR); // the overlay stays loaded; it hides until the core is back
-}
-
 void overlay_init(void)
 {
     (void)overlay_start_workers(feed, avatar_thread, mentions_thread);
@@ -1873,9 +1881,11 @@ void overlay_init(void)
 {
 }
 
+#ifndef OVERLAY_ACCOUNT_TEST
 void overlay_shutdown(void)
 {
 }
+#endif
 
 int overlay_reload(void)
 {

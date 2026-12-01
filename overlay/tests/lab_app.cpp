@@ -65,6 +65,21 @@ int main(){
     assert(!dirty&&access(values,F_OK)==0);
     FILE* f=std::fopen(values,"r");assert(f);lab::preset(0);assert(lab::load(f));std::fclose(f);
     assert(lab::get(lab::LongTime)==1&&lab::get(lab::Preset)==1);
+    // A save queued before an edit must not mark that newer edit as saved.
+    for(bool preset_edit:{false,true}){
+        selected=lab::TextR;
+        on_pad(kL1,0,0,b);on_pad(kR2,0,0,b);
+        const float saved_red=lab::get(lab::TextR);
+        if(preset_edit)on_pad(kTriangle,0,0,b);else on_pad(kL1,0,0,b);
+        const float latest_red=lab::get(lab::TextR);
+        assert(pump_io());on_tick(lab_host_ms,b);
+        assert(dirty&&!lab_save_in_flight);
+        tick(151);assert(!dirty);
+        FILE* latest=std::fopen(values,"r");assert(latest);
+        lab::preset(0);assert(lab::load(latest));std::fclose(latest);
+        assert(lab::get(lab::TextR)==latest_red&&latest_red!=saved_red);
+    }
+    lab::preset(1); // Restore the state expected by the remaining controller checks.
     on_pad(kCircle,0,0,b);assert(!host_capture&&!captured&&static_cast<Widget*>(background)->visible);
     selected=lab::Muted;const float muted=lab::get(lab::Muted);on_pad(kCross,0,0,b);assert(lab::get(lab::Muted)==muted);
     on_gesture(oui::Gesture::Chord,b);assert(host_capture&&captured);

@@ -2,11 +2,39 @@
 // Host regression tests for overlay account-switch isolation (R8-2):
 // overlay_account_reset() clears chat/mentions state, invalidates in-flight fetch jobs
 // via account generation, and makes the inbox mentions fetch restartable for the next user.
+#include <stdio.h>
+static FILE *shutdown_test_fopen(const char *path, const char *mode);
+#define fopen shutdown_test_fopen
 #define OVERLAY_ACCOUNT_TEST
 #include "../src/overlay.c"
+#undef fopen
 
 #include <assert.h>
 #include <stdarg.h>
+
+// Stall inside the production write, not on the shutdown signalling mutex.
+static _Atomic int stall_write, write_entered, allow_write, shutdown_done;
+static FILE *shutdown_test_fopen(const char *path, const char *mode)
+{
+    if (stall_write && strstr(path, "/text.tmp")) {
+        write_entered = 1;
+        while (!allow_write)
+            usleep(1000);
+    }
+    return fopen(path, mode);
+}
+static void *stalled_writer(void *arg)
+{
+    (void)write_line_live_to(arg, "live");
+    return NULL;
+}
+static void *stop_during_write(void *arg)
+{
+    (void)arg;
+    overlay_shutdown();
+    shutdown_done = 1;
+    return NULL;
+}
 
 static char fake_me[24];
 static char fake_token[256];
@@ -533,6 +561,37 @@ int main(void)
         assert(strcmp(content, IDLE_LINE) == 0);
         unlink(text_path);
         rmdir(shutdown_test_dir);
+    }
+
+    // Shutdown must finish despite a live file write stalled past the 2 s deadline.
+    // Keep the registered sink: chat_dispatch reads/calls it without synchronization.
+    {
+        char dir[] = "/tmp/overlay-write-stall-XXXXXX";
+        assert(mkdtemp(dir));
+        feed_quitting = 0;
+        stall_write = 1; write_entered = allow_write = shutdown_done = 0;
+        fake_msg_sink = on_message;
+        pthread_t writer, stopper;
+        assert(!pthread_create(&writer, NULL, stalled_writer, dir));
+        while (!write_entered)
+            usleep(1000);
+        const uint64_t began = mono_ms();
+        assert(!pthread_create(&stopper, NULL, stop_during_write, NULL));
+        while (!shutdown_done && mono_ms() - began < 2600)
+            usleep(1000);
+        const int bounded = shutdown_done;
+        // Always unblock and join before asserting, including against the unfixed code.
+        allow_write = 1;
+        assert(!pthread_join(writer, NULL) && !pthread_join(stopper, NULL));
+        stall_write = 0;
+        assert(bounded && feed_quitting);
+        assert(fake_msg_sink == on_message);
+        assert(write_line_live_to(dir, "late") == -1);
+        cJSON *event = cJSON_Parse("{\"id\":\"20\",\"channel_id\":\"600\",\"content\":\"after shutdown\"}");
+        assert(event);fake_msg_sink("MESSAGE_CREATE", event, 0);cJSON_Delete(event);
+        char text[256];
+        assert(snprintf(text, sizeof text, "%s/text.bin", dir) < (int)sizeof text);
+        unlink(text);rmdir(dir);
     }
 
     // 12. R14-11: toggle-off keeps stop_service(); toggle-on after a stop in the same ShellUI

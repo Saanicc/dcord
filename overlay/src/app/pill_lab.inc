@@ -43,11 +43,11 @@ struct LabRasterRes {
     lab::Shape shape{};
 };
 struct LabSaveReq {
-    std::uint64_t gen=0;
+    std::uint64_t gen=0,revision=0;
     float values[lab::Count]{};
 };
 struct LabSaveRes {
-    std::uint64_t gen=0;
+    std::uint64_t gen=0,revision=0;
     bool ok=false;
 };
 std::atomic<int> lab_raster_state{0}; // 0 idle, 1 queued, 2 done
@@ -60,7 +60,7 @@ lab::Shape lab_queued_shape{};
 std::atomic<int> lab_save_state{0}; // 0 idle, 1 queued, 2 done
 LabSaveReq lab_save_req{},lab_save_want{};
 LabSaveRes lab_save_res{};
-std::uint64_t lab_save_gen=0;
+std::uint64_t lab_save_gen=0,edit_revision=0;
 bool lab_save_pending=false,lab_save_in_flight=false;
 
 constexpr int kLabRetireSlots=8;
@@ -130,6 +130,7 @@ bool save_io(const LabSaveReq& req){
 void save_now(){
     dirty=true;
     lab_save_want.gen=++lab_save_gen;
+    lab_save_want.revision=edit_revision;
     for(int i=0;i<lab::Count;i++)lab_save_want.values[i]=lab::parameters[i].value;
     lab_save_pending=true;
     lab_save_in_flight=true;
@@ -262,7 +263,7 @@ bool poll_lab_io(Builder& b){
         lab_save_state.store(0,std::memory_order_release);
         if(res.gen==lab_save_gen){
             lab_save_in_flight=false;
-            dirty=!res.ok;
+            dirty=!res.ok||res.revision!=edit_revision;
             save_retry_at=res.ok?0:lab_now()+1000; // Save failures never block a pending raster update.
             std::snprintf(status,sizeof status,"%s",res.ok?"Saved pill-lab.txt":"Save failed: check lab directory; R2 retries");
             changed=true;
@@ -308,7 +309,7 @@ void change(int direction,int multiplier,bool cycle=false){
     if(id==lab::Preset){const int which=int(lab::bounded(p,next));if(which!=int(p.value))lab::preset(which);}
     else lab::set(id,next);
     if(id==lab::LongTime)started=lab_now();
-    dirty=true;last_change=lab_now();save_retry_at=0;std::snprintf(status,sizeof status,"Editing; autosave after input settles");
+    ++edit_revision;dirty=true;last_change=lab_now();save_retry_at=0;std::snprintf(status,sizeof status,"Editing; autosave after input settles");
 }
 } // namespace
 
@@ -325,7 +326,7 @@ void reset(){
     lab_raster_state.store(0,std::memory_order_relaxed);lab_raster_req={};lab_raster_want={};lab_raster_res={};
     lab_raster_gen=0;lab_raster_pending=false;lab_raster_in_flight=false;lab_queued_shape={};
     lab_save_state.store(0,std::memory_order_relaxed);lab_save_req={};lab_save_want={};lab_save_res={};
-    lab_save_gen=0;lab_save_pending=false;lab_save_in_flight=false;
+    lab_save_gen=edit_revision=0;lab_save_pending=false;lab_save_in_flight=false;
     for(int i=0;i<kLabRetireSlots;i++){lab_retire_state[i].store(0,std::memory_order_relaxed);lab_retire_paths[i][0]=0;}
 }
 bool build(Builder& b){
@@ -364,7 +365,7 @@ void on_pad(std::uint32_t down,float,float,Builder& b){
     const bool repeat=(down&kPadRepeat)!=0;
     if(down&kCircle){captured=false;b.set_capture(false);render_editor(b);return;}
     if((down&kSquare)&&!repeat){editor_visible=!editor_visible;visible_editor(b);}
-    if((down&kTriangle)&&!repeat){lab::preset((1+int(lab::get(lab::Preset)))%3);started=lab_now();dirty=true;last_change=lab_now();save_retry_at=0;}
+    if((down&kTriangle)&&!repeat){lab::preset((1+int(lab::get(lab::Preset)))%3);started=lab_now();++edit_revision;dirty=true;last_change=lab_now();save_retry_at=0;}
     if(down&kUp)selected=(selected+lab::Count-1)%lab::Count;
     if(down&kDown)selected=(selected+1)%lab::Count;
     if(down&kLeft)change(-1,1);
@@ -397,6 +398,7 @@ bool pump_io(){
     }
     if(lab_save_state.load(std::memory_order_acquire)==1){
         lab_save_res.gen=lab_save_req.gen;
+        lab_save_res.revision=lab_save_req.revision;
         lab_save_res.ok=save_io(lab_save_req);
         lab_save_state.store(2,std::memory_order_release);
         worked=true;

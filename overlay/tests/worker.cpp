@@ -195,10 +195,17 @@ static unsigned offset_none(void*){return 0;}
 // The system menu's hold (hold_game/release_game): who has focus, and the impose flag.
 static int focus_now=0x60000001,impose_now=0,big_app_result=0x60000001;
 static int focus_rc=0,impose_rc=0;
+static bool fail_impose_release=false;
+static std::atomic<bool> stall_focus{false},focus_entered{false},resume_focus{false};
 static unsigned focus_calls=0,impose_calls=0;
 static int big_app_fake(){return big_app_result;}
-static int impose_fake(int on){++impose_calls;if(impose_rc<0)return impose_rc;impose_now=on;return 0;}
-static int focus_fake(int app){++focus_calls;if(focus_rc<0)return focus_rc;focus_now=app;return 0;}
+static int impose_fake(int on){++impose_calls;if(!on&&fail_impose_release)return -1;if(impose_rc<0)return impose_rc;impose_now=on;return 0;}
+static int focus_fake(int app){
+    if(stall_focus.load()&&app==request.shell_app){
+        focus_entered.store(true);
+        while(!resume_focus.load())usleep(1000);
+    }
+    ++focus_calls;if(focus_rc<0)return focus_rc;focus_now=app;return 0;}
 static int query_fake(void* at,void** lo,void** hi,int* prot){
     if(hook_code_page&&at==hook_code_page){*lo=hook_code_page;*hi=static_cast<char*>(hook_code_page)+hook_code_size;*prot=PROT_READ|PROT_EXEC;return 0;}
     return -1;}
@@ -278,8 +285,10 @@ static void reset_runtime(){
     options_hold_ms.store(600);
     gesture_requested.store(false);oui::app::reset();last_text[0]=0;
     capture.store(false);pending_down.store(0);pad_logged.store(0);
+    game_busy.clear();release_attempts=0;
     holding.store(false);focus_held.store(false);impose_held.store(false);game_app.store(-1);
     update_active.store(0);pad_active.store(0);
+    fail_impose_release=false;stall_focus=false;focus_entered=false;resume_focus=false;
     big_app_result=0x60000001;focus_rc=0;impose_rc=0;focus_calls=0;impose_calls=0;
     for(auto& slot:log_slots)slot.state.store(0);
     log_dropped.store(0);log_io_busy.clear();
@@ -443,7 +452,7 @@ int main(){
         assert(children.empty()&&handles.empty());}
     // Pad hook: pass-through, chord edges, share double press.
     {scenario=0;reset_runtime();bind();request.mode=Mode::Input;
-        input_enabled.store(true);pad_original.store(&fake_pad);share_original.store(&fake_share);
+        enabled=true;input_enabled.store(true);pad_original.store(&fake_pad);share_original.store(&fake_share);
         pad_buttons_next=bit_l3|128u;PadData out=pad_hook(3); // Cross, device 3
         assert(pad_device_seen==3&&out.skip&&out.buttons==(bit_l3|128u)&&out.prev==0x11&&out.down==0x22&&
                out.up==0x33&&out.lx==0.25f&&out.ly==0.75f&&out.rx==-0.5f&&out.ry==0.5f);
@@ -508,7 +517,7 @@ int main(){
     // Custom closing chord: fake pad presses cannot reach on_pad before the
     // hold completes; an abandoned chord delivers each member exactly once.
     {scenario=0;reset_runtime();bind();request.mode=Mode::Input;
-        input_enabled=true;pad_original=&fake_pad;
+        enabled=true;input_enabled=true;pad_original=&fake_pad;
         oui::Builder b=ui_builder();b.set_capture(true);
         engine_set_open(nullptr,1,0x80|bit_l3);
         pad_down_next=0;pad_buttons_next=0;pad_hook(0); // configuration release gate
@@ -579,7 +588,7 @@ int main(){
             assert(!capture.load()&&!holding.load()&&!oui::app::shown);
         }
         // Repeatable combo members also stay reserved until release.
-        enabled=false;engine_set_open(nullptr,1,0x80|0x10);b.set_capture(true);
+        enabled=true;engine_set_open(nullptr,1,0x80|0x10);b.set_capture(true);
         pad_buttons_next=0;pad_down_next=0;pad_hook(0);
         pad_buttons_next=0x90;pad_down_next=0x90;pad_hook(0);
         assert(pending_down.load()==0);
@@ -591,7 +600,7 @@ int main(){
     {scenario=0;reset_runtime();bind();request.mode=Mode::Input;
         State result=run();assert(result==State::Refused);assert(attaches==1&&detaches==1);}
     // R9-24: missing or invalid RunningBigApp must not transfer focus/impose or set holding.
-    {scenario=0;reset_runtime();bind();request.shell_app=0x60000002;
+    {scenario=0;reset_runtime();bind();enabled=true;request.shell_app=0x60000002;
         focus_now=0x60000001;impose_now=0;
         for(int bad_app:{0,-1,-2137784316}){
             big_app_result=bad_app;
@@ -605,7 +614,7 @@ int main(){
         assert(focus_calls==0&&impose_calls==0);
     }
     // R9-6: release_game keeps holding until both focus and impose succeed, retrying only failed steps.
-    {scenario=0;reset_runtime();bind();request.shell_app=0x60000002;
+    {scenario=0;reset_runtime();bind();enabled=true;request.shell_app=0x60000002;
         focus_now=0x60000001;impose_now=0;
         hold_game();
         assert(holding.load()&&focus_now==0x60000002&&impose_now==1);
@@ -654,6 +663,51 @@ int main(){
         pthread_join(drainer,nullptr);
         assert(ctx.drained.load(std::memory_order_acquire)&&update_active.load()==0);
         (void)drain_ctx;
+    }
+    // Failed focus acquisition plus failed impose rollback retains retry ownership.
+    {scenario=0;reset_runtime();bind();enabled=true;request.shell_app=0x60000002;
+        focus_rc=-1;fail_impose_release=true;
+        hold_game();
+        assert(holding.load()&&impose_held.load()&&!focus_held.load()&&impose_now==1);
+        fail_impose_release=false;
+        assert(release_game("rollback retry"));
+        assert(!holding.load()&&!impose_held.load()&&impose_now==0);
+    }
+    // Permanent focus failure is abandoned after three attempts; home pads resume.
+    for(int running:{0x60000001,-1,0x60000003}){
+        const bool gone=running!=0x60000001;
+        scenario=0;reset_runtime();bind();enabled=true;input_enabled=true;pad_original=&fake_pad;
+        request.shell_app=0x60000002;hold_game();focus_rc=-1;focus_calls=0;
+        big_app_result=running;
+        const unsigned attempts=gone?1:3;
+        for(unsigned i=0;i<attempts;i++)(void)release_game("closed");
+        assert(!holding.load()&&!focus_held.load()&&game_app.load()==-1);
+        assert(focus_calls==(gone?0:3));
+        assert(pad_hook(0).down==pad_down_next);
+        assert(release_game("already released")&&focus_calls==(gone?0:3));
+    }
+    // Even impose failure cannot keep pads suppressed past the release attempt bound.
+    {scenario=0;reset_runtime();bind();enabled=true;request.shell_app=0x60000002;
+        hold_game();fail_impose_release=true;
+        for(int i=0;i<3;i++)assert(!release_game("closed"));
+        assert(!holding.load()&&impose_held.load());
+        fail_impose_release=false;assert(release_game("impose retry"));
+    }
+    // A hold stalled longer than the callback drain must roll back its late acquisition.
+    for(bool tearing_down:{false,true}){
+        scenario=0;reset_runtime();bind();enabled=true;capture=true;request.shell_app=0x60000002;
+        stall_focus=true;
+        pthread_t ui{};
+        assert(!pthread_create(&ui,nullptr,[](void*)->void*{
+            ActiveGuard active(update_active);hold_game();return nullptr;
+        },nullptr));
+        while(!focus_entered.load())usleep(1000);
+        teardown=tearing_down;drain_callbacks();capture=false;
+        assert(update_active.load()==1&&!release_game("teardown busy"));
+        resume_focus=true;assert(!pthread_join(ui,nullptr));
+        assert(!holding.load()&&!focus_held.load()&&!impose_held.load()&&!capture.load());
+        assert(focus_now==0x60000001&&impose_now==0);
+        const unsigned before=focus_calls;hold_game();assert(focus_calls==before);
     }
     // R9-5: idle polls on controller 1 must not reset controller 0's hold timer or gesture_release.
     {scenario=0;reset_runtime();bind();
