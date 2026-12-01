@@ -476,6 +476,13 @@ int main()
             return tv.audioErrorLogs == errors + 1;
         }));
         assert(tv.mutedLogs == mutedLogs && tv.marker == 1);
+        // The failed mute may have muted the TV anyway: losing the headset must unmute it.
+        const int unmuted = tv.unmuted;
+        tv.headset = false;
+        assert(until([&] {
+            g.read(id, buf, sizeof buf);
+            return tv.unmuted > unmuted && tv.marker == 0;
+        }));
         g.tvOff(true);
         g.release(id);
         tv.headset = false;

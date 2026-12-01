@@ -386,7 +386,8 @@ class GameAudio
             m_tvMarkerRetryAt = Clock::time_point();
         }
         if (want && now < m_tvMarkerRetryAt) return;
-        if (want == m_tvMuted)
+        // A failed mute may still have muted the TV: unmute even though m_tvMuted says off.
+        if (want == m_tvMuted && (want || !m_tvMayMuted))
         {
             return;
         }

@@ -145,7 +145,11 @@ int prefs_set(const char *key, int value)
     pref *p = find(key);
     if (!p || value < p->min || value > p->max) return -1;
     pthread_mutex_lock(&lock);
-    if (!strcmp(key, "overlay")) { ++overlay_revision; overlay_preview = 0; }
+    // An explicit overlay or route choice supersedes a pending relay pick.
+    if (!strcmp(key, "overlay") || !strcmp(key, "speaker") || !strcmp(key, "microphone")) {
+        ++overlay_revision;
+        overlay_preview = 0;
+    }
     p->value = value;
     save_locked();
     pthread_mutex_unlock(&lock);

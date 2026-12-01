@@ -43,6 +43,11 @@ int main(void)
     preview = prefs_overlay_preview();assert(prefs_overlay_finish(preview, "speaker"));
     prefs_load(directory, 1);assert(prefs_get("overlay") == 1 && prefs_get("speaker") == 1);
     assert(prefs_set("speaker", 0) == 0);
+    // An explicit route choice made while a pick runs wins over the pick.
+    assert(prefs_set("overlay", 0) == 0);
+    preview = prefs_overlay_preview();assert(prefs_set("speaker", 3) == 0);
+    assert(!prefs_overlay_finish(preview, "speaker") && prefs_get("speaker") == 3 && prefs_get("overlay") == 0);
+    assert(prefs_set("speaker", 0) == 0 && prefs_set("overlay", 1) == 0);
     assert(prefs_get("overlay_open") == 0 && prefs_get("overlay_combo") == 0 && prefs_get("overlay_hold") == 3);
     assert(prefs_set("overlay_open", -1) == -1 && prefs_set("overlay_open", 2) == -1);
     assert(prefs_set("overlay_combo", -1) == -1 && prefs_set("overlay_combo", 1048576) == -1);
