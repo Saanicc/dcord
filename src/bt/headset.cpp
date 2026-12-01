@@ -52,15 +52,17 @@ namespace
 constexpr int kScanMs = 30000;
 constexpr int kMicSilentLimit = 30; // seconds without a mic frame before the mic counts as failed
 
+thread_local bool g_quietAdapterLogs = false;
+
 struct CoreLog final : ILogSink
 {
     void line(const char* text) override
     {
-        LOG("bt: %s", text);
+        if (!g_quietAdapterLogs) LOG("bt: %s", text);
     }
     void notify(const char* text) override
     {
-        LOG("bt: %s", text);
+        if (!g_quietAdapterLogs) LOG("bt: %s", text);
     }
 };
 
@@ -232,13 +234,16 @@ class Radio
             }
             if (!m_on)
             {
+                if (m_requestedOn && std::chrono::steady_clock::now() >= m_retryAt)
+                {
+                    powerOn(true);
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 continue;
             }
             if (!m_bt.poll(200))
             {
-                powerOff();
-                publish("off", "Bluetooth adapter failed or disconnected.");
+                adapterDisconnected();
                 continue;
             }
             if (m_bt.linkUp()) // a paired headset dialled in
@@ -285,6 +290,7 @@ class Radio
         switch (r.cmd)
         {
         case Cmd::PowerOn:
+            m_requestedOn = true;
             powerOn();
             break;
         case Cmd::PowerOff:
@@ -323,7 +329,7 @@ class Radio
     }
 
     // The first USB Bluetooth adapter (class e0/01/01); the console's own chip is never used.
-    void powerOn()
+    void powerOn(bool retry = false)
     {
         if (m_on)
         {
@@ -336,19 +342,22 @@ class Radio
             {
                 node = d.node;
                 m_adapterName = d.product;
-                LOG("bt: adapter %04x:%04x %s", d.vid, d.pid, d.product.c_str());
+                if (!retry) LOG("bt: adapter %04x:%04x %s", d.vid, d.pid, d.product.c_str());
                 break;
             }
         }
         if (node.empty())
         {
-            publish("off", "No Bluetooth adapter on USB.");
+            adapterWaiting("No Bluetooth adapter on USB; waiting for one.");
             return;
         }
         m_bt.useAdapter(node);
-        if (!m_bt.start())
+        g_quietAdapterLogs = retry;
+        const bool started = m_bt.start();
+        g_quietAdapterLogs = false;
+        if (!started)
         {
-            publish("off", m_bt.startError().empty() ? "The adapter did not start." : m_bt.startError().c_str());
+            adapterWaiting(m_bt.startError().empty() ? "The adapter did not start; retrying." : m_bt.startError().c_str());
             return;
         }
         listen();
@@ -374,6 +383,7 @@ class Radio
         const std::vector<BondEntry> bonds = m_bt.bonds();
         const bool lastBonded = m_haveLast && std::any_of(bonds.begin(), bonds.end(),
                                                           [&](const BondEntry& b) { return b.peer == m_last; });
+        if (pending()) return; // PowerOff/shutdown or a new pick wins over auto-reconnect.
         if (lastBonded)
         {
             session(&m_last, 1);
@@ -402,7 +412,27 @@ class Radio
         }
     }
 
+    void adapterWaiting(const char* why)
+    {
+        m_retryAt = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        publish("off", why);
+    }
+
+    void adapterDisconnected()
+    {
+        // Closing a failed transport must not cancel the user's power request.
+        closeAdapter();
+        adapterWaiting("Bluetooth adapter disconnected; waiting for it.");
+    }
+
     void powerOff()
+    {
+        m_requestedOn = false;
+        closeAdapter();
+        publish("off", "adapter off");
+    }
+
+    void closeAdapter()
     {
         if (!m_on)
         {
@@ -411,7 +441,6 @@ class Radio
         m_bt.setTick(nullptr);
         m_bt.stop();
         m_on = false;
-        publish("off", "adapter off");
     }
 
     // A headset just after a session may refuse the first page (0x0d, limited resources).
@@ -582,12 +611,15 @@ class Radio
             g_snap.airpods = false;
             g_snap.mic = "off";
         }
-        if (m_offAfter || m_transport.failed())
+        if (m_offAfter)
         {
             m_offAfter = false;
-            const bool failed = m_transport.failed();
             powerOff();
-            if (failed) publish("off", "Bluetooth adapter failed or disconnected.");
+            return;
+        }
+        if (m_transport.failed())
+        {
+            adapterDisconnected();
             return;
         }
         publish("idle", ok              ? "disconnected"
@@ -727,8 +759,9 @@ class Radio
     void tick()
     {
         // Disconnect and PowerOff end a live session. A Connect to another headset is a switch:
-        // it ends this session and stays queued for run(). Everything else (Connect to this
-        // headset, Scan, Forget, PowerOn) means nothing mid-session and is dropped, as before.
+        // it ends this session and stays queued for run(). Forget is allowed only for
+        // inactive peers. Connect to this headset, Scan and PowerOn are dropped.
+        std::vector<BdAddr> forget;
         bool disconnect = false, powerOff = false, other = false;
         {
             std::lock_guard<std::mutex> lock(g_mu);
@@ -740,9 +773,25 @@ class Radio
                 {
                     (it->cmd == Cmd::Disconnect ? disconnect : powerOff) = true;
                 }
+                if (it->cmd == Cmd::Forget &&
+                    !(m_haveSessionPeer && it->addr == m_lastSessionPeer))
+                {
+                    forget.push_back(it->addr);
+                }
                 other |= switchTo;
                 it = switchTo ? std::next(it) : g_queue.erase(it);
             }
+        }
+        for (const BdAddr& addr : forget)
+        {
+            if (m_haveLast && m_last == addr) setLast(nullptr);
+            m_bt.forget(addr); // Bond I/O must stay outside g_mu.
+        }
+        if (!forget.empty())
+        {
+            const auto bonds = m_bt.bonds();
+            std::lock_guard<std::mutex> lock(g_mu);
+            g_snap.bonds = bonds; // Keep the live session's state and message.
         }
         if (other)
         {
@@ -831,6 +880,8 @@ class Radio
     A2dpStreamer m_streamer;
     AacpMic m_mic;
     HfpAg m_hfp{m_bt};
+    bool m_requestedOn = false;
+    std::chrono::steady_clock::time_point m_retryAt{};
     bool m_on = false, m_airpods = false, m_micFailed = false;
     bool m_hfpFailed = false, m_wantSco = false, m_stopSession = false;
     bool m_callActive = false;

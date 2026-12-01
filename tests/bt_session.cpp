@@ -464,6 +464,32 @@ static void aacpCloseDrains()
     assert(f.transport.sent[1][14] == 0x28 && f.transport.sent[1][15] == 1);
 }
 
+// A second call must report its own counts, including the silence baseline.
+static void aacpRestartCounters()
+{
+    Fixture f;
+    AacpMic mic(f.bt, [](const std::int16_t*, int) {});
+    mic.m_open = true;
+    mic.start();
+    mic.m_frames = 12;
+    mic.m_errors = 3;
+    mic.m_decodeUs = 240;
+    mic.m_framesAtTick = 12;
+    mic.m_silent = 4;
+    mic.start(); // An already-running start must not erase current statistics.
+    assert(mic.frames() == 12 && mic.errors() == 3 && mic.decodeUs() == 20);
+    mic.stop();
+    mic.start();
+    assert(mic.running() && mic.frames() == 0 && mic.errors() == 0);
+    assert(mic.m_decodeUs == 0 && mic.decodeUs() == 0);
+    assert(mic.m_framesAtTick == 0 && mic.m_silent == 0);
+    assert(mic.silentSeconds() == 1);
+    mic.m_frames = 1;
+    assert(mic.silentSeconds() == 0);
+    mic.stop();
+    mic.m_open = false; // The fixture has no real channel to close.
+}
+
 int main()
 {
     callbackSends();
@@ -476,6 +502,7 @@ int main()
     transientUsbAndOutWake();
     isoFailureIsNotDeviceFailure();
     aacpCloseDrains();
+    aacpRestartCounters();
     securityBoundaryState();
     puts("PASS: callback queues, reentrancy, USB failure/deadline, L2CAP security");
 }

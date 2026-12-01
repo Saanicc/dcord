@@ -89,7 +89,8 @@ void AacpMic::start()
     }
     rs_init(&m_rs, 3, 4); // 64 kHz to 48 kHz
     m_silent = 0;
-    m_framesAtTick = m_frames;
+    m_frames = m_errors = m_framesAtTick = 0;
+    m_decodeUs = 0;
     m_conversation.active = true;
     const auto disable = aacp_conversation_command(2);
     send(disable.data(), disable.size());
