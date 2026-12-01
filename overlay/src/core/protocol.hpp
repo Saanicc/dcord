@@ -8,7 +8,7 @@
 #include <unistd.h>
 namespace overlay {
 constexpr std::uint64_t magic=0x31434f504c564f44ULL;
-constexpr unsigned version=13;
+constexpr unsigned version=14;
 constexpr const char* parent_dir="/data/dcord/overlay";
 constexpr const char* worker_dir="/user/data/dcord/overlay";
 constexpr const char* parent_logs="/data/dcord/logs";
@@ -28,7 +28,7 @@ enum Function:unsigned {RootDomain,ThreadAttach,ThreadDetach,AssemblyOpen,Assemb
     // Audio probe and Service relay; appended so required boundaries stay fixed.
     AudioOutInit,AudioOutOpen,AudioOutOutput,AudioOutClose,AudioInOpen,AudioInInput,AudioInClose,UserGetForegroundUser,
     // Optional relay calls: never introduce strong worker imports.
-    RelayThreadCreate,RelayThreadJoin,RelaySocket,RelayConnect,RelaySend,RelayRecv,RelayPoll,RelaySetSockOpt,RelayError,
+    RelayThreadCreate,RelayThreadJoin,RelaySocket,RelayConnect,RelaySend,RelayRecv,RelayPoll,RelaySetSockOpt,RelayError,RelayFcntl,RelayGetSockOpt,
     FunctionCount};
 constexpr bool optional(unsigned i){return i>=RunningBigApp;}
 inline constexpr const char* symbols[FunctionCount]={"mono_get_root_domain","mono_thread_attach","mono_thread_detach",
@@ -44,7 +44,7 @@ inline constexpr const char* symbols[FunctionCount]={"mono_get_root_domain","mon
     "sceSystemServiceGetAppIdOfRunningBigApp","sceShellCoreUtilSetImposeStatusFlag","sceLncUtilSetControllerFocus",
     "sceAudioOutInit","sceAudioOutOpen","sceAudioOutOutput","sceAudioOutClose",
     "sceAudioInOpen","sceAudioInInput","sceAudioInClose","sceUserServiceGetForegroundUser",
-    "pthread_create","pthread_join","socket","connect","send","recv","poll","setsockopt","__error"};
+    "pthread_create","pthread_join","socket","connect","send","recv","poll","setsockopt","__error","fcntl","getsockopt"};
 // Service is Widget without the 60 s window: it runs while the loader keeps
 // keepalive.bin fresh (Keepalive), and tears down within seconds when it stops.
 enum class Mode:std::uint32_t {Resolve=0,Observe=1,Widget=2,Input=3,Service=5,AudioProbe=6};

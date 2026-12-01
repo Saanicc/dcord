@@ -713,8 +713,8 @@ static void join_timeout_locked(void)
         // Discord never confirmed the channel (not a voice room, or no permission).
         copy(err_text, sizeof err_text, "Discord did not confirm the voice channel.");
         stop_locked();
-        guild[0] = channel[0] = 0;
         queue_leave_locked();
+        want_guild[0] = want_channel[0] = guild[0] = channel[0] = 0;
         set_state_locked(V_ERROR);
     }
 }
@@ -1332,6 +1332,13 @@ static void finish(vthread *t, enum vstate s, const char *msg, int rejoin)
 
 #ifndef __PROSPERO__
 // Exercise the actual terminal path without opening a transport.
+void voice_test_join_timeout(void)
+{
+    pthread_mutex_lock(&lock);
+    joined_ms = mono_ms() - JOIN_TIMEOUT_MS - 1;
+    join_timeout_locked();
+    pthread_mutex_unlock(&lock);
+}
 void voice_mute_test_finish(void) { finish(NULL, V_ERROR, "test transport ended", 0); }
 #endif
 

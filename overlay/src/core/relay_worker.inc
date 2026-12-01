@@ -9,6 +9,7 @@ struct RelayWorker {
     std::uint32_t mic_generation=0;
     bool mic_ack_pending=false;
     bool unavailable=false;
+    std::uint64_t mic_retry_at=0;
     voice_relay_parser parser{};
     RelayAudio audio;
     std::uint8_t tx[8192]{};
@@ -81,11 +82,14 @@ struct RelayWorker {
             note("RELAY AudioOut open MAIN rc=0x%x",unsigned(out));
             if(!report()||out<0)return false;
         }
+        // Probe availability even after the core revoked the failed input.
+        // No AudioIn is opened without a new exclusive grant.
+        if(unavailable&&now_ms()>=mic_retry_at){unavailable=false;if(!report())return false;}
         if((wanted&2)&&in<0&&!unavailable){
             int user=-1;int rc=fn<int(*)(int*)>(UserGetForegroundUser)(&user);
             in=rc==0?fn<Open>(AudioInOpen)(user,0,0,256,48000,1):-1;
             note("RELAY AudioIn open user=0x%x user_rc=0x%x rc=0x%x",unsigned(user),unsigned(rc),unsigned(in));
-            if(in<0)unavailable=true;
+            if(in<0){unavailable=true;mic_retry_at=now_ms()+2000;}
             if(!report())return false;
         }
         return true;
@@ -115,7 +119,28 @@ struct RelayWorker {
         }
         return true;
     }
+    bool connect_socket(const sockaddr* address,socklen_t size,std::uint64_t deadline){
+        auto control=fn<int(*)(int,int,...)>(RelayFcntl);
+        const int flags=control(fd,F_GETFL,0);
+        if(flags<0||control(fd,F_SETFL,flags|O_NONBLOCK))return false;
+        const int rc=fn<int(*)(int,const sockaddr*,socklen_t)>(RelayConnect)(fd,address,size);
+        if(rc==0)return !stop.load()&&now_ms()<deadline;
+        if(error()!=EINPROGRESS&&error()!=EINTR)return false;
+        while(!stop.load()&&now_ms()<deadline){
+            pollfd p{fd,POLLOUT,0};
+            const int ready=fn<Poll>(RelayPoll)(&p,1,20);
+            if(ready<0){if(error()==EINTR)continue;return false;}
+            if(!ready)continue;
+            if(p.revents&(POLLERR|POLLHUP|POLLNVAL))return false;
+            if(!(p.revents&POLLOUT))continue;
+            int error_code=0;socklen_t n=sizeof error_code;
+            return fn<int(*)(int,int,int,void*,socklen_t*)>(RelayGetSockOpt)(fd,SOL_SOCKET,SO_ERROR,&error_code,&n)==0
+                &&!error_code&&!stop.load()&&now_ms()<deadline;
+        }
+        return false;
+    }
     bool connect_core(){
+        const auto deadline=now_ms()+2000;
         reset_link(); // No previous connection's ACK or generation can escape.
         char key[64];FILE* f=std::fopen("/user/data/homebrew/PPSA99072/control.key","rb");
         if(!f)return false;
@@ -131,9 +156,9 @@ struct RelayWorker {
         // Network order constants, avoiding new htons/htonl imports in the blob.
         auto* port=reinterpret_cast<unsigned char*>(&address.sin_port);port[0]=9046>>8;port[1]=9046&255;
         auto* ip=reinterpret_cast<unsigned char*>(&address.sin_addr);ip[0]=127;ip[3]=1;
-        if(fn<int(*)(int,const sockaddr*,socklen_t)>(RelayConnect)(fd,reinterpret_cast<sockaddr*>(&address),sizeof address))return false;
+        if(!connect_socket(reinterpret_cast<sockaddr*>(&address),sizeof address,deadline))return false;
         std::memcpy(tx,key,sizeof key);tx_len=sizeof key;
-        char ack[2]{};unsigned have=0;const auto deadline=now_ms()+2000;
+        char ack[2]{};unsigned have=0;
         while(!stop.load()&&now_ms()<deadline&&(have<2||tx_len)){
             if(!flush())return false;
             auto n=fn<Recv>(RelayRecv)(fd,ack+have,2-have,MSG_DONTWAIT);
@@ -165,7 +190,7 @@ struct RelayWorker {
                     int rc=fn<Output>(AudioOutOutput)(out,playback);++grains;
                     if(rc<0){note("RELAY AudioOut output rc=0x%x",unsigned(rc));ok=false;}}
                 if(in>=0&&(wanted&2)){int rc=fn<Input>(AudioInInput)(in,mic);
-                    if(rc<0){++mic_errors;unavailable=true;note("RELAY AudioIn read rc=0x%x",unsigned(rc));
+                    if(rc<0){++mic_errors;unavailable=true;mic_retry_at=now_ms()+2000;note("RELAY AudioIn read rc=0x%x",unsigned(rc));
                         close_mic();
                         wanted&=~2u;ok=report()&&ok;}
                     else{++mic_grains;ok=send_frame('M',0,mic,sizeof mic)&&ok;}}
@@ -175,6 +200,10 @@ struct RelayWorker {
                 note("RELAY grains=%llu underruns=%llu primes=%llu queue=%u ratio_q16=%u mic=%llu errors=%llu",
                     (unsigned long long)grains,(unsigned long long)underruns,(unsigned long long)primes,audio.count,audio.ratio(),
                     (unsigned long long)mic_grains,(unsigned long long)mic_errors);
+                std::uint8_t telemetry[12];
+                const std::uint32_t values[]={std::uint32_t(underruns),std::uint32_t(primes),audio.count};
+                for(unsigned i=0;i<3;i++)for(unsigned b=0;b<4;b++)telemetry[4*i+b]=std::uint8_t(values[i]>>(8*b));
+                ok=send_frame('T',0,telemetry,sizeof telemetry)&&ok;
                 hook_diag::report(note); // relay thread only; hooks never log diagnostics
                 grains=underruns=primes=mic_grains=mic_errors=0;last_log=now_ms();
             }
@@ -191,12 +220,16 @@ struct RelayWorker {
         int rc=fn<int(*)(pthread_t*,const pthread_attr_t*,void*(*)(void*),void*)>(RelayThreadCreate)(&thread,nullptr,entry,this);
         started=rc==0;note("RELAY thread create rc=%d",rc);
     }
-    void finish(){
-        if(!started)return;
+    bool finish(){
+        if(!started)return true;
         stop.store(true);
         for(unsigned i=0;i<100&&!done.load(std::memory_order_acquire);i++)usleep(20000);
-        if(done.load(std::memory_order_acquire))note("RELAY thread join rc=%d",fn<int(*)(pthread_t,void**)>(RelayThreadJoin)(thread,nullptr));
-        else note("RELAY thread stop timed out; static context retained until ShellUI restart");
+        if(done.load(std::memory_order_acquire)){
+            const int rc=fn<int(*)(pthread_t,void**)>(RelayThreadJoin)(thread,nullptr);
+            note("RELAY thread join rc=%d",rc);if(rc==0)started=false;return rc==0;
+        }
+        note("RELAY thread stop timed out; static context retained until ShellUI restart");
+        return false;
     }
 };
 static RelayWorker relay_worker;

@@ -9,6 +9,7 @@
  * C: flags bit 0 playback, bit 1 exclusive mic grant; LE32 revoke generation.
  * A: LE32 generation acknowledged after close or bounded close-failure retirement.
  * P/M: stereo playback / mono capture S16 PCM. S: relay port status.
+ * T: relay -> core, three LE32 counters: underruns, primes, queued frames (5 s).
  * L: core -> framed app only, flags 0, LE16 min(1, selected-input raw RMS/6000) * 65535,
  * measured before gain/AGC, ~15 Hz while mic wanted and linked.
  * App expires L after 500 ms without capture, and clears on mute/link loss.

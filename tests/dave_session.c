@@ -25,7 +25,7 @@ void voice_console_unmuted(int32_t user) { (void)user; }
 
 // The engine's relay pick reaches into the overlay; not linked here.
 unsigned voice_call_id(void) { return 0; }
-void notify_call_audio(void) {}
+void notify_call_audio(const char *text) { (void)text; }
 int overlay_reload(void) { return -1; }
 const char *overlay_state(void) { return "off"; }
 

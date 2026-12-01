@@ -185,7 +185,8 @@ static void relay_api(const char *key)
     assert(prefs_get("overlay") == 1 && prefs_get("speaker") == 0 && prefs_get("microphone") == 0);
     cJSON_Delete(json);
     char path[256]; snprintf(path, sizeof path, "%s/prefs-00000001", directory);
-    assert(unlink(path) == 0 && rmdir(directory) == 0);
+    // A failed pick only previews overlay in RAM; the file may never have been written.
+    assert((unlink(path) == 0 || errno == ENOENT) && rmdir(directory) == 0);
 }
 
 static void effective_owner_json(void)

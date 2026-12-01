@@ -1077,7 +1077,7 @@ State run(){
             } else if(now_ms()>=deadline)break;
             publish(State::Observing);usleep(200000);
         }
-        if(request.mode==Mode::Service)relay_worker.finish();
+        const bool relay_stopped=request.mode!=Mode::Service||relay_worker.finish();
         if(draws(request.mode)){
             teardown.store(true,std::memory_order_release);
             for(unsigned wait=0;wait<100&&widget_removed.load(std::memory_order_acquire)==0;wait++){
@@ -1095,6 +1095,7 @@ State run(){
         } else {
             result=updates.load()>0&&root_found.load()?State::Passed:State::Failed;
         }
+        if(!relay_stopped)result=State::Failed;
     }while(false);
     enabled.store(false,std::memory_order_release);
     input_enabled.store(false,std::memory_order_release);

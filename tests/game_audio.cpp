@@ -212,9 +212,51 @@ bool increasing(const std::vector<unsigned>& v)
 }
 } // namespace
 
+namespace {
+struct GameAudioTest
+{
+    static void generation_and_verification()
+    {
+        Fake lib;GameAudio game(lib, [] { return true; }, quick());
+        std::unique_lock<std::mutex> lock(game.m_mutex);
+        auto& slot = game.m_slot[0];slot.used = true;
+        float samples[4] = {1,1,1,1};
+        game.m_generation = 1;game.fanOut(samples, 4);
+        lock.unlock();float out[4];int gap = -1;
+        assert(game.read(0, out, sizeof out, 0, &gap) == sizeof out && gap == 0);
+        lock.lock();game.fanOut(samples, 4); // Old generation still queued.
+        game.m_generation = 2;game.fanOut(samples, 4);
+        lock.unlock();
+        assert(game.read(0, out, 0, 0, &gap) == 0 && gap == 0); // Empty read cannot consume cut.
+        assert(game.read(0, out, sizeof out, 0, &gap) == sizeof out && gap == 0);
+        assert(game.read(0, out, sizeof out, 0, &gap) == sizeof out && gap == 1);
+        lock.lock();
+        game.m_verifyAt = Clock::now();game.m_verifySeen = game.m_records;
+        game.failed(lock, "test generation failure");
+        assert(game.m_verifyAt == Clock::time_point()); // R4-15: old timer cannot reach new opening.
+        slot.used = false;
+    }
+};
+}
+
 int main()
 {
+    GameAudioTest::generation_and_verification();
     int cases = 0;
+    // R4-2: failed normal unmute retries without a new wanted-state transition.
+    {
+        Fake lib;Options options = quick();options.tvInitRetryMs = 10;
+        tv.marker = 1;tv.unmuteRc = -1;
+        const int failed = tv.failedUnmutes.load();
+        GameAudio game(lib, [] { return true; }, options);
+        game.tvStart("test-data");game.tvAppReady();
+        assert(until([&] { return tv.failedUnmutes > failed; }));
+        tv.unmuteRc = 0;
+        assert(until([] { return tv.marker == 0; }));
+        game.tvOff(true);
+        // Keep original fixture's absolute counters meaningful.
+        tv.inits = tv.calls = tv.muted = tv.unmuted = tv.failedUnmutes = 0;
+    }
     // No marker: startup and quit do not initialize or call sceAudioOut.
     {
         Fake lib;

@@ -238,7 +238,7 @@ static void bind(){
         reinterpret_cast<std::uintptr_t>(&big_app_fake),reinterpret_cast<std::uintptr_t>(&impose_fake),
         reinterpret_cast<std::uintptr_t>(&focus_fake),
         0,0,0,0,0,0,0,0,
-        0,0,0,0,0,0,0,0,0}; // Audio and relay functions remain optional.
+        0,0,0,0,0,0,0,0,0,0,0}; // Audio and relay functions remain optional.
     static_assert(sizeof values==sizeof request.functions);std::memcpy(request.functions,values,sizeof values);
     request.mode=Mode::Resolve;request.deadline_ms=now_ms()+18000;
 }
