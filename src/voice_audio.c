@@ -677,7 +677,7 @@ static void relay_read(void)
 
 // Engine mutex held. Call intent survives voice reconnects; reset only after leaving.
 static unsigned relay_call_active;
-static int relay_call_notified, relay_call_seen, relay_output_fallback;
+static int relay_call_notified, relay_output_fallback;
 static int64_t relay_call_deadline, relay_next_check;
 static int relay_headset_owner(void)
 {
@@ -686,52 +686,51 @@ static int relay_headset_owner(void)
            : (playable & VAU_EXT_BT) ? VAU_EXT_BT : 0;
 }
 
-static void relay_notice_tick(unsigned call, int64_t now, const char *state)
+// Voice lifecycle publishes intent while holding its own lock, then mu. A
+// transport detach does not change intent: reconnects keep this call's fallback.
+void vau_call_intent(unsigned call)
 {
-    if (!call) {
-        int was_fallback = relay_output_fallback;
-        relay_call_active = relay_call_notified = relay_call_seen = relay_output_fallback = 0;
-        relay_next_check = 0;
-        if (was_fallback) external_select();
-        return;
-    }
+    pthread_mutex_lock(&mu);
     if (relay_call_active != call) {
         int was_fallback = relay_output_fallback;
         relay_call_active = call;
-        relay_call_notified = relay_call_seen = relay_output_fallback = 0;
-        relay_call_deadline = now + 90000;
+        relay_call_notified = relay_output_fallback = 0;
+        relay_call_deadline = call ? now_ms() + 90000 : 0;
         relay_next_check = 0;
         if (was_fallback) external_select();
     }
+    pthread_mutex_unlock(&mu);
+}
+
+static void relay_notice_tick(unsigned call, int64_t now, const char *state)
+{
+    // overlay_state() runs without mu and may outlive a leave or replacement.
+    if (!call || call != relay_call_active) return;
     if (relay_client.fd >= 0) {
-        relay_call_seen = 1;
         if (relay_output_fallback) {
             relay_output_fallback = 0;
             external_select();
         }
+        return;
     }
-    // The relay connected, or already warned: nothing to check. Otherwise overlay_state() reads
-    // files, so look at most once a second (this runs on the audio engine thread).
-    if (relay_call_seen || relay_call_notified || (output_owner != ROUTE_APP && input_owner != ROUTE_APP) ||
-        now < relay_next_check) return;
+    if (now < relay_next_check) return;
     relay_next_check = now + 1000;
-    // "stopped" also shows while the overlay is still loading: only the deadline covers it.
-    if (!strcmp(state, "failed") || !strcmp(state, "error") || !strcmp(state, "off") ||
-        (!relay_call_seen && now >= relay_call_deadline)) {
-        relay_call_notified = 1;
-        relay_output_fallback = 1;
-        int switched = 0;
-        if (output_owner == ROUTE_APP) {
-            external_select();
-            int explicit_app = speaker_choice == 1 || (!cv_usb_audio_enabled() && speaker_choice == 2);
-            switched = explicit_app && speaker_fallback &&
-                       (output_owner == VAU_EXT_USB || output_owner == VAU_EXT_BT);
-        }
-        // Only the mic may be on TV / Controller (output already a headset).
-        notify_call_audio(switched ? "Overlay not loaded. Call audio switched to your headset."
-                          : output_owner == ROUTE_APP ? "Overlay not loaded. Load it to hear calls in games."
-                          : "Overlay not loaded. Load it to use the console mic in games.");
-    }
+    // Re-evaluate missing playback even after a relay connected or a notice was
+    // sent. Only notification delivery is suppressed for the rest of the call.
+    if (strcmp(state, "failed") && strcmp(state, "error") && strcmp(state, "off") &&
+        now < relay_call_deadline) return;
+    int console_route = output_owner == ROUTE_APP || input_owner == ROUTE_APP;
+    relay_output_fallback = 1;
+    external_select();
+    int switched = speaker_fallback &&
+                   (speaker_choice == 1 || (!cv_usb_audio_enabled() && speaker_choice == 2)) &&
+                   (output_owner == VAU_EXT_USB || output_owner == VAU_EXT_BT);
+    if (relay_call_notified || (!console_route && !switched)) return;
+    relay_call_notified = 1;
+    // Only the mic may be on TV / Controller (output already a headset).
+    notify_call_audio(switched ? "Overlay not loaded. Call audio switched to your headset."
+                      : output_owner == ROUTE_APP ? "Overlay not loaded. Load it to hear calls in games."
+                      : "Overlay not loaded. Load it to use the console mic in games.");
 }
 
 static void relay_tick(void)
@@ -1695,7 +1694,9 @@ static void *relay_service_main(void *unused)
     for (;;) {
         relay_pick_service();
         if (now_ms() >= next_check) {
-            unsigned call = voice_call_id(); // voice teardown takes mu: query before locking it.
+            pthread_mutex_lock(&mu);
+            unsigned call = relay_call_active;
+            pthread_mutex_unlock(&mu);
             const char *state = overlay_state();
             pthread_mutex_lock(&mu);
             if (relay_pick.pending && !strcmp(state, "off")) relay_pick_finish(0, "overlay off");
@@ -1989,14 +1990,14 @@ static int picked_owner(int choice, int input, int automatic, int *fallback)
     int owner = choice == 1 ? ROUTE_APP
                 : choice == 2 ? (audio_clients.controller.fd >= 0 ? ROUTE_CONTROLLER : VAU_EXT_REMOTE_PLAY)
                 : choice == 3 ? VAU_EXT_BT : VAU_EXT_USB;
-    if (choice && owner == ROUTE_APP && !input && relay_output_fallback) {
+    if (choice && owner == ROUTE_APP && !input && relay_call_active && relay_output_fallback) {
         int headset = relay_headset_owner();
         if (headset) {
             *fallback = 1;
             return headset;
         }
     }
-    int available = owner == ROUTE_APP ? 1
+    int available = owner == ROUTE_APP ? (!input || route_client_dir(owner, 1)->fd >= 0)
                     : owner == ROUTE_CONTROLLER ? audio_clients.controller.fd >= 0
                     : (ext_available & (unsigned)owner) != 0;
     if ((input ? ext_no_mic : ext_no_speaker) & (unsigned)owner)
@@ -2009,7 +2010,6 @@ static void external_select(void)
 {
     mic_wanted_update();
     if (relay_client.fd >= 0) {
-        if (relay_call_active) relay_call_seen = 1;
         relay_output_fallback = 0;
     }
     // Read prefs here, never via a prefs notification while its mutex is held.

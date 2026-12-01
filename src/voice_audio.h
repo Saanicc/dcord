@@ -79,6 +79,10 @@ void vau_init(void);
 void vau_lock(void);
 void vau_unlock(void);
 
+// Call intent (zero on leave), published synchronously by voice.c before unlocking.
+// Survives transport reconnects; changes reset relay fallback and notification state.
+void vau_call_intent(unsigned call);
+
 // A voice connection is up: UDP socket, transport key, our ssrc, our user id.
 // dave_version: the call's; above 0 nothing is sent until vau_dave_state says the group is ready.
 void vau_attach(int udp, const uint8_t key[32], uint32_t ssrc, const char *self_id, int dave_version);

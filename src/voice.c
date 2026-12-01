@@ -220,6 +220,7 @@ static void set_state_locked(enum vstate s)
     if (s == V_IDLE || s == V_ERROR)
         secure = ping_ms = 0; // the next call starts without the last one's
     state = s;
+    vau_call_intent(want_channel[0] ? call_serial : 0);
     if (s == V_IDLE || s == V_ERROR)
         console_retire_locked();
 }
@@ -560,6 +561,7 @@ void voice_leave(void)
 void voice_account_reset(void)
 {
     pthread_mutex_lock(&lock);
+    vau_call_intent(0);
     deaf = 0;
     refused[0] = 0;
     pthread_mutex_unlock(&lock);
@@ -669,6 +671,7 @@ void voice_on_state(cJSON *d)
         copy(want_guild, sizeof want_guild, gid);
         maybe_start_locked();
     }
+    vau_call_intent(want_channel[0] ? call_serial : 0);
     pthread_mutex_unlock(&lock);
     release_try();
 }
