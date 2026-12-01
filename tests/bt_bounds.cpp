@@ -30,7 +30,8 @@ static int testMsbcInit(sbc_t*, unsigned long);
 #undef sbc_init_msbc
 
 using namespace bluev;
-static int sends, commands, records, logs, closes;
+static int sends, commands, records, logs, closes, disconnects;
+static std::uint16_t disconnectedHandle;
 static std::function<void()> waitHook;
 static int testMsbcInit(sbc_t* codec, unsigned long flags)
 {
@@ -109,7 +110,7 @@ bool BtStack::wait(const std::function<bool()>& done, std::uint32_t, bool)
 { if (waitHook) waitHook(); return done(); }
 bool BtStack::openChannel(L2Channel& ch, std::uint16_t, FrameHandler) { ch.accept(0x44); return true; }
 void BtStack::closeChannel(L2Channel& ch) { ++closes; ch.closed = true; }
-void BtStack::sendDisconnect(std::uint16_t) {}
+void BtStack::sendDisconnect(std::uint16_t h) { ++disconnects; disconnectedHandle = h; }
 IsoPort g_iso;
 
 bool BtStack::cmd(std::uint16_t, const std::uint8_t*, std::uint8_t) { ++commands; return true; }
@@ -509,6 +510,41 @@ static void codecFallback(BtStack& bt)
     sco = 0;
     assert(ag.openAudio(true, [&] { ag.onAt("AT+BAC=1"); return true; }) == 0);
     assert(sco == 0); // beforeSco polling invalidated the codec snapshot
+    // AT+BAC= during mSBC setupSco that still succeeds must drop SCO and return 0.
+    ag.onAt("AT+BAC=1,2");
+    bt.m_scoHandle = 0; disconnects = 0; disconnectedHandle = 0; sco = 0;
+    waitHook = [&] {
+        if (ag.m_codec == 0) ag.onAt("AT+BCS=2");
+        else { ++sco; ag.onAt("AT+BAC=1"); bt.m_scoDone = true; bt.m_scoStatus = 0; bt.m_scoHandle = 0x2a; }
+    };
+    assert(ag.openAudio(true, [] { return true; }) == 0);
+    assert(sco == 1 && bt.scoHandle() == 0 && disconnects == 1 && disconnectedHandle == 0x2a);
+    // AT+BAC= during CVSD fallback setupSco that still succeeds must also drop SCO and return 0.
+    ag.onAt("AT+BAC=1,2");
+    bt.m_scoHandle = 0; disconnects = 0; disconnectedHandle = 0; sco = 0;
+    waitHook = [&] {
+        if (ag.m_codec == 0) ag.onAt(ag.m_offeredCodec == 2 ? "AT+BCS=2" : "AT+BCS=1");
+        else if (++sco <= 2) { bt.m_scoDone = true; bt.m_scoStatus = 1; }
+        else { ag.onAt("AT+BAC=1,2"); bt.m_scoDone = true; bt.m_scoStatus = 0; bt.m_scoHandle = 0x2b; }
+    };
+    assert(ag.openAudio(true, [] { return true; }) == 0);
+    assert(sco == 3 && bt.scoHandle() == 0 && disconnects == 1 && disconnectedHandle == 0x2b);
+    // RFCOMM disconnect during setupSco that succeeds must drop SCO and return 0.
+    ag.onAt("AT+BAC=1,2");
+    bt.m_scoHandle = 0; disconnects = 0; disconnectedHandle = 0; sco = 0;
+    waitHook = [&] {
+        if (ag.m_codec == 0) ag.onAt("AT+BCS=2");
+        else { ++sco; ag.discardPending(); bt.m_scoDone = true; bt.m_scoStatus = 0; bt.m_scoHandle = 0x2c; }
+    };
+    assert(ag.openAudio(true, [] { return true; }) == 0);
+    assert(sco == 1 && bt.scoHandle() == 0 && disconnects == 1 && disconnectedHandle == 0x2c);
+    // Legacy headset without AT+BAC= still opens CVSD.
+    ag.m_ch.up = ag.m_dlciOpen = ag.m_slc = true;
+    bt.m_scoHandle = 0; disconnects = 0; disconnectedHandle = 0; sco = 0;
+    waitHook = [&] { ++sco; bt.m_scoDone = true; bt.m_scoStatus = 0; bt.m_scoHandle = 0x2d; };
+    assert(ag.openAudio(true, [] { return true; }) == 1);
+    assert(sco == 1 && bt.scoHandle() == 0x2d && disconnects == 0);
+    bt.m_scoHandle = 0;
     waitHook = {};
 }
 

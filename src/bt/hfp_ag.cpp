@@ -670,13 +670,17 @@ int HfpAg::openAudio(bool allowWide, const std::function<bool()>& beforeSco)
         return 0;
     }
     wide = m_codec == 2;
+    const bool negotiated = !m_codecs.empty();
     logLine("hfp: codec agreed %d (%s)", wide ? 2 : 1, wide ? "mSBC" : "CVSD");
     if (!beforeSco() || !slcUp())
     {
         return 0;
     }
     wide = m_codec == 2; // beforeSco may poll and receive a new BAC.
-    if (!m_codecs.empty() && m_codec == 0) return 0;
+    if (negotiated ? (m_codec != 1 && m_codec != 2) : (!m_codecs.empty() || m_codec != 0))
+    {
+        return 0;
+    }
     struct Setting
     {
         std::uint16_t packets;
@@ -690,31 +694,60 @@ int HfpAg::openAudio(bool allowWide, const std::function<bool()>& beforeSco)
                             {0x0380, 0x0007, 0x01, "S2"},
                             {0x03c8, 0x0007, 0x01, "S1"},
                             {0x03c4, 0xffff, 0x01, "D1"}};
-    const Setting* chain = wide ? msbc : cvsd;
-    const int count = wide ? 2 : 4;
-    // voice setting: transparent for mSBC; CVSD from 8-bit two's complement samples
-    const std::uint16_t voice = wide ? 0x0063 : 0x0040;
-    for (int i = 0; i < count && m_bt.linkUp() && !m_bt.cancelled(); i++)
-    {
-        const int status = m_bt.setupSco(chain[i].packets, chain[i].latency, chain[i].retransmission, voice);
-        logLine("hfp: voice link %s (%s) -> %d", chain[i].name, wide ? "mSBC" : "CVSD", status);
-        if (status == 0)
+    const auto codecReady = [this](int codec, bool requireAgreement) {
+        return slcUp() && (requireAgreement ? m_codec == codec : (m_codecs.empty() && m_codec == 0));
+    };
+    const auto tryChain = [this, &codecReady](const Setting* chain, int count, std::uint16_t voice, int codec,
+                                              bool requireAgreement) {
+        const char* codecName = codec == 2 ? "mSBC" : "CVSD";
+        for (int i = 0; i < count && !m_bt.cancelled(); i++)
         {
-            return wide ? 2 : 1;
+            if (!codecReady(codec, requireAgreement))
+            {
+                logLine("hfp: codec agreement or service level connection lost before voice link %s (%s)",
+                        chain[i].name, codecName);
+                return -1;
+            }
+            const int status = m_bt.setupSco(chain[i].packets, chain[i].latency, chain[i].retransmission, voice);
+            logLine("hfp: voice link %s (%s) -> %d", chain[i].name, codecName, status);
+            if (!codecReady(codec, requireAgreement))
+            {
+                logLine("hfp: codec agreement or service level connection lost during voice link %s (%s)",
+                        chain[i].name, codecName);
+                if (status == 0 || m_bt.scoHandle() != 0)
+                {
+                    closeAudio();
+                }
+                return -1;
+            }
+            if (status == 0)
+            {
+                return codec;
+            }
         }
+        return 0;
+    };
+    // voice setting: transparent for mSBC; CVSD from 8-bit two's complement samples
+    const int result = tryChain(wide ? msbc : cvsd, wide ? 2 : 4, wide ? 0x0063 : 0x0040, wide ? 2 : 1, negotiated);
+    if (result > 0)
+    {
+        return result;
     }
-    if (wide && slcUp())
+    if (result < 0)
+    {
+        return 0;
+    }
+    if (wide && slcUp() && !m_bt.cancelled())
     {
         m_codec = 0;
         m_offeredCodec = 1;
         reply("+BCS: 1");
-        if (m_bt.wait([this] { return m_codec == 1; }, 3000) && slcUp())
+        if (m_bt.wait([this] { return m_codec == 1; }, 3000) && codecReady(1, true))
         {
-            for (const auto& setting : cvsd)
+            const int fallback = tryChain(cvsd, 4, 0x0040, 1, true);
+            if (fallback > 0)
             {
-                if (!m_bt.linkUp()) break;
-                if (m_bt.setupSco(setting.packets, setting.latency, setting.retransmission, 0x0040) == 0)
-                    return 1;
+                return fallback;
             }
         }
     }
