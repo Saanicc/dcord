@@ -679,7 +679,7 @@ class Stream {
     uac_feature feature{};
     VolumeChannel hardware_channels[3];
     bool hardware_volume = false, hardware_known = false, hardware_muted = false, hardware_settled = false;
-    bool hardware_touched = false, saved_mute_valid = false, saved_volume_valid[3]{};
+    bool mute_dirty = false, volume_dirty[3]{}, saved_mute_valid = false, saved_volume_valid[3]{};
     uint8_t saved_mute = 0;
     int applied_volume = -1, hardware_current[3]{}, saved_volume[3]{};
     bool output_active = false;
@@ -729,24 +729,24 @@ class Stream {
     }
     void restore_volume(uint64_t deadline)
     {
-        if (!hardware_touched || !feature.id || fd < 0 || gone) return;
+        if (!feature.id || fd < 0 || gone) return;
         const uint16_t index = (uint16_t)(feature.id << 8) | formats.playback.control_interface;
         auto write_mute = [&](uint8_t m) {
-            if (!feature.mute || !saved_mute_valid || gone || now_ms() >= deadline) return;
-            if (control(fd, 0x21, 1, 0x0100, index, &m, 1, deadline) && usb_audio_device_gone(errno)) gone = true;
+            if (!mute_dirty || !saved_mute_valid || gone || now_ms() >= deadline) return;
+            if (!control(fd, 0x21, 1, 0x0100, index, &m, 1, deadline)) mute_dirty = false;
+            else if (usb_audio_device_gone(errno)) gone = true;
         };
         auto write_vols = [&] {
             for (unsigned ch = 0; ch < 3 && !gone && now_ms() < deadline; ch++) {
-                if (!(feature.volume_mask & (1u << ch)) || !saved_volume_valid[ch]) continue;
+                if (!volume_dirty[ch] || !saved_volume_valid[ch]) continue;
                 uint8_t bytes[2];
                 put_le(bytes, (uint16_t)saved_volume[ch], 2);
-                if (control(fd, 0x21, 1, (uint16_t)(0x0200u | ch), index, bytes, 2, deadline) && usb_audio_device_gone(errno))
-                    gone = true;
+                if (!control(fd, 0x21, 1, (uint16_t)(0x0200u | ch), index, bytes, 2, deadline)) volume_dirty[ch] = false;
+                else if (usb_audio_device_gone(errno)) gone = true;
             }
         };
         if (saved_mute_valid && saved_mute) { write_mute(saved_mute); write_vols(); }
         else { write_vols(); write_mute(saved_mute); }
-        hardware_touched = false;
     }
     void open_volume()
     {
@@ -814,7 +814,7 @@ class Stream {
         // The first apply writes mute whatever we assume, so a DAC left muted gets unmuted.
         if (feature.mute && step && (hardware_muted || !hardware_known)) {
             uint8_t muted = 0;
-            hardware_touched = true;
+            mute_dirty = true;
             if (control(fd, 0x21, 1, 0x0100, index, &muted, 1, deadline)) {
                 if (usb_audio_device_gone(errno)) gone = true;
                 ok = false;
@@ -843,7 +843,7 @@ class Stream {
             if (applied[ch] != target) settled = false;
             uint8_t bytes[2];
             put_le(bytes, (uint16_t)applied[ch], 2);
-            hardware_touched = true;
+            volume_dirty[ch] = true;
             if (control(fd, 0x21, 1, 0x0200 | ch, index, bytes, 2, deadline)) {
                 if (usb_audio_device_gone(errno)) gone = true;
                 ok = false;
@@ -855,7 +855,7 @@ class Stream {
         hardware_settled = settled;
         if (feature.mute && ok && !step && settled && !hardware_muted) { // Mute once at the bottom.
             uint8_t muted = 1;
-            hardware_touched = true;
+            mute_dirty = true;
             if (control(fd, 0x21, 1, 0x0100, index, &muted, 1, deadline)) {
                 if (usb_audio_device_gone(errno)) gone = true;
                 ok = false;
@@ -864,8 +864,21 @@ class Stream {
             }
         }
         if (!ok) {
-            // Restore original hardware gain/mute before falling back to digital volume.
-            if (!gone && !stopping() && now_ms() < deadline) restore_volume(deadline);
+            // Digital attenuation needs full-scale, audible hardware. Preserve the
+            // original values for close_device(), including controls that failed.
+            for (unsigned ch = 0; ch < 3 && !gone && !stopping() && now_ms() < deadline; ch++) {
+                if (!(feature.volume_mask & (1u << ch))) continue;
+                uint8_t bytes[2];
+                put_le(bytes, (uint16_t)hardware_value(ch, 10), 2);
+                volume_dirty[ch] = true;
+                if (control(fd, 0x21, 1, (uint16_t)(0x0200u | ch), index, bytes, 2, deadline) && usb_audio_device_gone(errno))
+                    gone = true;
+            }
+            if (feature.mute && !gone && !stopping() && now_ms() < deadline) {
+                uint8_t muted = 0;
+                mute_dirty = true;
+                if (control(fd, 0x21, 1, 0x0100, index, &muted, 1, deadline) && usb_audio_device_gone(errno)) gone = true;
+            }
             hardware_volume = false;
             LOG("USB audio %s: FU volume failed; using digital volume", device.name);
             return;
@@ -1346,10 +1359,19 @@ void *worker(void *)
     };
     auto select_devices = [&](uint64_t now, size_t picked[2]) {
         std::vector<usb_audio_selection_candidate> candidates;
-        for (const Device& d : devices)
+        for (Device& d : devices) {
+            // Discovery may advertise HS playback that measured FS geometry rejects.
+            if (Stream *stream = find_stream(d.status.node)) {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                if (stream->ready) {
+                    d.status.can_play = stream->actual_play;
+                    d.status.can_record = stream->actual_record;
+                }
+            }
             candidates.push_back({d.status.vid, d.status.pid, d.status.eligible && !d.exhausted &&
                 (d.status.active || usb_audio_retry_available(d.retries, d.retry_at, now)) && lease_action(d, mode, saved_vid, saved_pid) != USB_AUDIO_RELEASE,
                 d.status.can_play, d.status.can_record});
+        }
         usb_audio_select(mode, saved_vid, saved_pid, &choices, candidates.data(), candidates.size(), picked);
     };
     auto stop_stream = [&](Stream *stream, Device& d) {

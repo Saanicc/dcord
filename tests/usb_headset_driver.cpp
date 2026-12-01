@@ -82,10 +82,14 @@ struct FakeDev {
     int16_t fu_vol[3] = {0, 0, 0};
     int16_t fu_min = -48 * 256, fu_max = 0, fu_res = 256;
     int fail_fu_set_ch = -1; // channel to fail SET_CUR with EIO
+    bool fail_fu_set_once = false;
+    unsigned fu_set_attempts[3]{};
+    unsigned fu_mute_attempts = 0;
     // UAC2 clock state
     std::map<uint8_t, uint8_t> selector_pin; // selector_id -> current pin
     std::map<uint8_t, uint32_t> clock_rate_hz; // clock_source_id -> single supported rate
     // Streaming / transfer state
+    bool freeze_clock_on_fs_init = false;
     usb_fs_endpoint *endpoints = nullptr;
     uint8_t ep_max = 0;
     std::vector<unsigned> started_eps;
@@ -117,6 +121,7 @@ struct GaCall {
 };
 uint64_t ga_release_delay_us = 0;
 unsigned ga_queued = 0;
+float ga_sample = 0;
 int ga_gap = 0;
 unsigned ga_stale_frames = 0;
 std::vector<GaCall> ga_calls;
@@ -157,6 +162,7 @@ void reset()
     next_fd = 100;
     ga_release_delay_us = 0;
     ga_queued = 0;
+    ga_sample = 0;
     ga_gap = 0;
     ga_stale_frames = 0;
     ga_calls.clear();
@@ -224,7 +230,7 @@ int ga_read2(int, float *pcm, unsigned max_bytes, unsigned stale_ms, int *discon
     }
     if (max_bytes == 0 || fake::ga_queued == 0) return 0;
     unsigned take = std::min(fake::ga_queued, max_bytes / 8);
-    if (pcm && take) std::memset(pcm, 0, take * 8);
+    if (pcm && take) std::fill(pcm, pcm + take * 2, fake::ga_sample);
     fake::ga_queued -= take;
     return static_cast<int>(take * 8);
 }
@@ -402,6 +408,7 @@ static int fake_ioctl(int fd, unsigned long req, ...)
         return 0;
     }
     if (req == USB_FS_INIT) {
+        if (dev.freeze_clock_on_fs_init) fake::clock_ceiling_us = fake::now_us.load();
         auto *init = static_cast<usb_fs_init *>(arg);
         dev.endpoints = init->pEndpoints;
         dev.ep_max = init->ep_index_max;
@@ -478,6 +485,7 @@ static int fake_ioctl(int fd, unsigned long req, ...)
                 return 0;
             }
             if (type == 0x21 && cs == 1 && breq == 1 && wlen == 1) {
+                dev.fu_mute_attempts++;
                 dev.fu_mute = data[0];
                 c->ucr_actlen = 1;
                 return 0;
@@ -495,7 +503,12 @@ static int fake_ioctl(int fd, unsigned long req, ...)
                 return 0;
             }
             if (type == 0x21 && cs == 2 && breq == 1 && cn < 3 && wlen == 2) {
-                if (dev.fail_fu_set_ch == static_cast<int>(cn)) { errno = EIO; return -1; }
+                dev.fu_set_attempts[cn]++;
+                if (dev.fail_fu_set_ch == static_cast<int>(cn)) {
+                    if (dev.fail_fu_set_once) dev.fail_fu_set_ch = -1;
+                    errno = EIO;
+                    return -1;
+                }
                 dev.fu_vol[cn] = static_cast<int16_t>(data[0] | (static_cast<uint16_t>(data[1]) << 8));
                 c->ucr_actlen = 2;
                 return 0;
@@ -958,7 +971,8 @@ static void test_r2_18_handback_all_detached_and_deadline()
 
 static void test_r2_19_state_restoration()
 {
-    // Part A: FU volume & mute restored to saved original on partial write failure and on close.
+    // Part A: a transient write failure must leave digital playback audible;
+    // only close restores the originally muted, attenuated hardware state.
     fake::reset();
     reset_driver_globals();
     {
@@ -989,16 +1003,42 @@ static void test_r2_19_state_restoration()
         assert(fake::devs["/dev/ugen1.1"].fu_mute == 0);
         fake::prefs["headset_volume"] = 5;
         fake::devs["/dev/ugen1.1"].fail_fu_set_ch = 2; // fail ch 2 mid-write
+        fake::devs["/dev/ugen1.1"].fail_fu_set_once = true;
     }
     s.apply_volume();
     assert(!s.hardware_volume);
     {
         std::lock_guard<std::mutex> lock(fake::mu);
-        // Must restore original mute=1, L=-10 dB (not step 10 / 0 dB / unmute).
-        assert(fake::devs["/dev/ugen1.1"].fu_mute == 1);
-        assert(fake::devs["/dev/ugen1.1"].fu_vol[1] == -10 * 256);
+        const auto& dev = fake::devs["/dev/ugen1.1"];
+        assert(dev.fu_mute == 0 && dev.fu_vol[1] == 0 && dev.fu_vol[2] == 0);
+        fake::ga_queued = 3000;
+        fake::ga_sample = 0.25f;
+    }
+    // Drive real digital gain and packet encoding with nonzero game audio.
+    s.feed_out = true;
+    s.game_id = 0;
+    Slot& slot = s.slots[0];
+    slot.format = &s.formats.playback;
+    assert(usb_audio_geometry(slot.format, USB_AUDIO_FULL, &slot.geometry));
+    slot.packets = slot.geometry.packets;
+    slot.packet_bytes = slot.geometry.bytes;
+    s.fill_output(slot);
+    assert(fabs(s.counts.output_peak - 0.25 * headset_volume_gain(5)) < 1e-6);
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        const auto& dev = fake::devs["/dev/ugen1.1"];
+        for (unsigned ch = 1; ch <= 2; ch++) {
+            int16_t sample = (int16_t)uac_le16(slot.buffer[0] + (slot.geometry.samples - 1) * 4 + (ch - 1) * 2);
+            double audible = dev.fu_mute ? 0 : sample * pow(10.0, dev.fu_vol[ch] / (256.0 * 20));
+            assert(audible > 0);
+        }
     }
     s.close_device();
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        const auto& dev = fake::devs["/dev/ugen1.1"];
+        assert(dev.fu_mute == 1 && dev.fu_vol[1] == -10 * 256 && dev.fu_vol[2] == -12 * 256);
+    }
 
     // Part B: normal close restores saved original FU volume & mute; dead kernel-free still resets alt.
     fake::reset();
@@ -1025,6 +1065,25 @@ static void test_r2_19_state_restoration()
     s2.touched[1] = true;
     s2.open_volume();
     assert(s2.hardware_volume);
+    // An expired deadline must retain every dirty control for later restore.
+    unsigned controls_before = fake::do_request_calls.load();
+    s2.restore_volume(now_ms());
+    assert(fake::do_request_calls.load() == controls_before);
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        fake::devs["/dev/ugen1.1"].fail_fu_set_ch = 2;
+    }
+    s2.restore_volume(now_ms() + 1000);
+    unsigned left_attempts, mute_attempts, right_attempts;
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        auto& dev = fake::devs["/dev/ugen1.1"];
+        left_attempts = dev.fu_set_attempts[1];
+        right_attempts = dev.fu_set_attempts[2];
+        mute_attempts = dev.fu_mute_attempts;
+        assert(dev.fu_vol[2] != -16 * 256);
+        dev.fail_fu_set_ch = -1;
+    }
     s2.dead = true; // EIO on kernel-free device, NOT gone!
     s2.leased = false;
     s2.gone = false;
@@ -1033,6 +1092,8 @@ static void test_r2_19_state_restoration()
         std::lock_guard<std::mutex> lock(fake::mu);
         const auto& dev = fake::devs["/dev/ugen1.1"];
         assert(dev.fu_mute == 1 && dev.fu_vol[1] == -14 * 256 && dev.fu_vol[2] == -16 * 256);
+        assert(dev.fu_set_attempts[1] == left_attempts && dev.fu_mute_attempts == mute_attempts);
+        assert(dev.fu_set_attempts[2] == right_attempts + 1);
         bool reset_alt = false;
         for (auto p : dev.set_alts) if (p.first == 1 && p.second == 0) reset_alt = true;
         assert(reset_alt); // Dead kernel-free device still reset to zero_alt!
@@ -1282,6 +1343,66 @@ static bool wait_until_deadline(Pred pred, std::chrono::milliseconds timeout = s
     return true;
 }
 
+static void test_measured_capture_only_selection()
+{
+    fake::reset();
+    reset_driver_globals();
+    fake::pace_usleep = true;
+    fake::clock_ceiling_us = 8200000u;
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        fake::prefs["usb_headset"] = USB_AUDIO_AUTOMATIC;
+        fake::prefs["speaker"] = 0; // automatic output
+        fake::prefs["microphone"] = 4; // explicit USB microphone
+        fake::prefs["usb_in_vid"] = 0x0b0e;
+        fake::prefs["usb_in_pid"] = 0x0e37;
+        fake::FakeDev mic;
+        mic.node = "/dev/ugen1.1";
+        mic.config_desc = make_hs_play_fs_cap_desc();
+        // Keep supervisor clock ticks out of the two timing measurements.
+        mic.freeze_clock_on_fs_init = true;
+        mic.complete_delays_us = {64000, 0, 64000, 0};
+        fake::devs[mic.node] = mic;
+        fake::FakeDev out;
+        out.node = "/dev/ugen1.2";
+        out.pid = 0x0e38;
+        out.config_desc = make_fu_playback_desc();
+        out.complete_delays_us = {64000, 64000};
+        fake::devs[out.node] = out;
+    }
+    pthread_t th;
+    assert(pthread_create(&th, nullptr, worker, nullptr) == 0);
+    // Wait for the pump's measured capability, not merely active=1 at launch.
+    assert(wait_until_deadline([] {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (const auto& entry : g_nodes) {
+            const auto *stream = static_cast<const Stream *>(entry.second);
+            if (stream && !strcmp(stream->device.node, "/dev/ugen1.1"))
+                return stream->ready && !stream->actual_play && stream->actual_record;
+        }
+        return false;
+    }));
+    // Allow the next policy tick without a 500 ms pump-stall clock jump.
+    fake::clock_ceiling_us = 8600000u;
+    assert(wait_until_deadline([] {
+        usb_headset_device snap[2]{};
+        if (usb_headset_devices(snap, 2) != 2) return false;
+        return !snap[0].can_play && snap[0].can_record && snap[0].active_in && !snap[0].active_out &&
+            snap[1].active_out;
+    }));
+    assert(wait_until_deadline([] {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (const auto& entry : g_nodes) {
+            const auto *stream = static_cast<const Stream *>(entry.second);
+            if (stream && !strcmp(stream->device.node, "/dev/ugen1.2"))
+                return stream->ready && stream->actual_play && stream->requested_out;
+        }
+        return false;
+    }));
+    g_stop = true;
+    pthread_join(th, nullptr);
+}
+
 static void test_r14_10_unplug_during_close()
 {
     // End-to-end R14-10: remove a kernel-free device node while its stream is in
@@ -1446,6 +1567,7 @@ int main()
     test_r2_23_measure_speed_stall();
     test_r2_24_stale_game_audio_reselection();
     test_r2_25_r2_8_worker_discovery();
+    test_measured_capture_only_selection();
     test_r14_10_unplug_during_close();
     std::puts("PASS: USB headset driver host tests (R2-3, R2-6, R2-7, R2-8, R2-12, R2-13, R2-16, R2-17, R2-18, R2-19, R14-10, R2-22, R2-23, R2-24, R2-25)");
     return 0;
