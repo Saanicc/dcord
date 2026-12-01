@@ -44,7 +44,7 @@ class IUsbDevice
     // Starts transfer `index` with `length` bytes of its buffer.
     virtual bool start(int index, std::uint32_t length) = 0;
     virtual bool stop(int index) = 0;
-    // The index of a transfer that has finished, or -1 when none has.
+    // The index of a finished transfer, -1 when none has, -2 on fatal device error.
     virtual int complete() = 0;
     virtual UsbTransferResult result(int index) = 0;
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // L2CAP channels and the signaling command handler
+#include <algorithm>
 #include <cstring>
 
 #include "core/bluetooth/bt_stack.hpp"
@@ -182,6 +183,12 @@ bool BtStack::configureChannel(L2Channel& ch)
 
 bool BtStack::openChannel(L2Channel& ch, std::uint16_t psm, FrameHandler handler)
 {
+    if (psm != 1 && (!linkUp() || !m_encOn))
+    {
+        ch.result = 3; // connection refused: security block
+        return false;
+    }
+    ch.psm = psm;
     addChannel(ch, std::move(handler));
 
     switch (requestChannel(ch, psm))
@@ -203,6 +210,9 @@ void BtStack::closeChannel(L2Channel& ch)
         return;
     }
 
+    m_outgoing.erase(std::remove_if(m_outgoing.begin(), m_outgoing.end(),
+                                   [&ch](const Outgoing& frame) { return frame.cid == ch.theirCid; }),
+                     m_outgoing.end());
     sendSignal(0x06, m_sigId++, {ch.theirCid, ch.ourCid}); // disconnection request
 
     wait([&ch] { return ch.closed; }, 2000);
@@ -231,6 +241,7 @@ void BtStack::bindInbound(std::uint16_t psm, L2Channel& ch, FrameHandler handler
     {
         slot = &m_inbound[2];
     }
+    ch.psm = psm;
     slot->psm = psm;
     slot->channel = &ch;
     slot->handler = std::move(handler);
@@ -254,8 +265,39 @@ void BtStack::onChannelRequest(std::uint8_t id, const std::uint8_t* d)
         }
     }
 
+    if (psm != 1 && (!linkUp() || !m_encOn))
+    {
+        // Headsets can ask while encryptLink() is still pairing. Keep only
+        // connection metadata, never dispatch a profile frame before encryption.
+        if (bound != nullptr && linkUp() && m_encStatus == 0 && (!m_authDone || m_authStatus == 0))
+        {
+            for (auto& pending : m_pendingChannels)
+            {
+                if (pending.psm == psm)
+                {
+                    pending.id = id;
+                    pending.scid = scid;
+                    sendSignal(0x03, id, {bound->channel->ourCid, scid, 1, 1}); // pending: authentication pending
+                    return;
+                }
+            }
+            for (auto& pending : m_pendingChannels)
+            {
+                if (pending.psm == 0)
+                {
+                    pending = {id, psm, scid, m_clock.nowMs() + 60000};
+                    sendSignal(0x03, id, {bound->channel->ourCid, scid, 1, 1});
+                    return;
+                }
+            }
+        }
+        sendSignal(0x03, id, {0, scid, 3, 0}); // connection refused: security block
+        return;
+    }
+
     if (psm == 0x0001)
     { // SDP: always accept, cid 0x50
+        m_sdp.psm = 1;
         m_sdp.accept(scid);
         our = 0x50;
         sdpIn = true;
@@ -278,6 +320,7 @@ void BtStack::onChannelRequest(std::uint8_t id, const std::uint8_t* d)
     }
     else
     {
+        bound->channel->psm = psm;
         bound->channel->accept(scid);
         addChannel(*bound->channel, bound->handler);
         our = static_cast<std::uint16_t>(bound->channel->ourCid);
@@ -290,12 +333,41 @@ void BtStack::onChannelRequest(std::uint8_t id, const std::uint8_t* d)
     }
 }
 
+void BtStack::servicePendingChannels()
+{
+    for (auto& pending : m_pendingChannels)
+    {
+        if (pending.psm == 0) continue;
+        if (!linkUp())
+        {
+            pending = {};
+        }
+        else if (m_encOn || m_encStatus != 0 || (m_authDone && m_authStatus != 0) ||
+                 m_clock.nowMs() >= pending.deadline)
+        {
+            const auto request = pending;
+            pending = {};
+            if (m_encOn)
+            {
+                std::uint8_t params[4];
+                putLe16(params, request.psm);
+                putLe16(params + 2, request.scid);
+                onChannelRequest(request.id, params);
+            }
+            else
+            {
+                sendSignal(0x03, request.id, {0, request.scid, 3, 0});
+            }
+        }
+    }
+}
+
 // the answer to a channel we asked for
 void BtStack::onChannelResponse(const std::uint8_t* d)
 {
     L2Channel* ch = channelByTheirs(getLe16(d + 2));
 
-    if (ch != nullptr && getLe16(d + 4) != 1)
+    if (ch != nullptr && (ch->psm == 1 || (linkUp() && m_encOn)) && getLe16(d + 4) != 1)
     { // not pending
         ch->theirCid = getLe16(d);
         ch->result = getLe16(d + 4);
@@ -307,7 +379,7 @@ void BtStack::onConfigureRequest(std::uint8_t id, const std::uint8_t* d, std::ui
 {
     L2Channel* ch = channelByTheirs(getLe16(d));
 
-    if (ch == nullptr)
+    if (ch == nullptr || (ch->psm != 1 && (!linkUp() || !m_encOn)))
     {
         return;
     }
@@ -353,7 +425,7 @@ void BtStack::onConfigureResponse(const std::uint8_t* d)
             ch = m_channels[0];
         }
     }
-    if (ch != nullptr && getLe16(d + 4) == 0)
+    if (ch != nullptr && (ch->psm == 1 || (linkUp() && m_encOn)) && getLe16(d + 4) == 0)
     {
         ch->up = true;
     }
@@ -367,6 +439,10 @@ void BtStack::onChannelClose(std::uint8_t id, const std::uint8_t* d)
     if (ch != nullptr)
     {
         ch->closed = true;
+        if (ch->onClosed) ch->onClosed();
+        m_outgoing.erase(std::remove_if(m_outgoing.begin(), m_outgoing.end(),
+                                       [ch](const Outgoing& frame) { return frame.cid == ch->theirCid; }),
+                         m_outgoing.end());
         if (ch == &m_sdp)
         {
             m_sdp.theirCid = 0;
@@ -474,7 +550,9 @@ void BtStack::dispatch(std::uint32_t cid, const std::uint8_t* buf, int len)
 {
     for (int i = 0; i < m_channelCount; i++)
     {
-        if (m_channels[i]->ourCid == cid && m_handlers[i])
+        if (m_channels[i]->ourCid == cid && m_handlers[i] && linkUp() &&
+            (m_channels[i]->psm == 1 || m_encOn) &&
+            m_channels[i]->theirCid != 0 && !m_channels[i]->closed)
         {
             m_handlers[i](cid, buf, len);
         }

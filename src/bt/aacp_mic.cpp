@@ -38,8 +38,7 @@ AacpMic::~AacpMic()
 
 void AacpMic::send(const std::uint8_t* d, int n)
 {
-    m_bt.wait([this] { return m_bt.canSend(); }, 500);
-    m_bt.send(m_ch.theirCid, d, n);
+    m_bt.queueSend(m_ch.theirCid, d, n);
 }
 
 bool AacpMic::open()
@@ -75,6 +74,8 @@ void AacpMic::close()
 #endif
     if (m_open)
     {
+        if (!m_bt.drainChannel(m_ch, 1000))
+            logLine("aacp: stop/restore queue did not drain before close");
         m_bt.closeChannel(m_ch);
     }
     m_open = false;

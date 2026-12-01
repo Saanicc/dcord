@@ -10,6 +10,7 @@
 
 #include "core/hfp/iso.hpp"
 #include "core/ports/log.hpp"
+#include "core/ports/usb_errors.hpp"
 
 namespace bluev
 {
@@ -23,6 +24,7 @@ UgenDevice::UgenDevice()
     std::memset(m_bufLen, 0, sizeof m_bufLen);
     g_iso.start = [this] { return isoStart(); };
     g_iso.stop = [this] { isoStop(); };
+    g_iso.healthy = [this] { return m_isoRunning && !m_isoFailed; };
     g_iso.read = [this](std::uint8_t* out, int max) {
         const int n = static_cast<int>(m_isoIn.size()) < max ? static_cast<int>(m_isoIn.size()) : max;
         std::memcpy(out, m_isoIn.data(), static_cast<std::size_t>(n));
@@ -30,6 +32,7 @@ UgenDevice::UgenDevice()
         return n;
     };
     g_iso.write = [this](const std::uint8_t* data, int length) {
+        if (!m_isoRunning || m_isoFailed) return false;
         if (m_isoOut.size() > 16384)
         {
             m_isoDropped += length;
@@ -55,6 +58,11 @@ UgenDevice::~UgenDevice()
 
 bool UgenDevice::open(const char* node, int transfers, int forceShort)
 {
+    m_failed = false;
+    std::memset(m_isoConsecutiveErrors, 0, sizeof m_isoConsecutiveErrors);
+    std::memset(m_isoBusy, 0, sizeof m_isoBusy);
+    std::memset(m_isoStopping, 0, sizeof m_isoStopping);
+    m_isoFailed = m_isoRunning = false;
     usb_fs_init init;
     char path[48];
 
@@ -172,14 +180,7 @@ bool UgenDevice::isoArm(int slot)
     m_eps[index].status = 0;
     m_eps[index].timeout = 0;
     m_eps[index].flags = USB_FS_FLAG_SINGLE_SHORT_OK | USB_FS_FLAG_MULTI_SHORT_OK;
-    std::uint8_t id = static_cast<std::uint8_t>(index);
-    if (ioctl(m_fd, USB_FS_START, &id) != 0)
-    {
-        m_isoErrors++;
-        return false;
-    }
-    m_isoBusy[slot] = true;
-    return true;
+    return isoSubmit(slot);
 }
 
 // Fills the frames of an out slot from the queue, one packet's worth each.
@@ -214,29 +215,46 @@ bool UgenDevice::isoArmOut(int slot)
     m_eps[index].status = 0;
     m_eps[index].timeout = 0;
     m_eps[index].flags = 0;
-    std::uint8_t id = static_cast<std::uint8_t>(index);
-    if (ioctl(m_fd, USB_FS_START, &id) != 0)
+    return isoSubmit(slot);
+}
+
+bool UgenDevice::isoSubmit(int slot)
+{
+    std::uint8_t id = static_cast<std::uint8_t>(m_transfers + slot);
+    for (int attempt = 0; attempt < 3; ++attempt)
     {
+        if (ioctl(m_fd, USB_FS_START, &id) == 0)
+        {
+            m_isoBusy[slot] = true;
+            return true;
+        }
+        m_error = errno;
         m_isoErrors++;
-        return false;
+        if (!usbRetryable(m_error)) break;
     }
-    m_isoBusy[slot] = true;
-    return true;
+    m_isoFailed = true; // SCO failed, not the USB device or ACL session
+    return false;
 }
 
 bool UgenDevice::isoStart()
 {
-    if (!m_isoOpened)
-    {
-        return false;
-    }
+    if (!m_isoOpened) return false;
+    if (m_isoRunning && !m_isoFailed) return true;
+    // Cancellation owns the buffers until COMPLETE acknowledges it.
+    for (bool busy : m_isoBusy) if (busy) return false;
+    m_isoFailed = false;
+    std::memset(m_isoConsecutiveErrors, 0, sizeof m_isoConsecutiveErrors);
     m_isoRunning = true;
     m_isoIn.clear();
     for (int s = 0; s < kIsoSlots / 2; s++)
     {
         if (!m_isoBusy[s])
         {
-            isoArm(s);
+            if (!isoArm(s))
+            {
+                isoStop();
+                return false;
+            }
         }
     }
     return true;
@@ -251,7 +269,7 @@ void UgenDevice::isoStop()
         {
             std::uint8_t id = static_cast<std::uint8_t>(m_transfers + s);
             ioctl(m_fd, USB_FS_STOP, &id);
-            m_isoBusy[s] = false;
+            m_isoStopping[s] = true;
         }
     }
     m_isoOut.clear();
@@ -262,11 +280,26 @@ void UgenDevice::isoDone(int slot)
     const int index = m_transfers + slot;
 
     m_isoBusy[slot] = false;
+    if (m_isoStopping[slot])
+    {
+        m_isoStopping[slot] = false;
+        return;
+    }
+    if (!m_isoRunning || m_isoFailed) return;
     if (m_eps[index].status != 0)
     {
         m_isoErrors++;
+        if (++m_isoConsecutiveErrors[slot] >= 32)
+        {
+            m_isoFailed = true;
+            isoStop();
+        }
     }
-    else if (slot < kIsoSlots / 2)
+    else
+    {
+        m_isoConsecutiveErrors[slot] = 0;
+    }
+    if (m_eps[index].status == 0 && slot < kIsoSlots / 2)
     {
         m_isoInTransfers++;
         for (std::uint32_t f = 0; f < m_eps[index].aFrames && f < kIsoFrames; f++)
@@ -282,7 +315,7 @@ void UgenDevice::isoDone(int slot)
             }
         }
     }
-    if (!m_isoRunning)
+    if (!m_isoRunning || m_isoFailed)
     {
         return;
     }
@@ -371,15 +404,19 @@ bool UgenDevice::stop(int index)
 
 int UgenDevice::complete()
 {
-    for (;;)
+    // ISO reads rearm themselves. Never drain them without a bound.
+    for (int count = 0; count < kUsbTransfers + kIsoSlots; count++)
     {
+        if (m_failed) return -2;
         std::uint8_t id = 0;
-
         if (ioctl(m_fd, USB_FS_COMPLETE, &id) != 0)
         {
-            return -1;
+            m_error = errno;
+            // FreeBSD returns EBUSY when no completion is available.
+            m_failed = usbDeviceGone(m_error);
+            return m_failed ? -2 : -1;
         }
-        if (id < m_transfers || m_transfers == 0)
+        if (id < m_transfers || (m_transfers == 0 && id < kUsbTransfers))
         {
             return id;
         }
@@ -387,7 +424,13 @@ int UgenDevice::complete()
         {
             isoDone(id - m_transfers);
         }
+        else
+        {
+            m_error = EIO;
+            return -2;
+        }
     }
+    return -1;
 }
 
 UsbTransferResult UgenDevice::result(int index)

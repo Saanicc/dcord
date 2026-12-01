@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <initializer_list>
 #include <string>
@@ -47,6 +48,7 @@ struct L2Channel
 
     const char* name;             // for log messages
     std::uint32_t ourCid;         // the channel id we chose
+    std::uint16_t psm = 0;        // SDP alone may run without encryption
     std::uint32_t theirCid = 0;   // the one the device chose
     bool connDone = false;        // the connection response has come
     std::uint32_t result = 0;     // its result code, 0 = success
@@ -54,6 +56,9 @@ struct L2Channel
     bool configured = false;      // the configuration exchange is finished
     bool closed = false;          // the device closed it, or the link went down
     std::uint32_t theirMtu = 672; // 672 is the L2CAP default until they say otherwise
+
+    // Optional profile hooks, called on the stack thread without waiting.
+    std::function<void()> onClosed, onWritable;
 
     // the device asked for this channel: remember its id, wait for the configuration
     void accept(std::uint32_t theirCid_)
@@ -67,6 +72,7 @@ struct L2Channel
     // forget a previous session's state
     void reset()
     {
+        psm = 0;
         theirCid = 0;
         connDone = false;
         result = 0;
@@ -104,7 +110,8 @@ class BtStack
     void stop();
 
     // Let the transport work for at most `timeoutMs` and handle what arrived.
-    void poll(std::uint32_t timeoutMs);
+    // False on nested entry or fatal transport failure; ordinary timeouts succeed.
+    bool poll(std::uint32_t timeoutMs);
     // Poll until `done` is true. False on timeout or when the link is lost
     // (unless `stopOnLinkLoss` is off).
     bool wait(const std::function<bool()>& done, std::uint32_t timeoutMs, bool stopOnLinkLoss = true);
@@ -178,6 +185,9 @@ class BtStack
     // One L2CAP frame on channel `cid`, unfragmented; false when it does not fit
     // the controller's ACL buffer or the transport refused it. Takes a credit.
     bool send(std::uint32_t cid, const std::uint8_t* data, int length, std::uint32_t timeoutMs = 1000);
+    // Copies a bounded control frame; never waits. Drained by poll() as ACL credits arrive.
+    bool queueSend(std::uint32_t cid, const std::uint8_t* data, int length);
+    bool drainChannel(const L2Channel& channel, std::uint32_t timeoutMs);
     // An L2CAP signalling command on channel 1: `code`, `id`, then up to four
     // 16-bit fields (the command's parameters, little-endian).
     bool sendSignal(std::uint8_t code, std::uint8_t id, std::initializer_list<unsigned> fields);
@@ -214,6 +224,21 @@ class BtStack
     }
 
   private:
+    bool refuseNestedPoll();
+    void flushOutgoing();
+    void servicePendingChannels();
+    bool m_polling = false, m_waiting = false, m_nestedLogged = false;
+    struct Outgoing { std::uint32_t cid; std::vector<std::uint8_t> data; };
+    std::deque<Outgoing> m_outgoing;
+    struct PendingChannel
+    {
+        std::uint8_t id = 0;
+        std::uint16_t psm = 0, scid = 0;
+        std::uint64_t deadline = 0;
+    };
+    PendingChannel m_pendingChannels[3];
+    std::deque<std::vector<std::uint8_t>> m_earlyAcl;
+
     // commands
     // Sends a command and notes it, so its reply can be told from the console's.
     bool cmd(std::uint16_t opcode, const std::uint8_t* params = nullptr, std::uint8_t length = 0);

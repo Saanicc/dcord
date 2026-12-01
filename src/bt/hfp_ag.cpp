@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "hfp_ag.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -70,6 +71,7 @@ void HfpAg::reset()
     m_creditFlow = false;
     m_theirCredits = 0;
     m_received = 0;
+    m_pendingText.clear();
     m_line.clear();
     m_lineOverflow = false;
     m_slc = false;
@@ -91,7 +93,7 @@ void HfpAg::listen()
 
 // C/R bits (TS 07.10): commands and UIH frames carry 1 from the initiator (who
 // sent the first SABM), responses carry the opposite.
-void HfpAg::sendFrame(std::uint8_t dlci, std::uint8_t control, bool cr, const std::uint8_t* data, int length,
+bool HfpAg::sendFrame(std::uint8_t dlci, std::uint8_t control, bool cr, const std::uint8_t* data, int length,
                          int credits)
 {
     std::uint8_t b[700];
@@ -120,7 +122,7 @@ void HfpAg::sendFrame(std::uint8_t dlci, std::uint8_t control, bool cr, const st
     // UIH: address and control only; the others include the length
     b[k] = fcs(b, (control & ~kPf) == kUih ? 2 : 3);
     k++;
-    m_bt.send(m_ch.theirCid, b, k);
+    return m_bt.queueSend(m_ch.theirCid, b, k);
 }
 
 void HfpAg::sendMcc(std::uint8_t type, bool command, const std::uint8_t* data, int length)
@@ -139,23 +141,45 @@ void HfpAg::sendMcc(std::uint8_t type, bool command, const std::uint8_t* data, i
 
 void HfpAg::sendText(const std::string& text)
 {
-    if (m_creditFlow && m_theirCredits <= 0)
+    if (m_pendingText.size() >= 64)
     {
-        m_bt.wait([this] { return m_theirCredits > 0; }, 2000);
+        logLine("hfp: response queue full");
+        return;
     }
-    if (m_creditFlow && m_received > 0)
+    m_pendingText.push_back(text);
+    flushText();
+}
+
+void HfpAg::flushText()
+{
+    if (m_ch.closed || m_bt.linkLost())
     {
-        sendFrame(m_dlci, kUih | kPf, m_initiator, reinterpret_cast<const std::uint8_t*>(text.data()),
-                  static_cast<int>(text.size()), m_received);
-        m_received = 0;
+        discardPending();
+        return;
     }
-    else
+    while (!m_pendingText.empty() && (!m_creditFlow || m_theirCredits > 0))
     {
-        sendFrame(m_dlci, kUih, m_initiator, reinterpret_cast<const std::uint8_t*>(text.data()),
-                  static_cast<int>(text.size()));
+        const std::string& text = m_pendingText.front();
+        const int credits = m_creditFlow && m_received > 0 ? std::min(m_received, 255) : -1;
+        if (!sendFrame(m_dlci, credits >= 0 ? kUih | kPf : kUih, m_initiator,
+                  reinterpret_cast<const std::uint8_t*>(text.data()), static_cast<int>(text.size()), credits)) break;
+        if (credits >= 0) m_received -= credits;
+        if (m_creditFlow) m_theirCredits--;
+        logLine("hfp: > %s", printable(text).c_str());
+        m_pendingText.pop_front();
     }
-    m_theirCredits--;
-    logLine("hfp: > %s", printable(text).c_str());
+    if (m_creditFlow && m_received >= 4)
+    {
+        const int credits = std::min(m_received, 255);
+        if (sendFrame(m_dlci, kUih | kPf, m_initiator, nullptr, 0, credits)) m_received -= credits;
+    }
+}
+
+void HfpAg::discardPending()
+{
+    m_pendingText.clear();
+    m_received = m_theirCredits = 0;
+    m_dlciOpen = m_slc = false;
 }
 
 void HfpAg::reply(const std::string& text)
@@ -214,6 +238,7 @@ void HfpAg::onFrame(const std::uint8_t* d, int n)
         sendFrame(dlci, kUa | kPf, !m_initiator, nullptr, 0);
         if (dlci == 0 || dlci == m_dlci)
         {
+            m_pendingText.clear();
             m_dlciOpen = false;
             m_slc = false;
         }
@@ -236,6 +261,7 @@ void HfpAg::onFrame(const std::uint8_t* d, int n)
         if (pf && m_creditFlow)
         {
             m_theirCredits += p[0];
+            flushText();
             p++;
         }
         if (length > 0)
@@ -267,12 +293,7 @@ void HfpAg::onFrame(const std::uint8_t* d, int n)
                 }
             }
         }
-        // keep the headset able to talk: hand back credits before it runs dry
-        if (m_creditFlow && m_received >= 4)
-        {
-            sendFrame(m_dlci, kUih | kPf, m_initiator, nullptr, 0, m_received);
-            m_received = 0;
-        }
+        flushText(); // also retry standalone credit returns after queue pressure
         break;
     }
     default:

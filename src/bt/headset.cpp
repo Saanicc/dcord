@@ -235,7 +235,12 @@ class Radio
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 continue;
             }
-            m_bt.poll(200);
+            if (!m_bt.poll(200))
+            {
+                powerOff();
+                publish("off", "Bluetooth adapter failed or disconnected.");
+                continue;
+            }
             if (m_bt.linkUp()) // a paired headset dialled in
             {
                 session(nullptr);
@@ -569,12 +574,6 @@ class Radio
         m_game.release(); // Go Live keeps the capture if it holds it too
         m_bt.disconnect();
         listen();
-        if (m_offAfter)
-        {
-            m_offAfter = false;
-            powerOff();
-            return;
-        }
         {
             std::lock_guard<std::mutex> lock(g_mu);
             g_snap.name.clear();
@@ -582,6 +581,14 @@ class Radio
             g_snap.route.clear();
             g_snap.airpods = false;
             g_snap.mic = "off";
+        }
+        if (m_offAfter || m_transport.failed())
+        {
+            m_offAfter = false;
+            const bool failed = m_transport.failed();
+            powerOff();
+            if (failed) publish("off", "Bluetooth adapter failed or disconnected.");
+            return;
         }
         publish("idle", ok              ? "disconnected"
                         : attempts == 1 ? "the paired headset did not answer"
@@ -661,6 +668,14 @@ class Radio
         while (m_bt.linkUp() && m_wantSco && !m_stopSession)
         {
             m_bt.poll(2);
+            if (m_bt.scoHandle() == 0 || (g_iso.healthy && !g_iso.healthy()))
+            {
+                m_hfpFailed = true;
+                m_wantSco = false;
+                vau_ext_app_mic(VAU_EXT_BT, 1);
+                route("a2dp", "console");
+                break;
+            }
             const bool output = vau_ext_selected_out(VAU_EXT_BT) != 0;
             const int got = output ? m_game.read(rec.data(), static_cast<std::uint32_t>(rec.size() * sizeof(float))) : 0;
             const std::size_t frames = got > 0 ? static_cast<std::size_t>(got) / 8 : 0;
