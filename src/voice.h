@@ -24,7 +24,8 @@ void voice_leave(void);
 void voice_leave_deferred(void);
 void voice_account_reset(void); // after leaving the previous account
 void voice_mute_start(void); // once at initialization, independent of the gateway
-void voice_mute_shutdown(void); // after capture/controller teardown; wait until owned mutes release
+void voice_mute_shutdown(void); // after capture/controller teardown; retries owned mute releases for up to
+                                // ~10 s (12 s if a console call hangs), then returns even if one is still owned
 void voice_console_unmuted(int32_t user); // controller lock held; cancel obsolete releases
 // 1 while a call is wanted (joining, in it, or rejoining after a drop).
 int voice_wanted(void);
