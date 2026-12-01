@@ -34,10 +34,10 @@ build/blob.o: build/blob.c
 build/pt.o: $(VENDOR)/pt.c $(VENDOR)/pt.h
 	@mkdir -p build
 	$(CC_PS5) -O2 -g -fPIC -Wall -Wextra -Werror -I$(VENDOR) -c $< -o $@
-build/loader.o: $(VENDOR)/stable_elfldr_bridge.c $(VENDOR)/elfldr.c
+build/loader.o: $(VENDOR)/stable_elfldr_bridge.c $(VENDOR)/elfldr.c $(VENDOR)/payload_args.inc $(VENDOR)/payload_resources.h
 	@mkdir -p build
 	$(CC_PS5) -O2 -g -fPIC -I$(VENDOR) -c $< -o $@
-build/injector.o: $(VENDOR)/stable_shellui_injector.cpp
+build/injector.o: $(VENDOR)/stable_shellui_injector.cpp $(VENDOR)/payload_resources.h
 	@mkdir -p build
 	$(CXX_PS5) $(FLAGS) -c $< -o $@
 build/remote-call.o: $(VENDOR)/remote_call.cpp
@@ -137,9 +137,13 @@ $(HOST_BUILD)/log-rotation-test: tests/log_rotation.cpp src/core/log_rotation.hp
 $(HOST_BUILD)/remote-call-test: tests/remote_call.cpp $(VENDOR)/remote_call.cpp $(VENDOR)/remote_call.hpp $(VENDOR)/pt.c $(VENDOR)/pt.h tests/fake/machine/reg.h
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) $(HOST_LDFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror $(HOST_LEGACY_ASAN) -fno-omit-frame-pointer -I$(VENDOR) -Itests/fake tests/remote_call.cpp -o $@
-test: $(HOST_BUILD)/log-rotation-test $(HOST_BUILD)/remote-call-test $(HOST_BUILD)/relay-test $(HOST_BUILD)/safety-test $(HOST_BUILD)/worker-test $(HOST_BUILD)/discord-app-test $(HOST_BUILD)/lab-raster-test $(HOST_BUILD)/lab-app-test
+$(HOST_BUILD)/stable-injector-test: tests/stable_injector.cpp $(VENDOR)/stable_shellui_injector.cpp $(VENDOR)/payload_args.inc $(VENDOR)/payload_resources.h $(VENDOR)/pt.h $(VENDOR)/remote_call.hpp $(VENDOR)/stable_shellui_injector.hpp tests/fake/machine/reg.h tests/fake/ps5/kernel.h tests/fake/ps5/nid.h
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_CXXFLAGS) $(HOST_LDFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror $(HOST_LEGACY_ASAN) -fno-omit-frame-pointer -I$(VENDOR) -Itests/fake tests/stable_injector.cpp -o $@
+test: $(HOST_BUILD)/stable-injector-test $(HOST_BUILD)/log-rotation-test $(HOST_BUILD)/remote-call-test $(HOST_BUILD)/relay-test $(HOST_BUILD)/safety-test $(HOST_BUILD)/worker-test $(HOST_BUILD)/discord-app-test $(HOST_BUILD)/lab-raster-test $(HOST_BUILD)/lab-app-test
 	./$(HOST_BUILD)/log-rotation-test
 	./$(HOST_BUILD)/remote-call-test
+	./$(HOST_BUILD)/stable-injector-test
 	./$(HOST_BUILD)/relay-test
 	./$(HOST_BUILD)/safety-test
 	./$(HOST_BUILD)/worker-test

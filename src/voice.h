@@ -19,6 +19,7 @@ void voice_init(const char *data_dir); // where our last gateway session id is k
 void voice_on_ready(cJSON *ready);      // READY: rejoin the wanted call or leave our own ghost
 void voice_join(const char *guild_id, const char *channel_id); // guild_id NULL for DM calls
 void voice_leave(void);
+void voice_account_reset(void); // after leaving the previous account
 void voice_mute_start(void); // once at initialization, independent of the gateway
 void voice_mute_shutdown(void); // stop new calls, release ownership, join retry worker
 void voice_console_unmuted(int32_t user); // controller lock held; cancel obsolete releases

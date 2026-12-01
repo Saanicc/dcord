@@ -11,6 +11,9 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef __PROSPERO__
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -997,6 +1000,47 @@ static void mentions_seen(void)
     chat_state.unseen = 0;
     pthread_mutex_unlock(&chat_mu);
 }
+// A typed message, posted from its own thread: the feed writes the overlay's beat every second
+// and a slow request must not stall it.
+typedef struct {
+    uint64_t gen;
+    char token[256];
+    char channel[32];
+    char text[];
+} outgoing;
+
+static void *post_thread(void *arg)
+{
+    outgoing *m = arg;
+    pthread_mutex_lock(&chat_mu);
+    const int stale = m->gen != account_gen;
+    pthread_mutex_unlock(&chat_mu);
+    if (stale || !m->token[0]) { free(m); return NULL; }
+    char path[64];
+    char *json = chat_message_json(m->channel, m->text, NULL, NULL, NULL);
+    snprintf(path, sizeof path, "/channels/%s/messages", m->channel);
+    http_response r = http_request("POST", path, json, m->token);
+    LOG("overlay: message of %zu bytes to %s -> %d", strlen(m->text), m->channel, r.status);
+    free(r.body);
+    free(json);
+    free(m);
+    return NULL;
+}
+
+static outgoing *outgoing_new(const char *channel, const char *text)
+{
+    outgoing *m = malloc(sizeof *m + strlen(text) + 1);
+    if (!m) return NULL;
+    pthread_mutex_lock(&chat_mu);
+    m->gen = account_gen;
+    chat_token(m->token, sizeof m->token);
+    pthread_mutex_unlock(&chat_mu);
+    if (!m->token[0]) { free(m); return NULL; }
+    snprintf(m->channel, sizeof m->channel, "%s", channel);
+    strcpy(m->text, text);
+    return m;
+}
+
 #endif
 
 #ifdef __PROSPERO__
@@ -1199,28 +1243,6 @@ static int running(void)
     return 0;
 }
 
-// A typed message, posted from its own thread: the feed writes the overlay's beat every second
-// and a slow request must not stall it.
-typedef struct {
-    char channel[32];
-    char text[];
-} outgoing;
-
-static void *post_thread(void *arg)
-{
-    outgoing *m = arg;
-    char token[256], path[64];
-    chat_token(token, sizeof token);
-    char *json = chat_message_json(m->channel, m->text, NULL, NULL, NULL);
-    snprintf(path, sizeof path, "/channels/%s/messages", m->channel);
-    http_response r = http_request("POST", path, json, token);
-    LOG("overlay: message of %zu bytes to %s -> %d", strlen(m->text), m->channel, r.status);
-    free(r.body);
-    free(json);
-    free(m);
-    return NULL;
-}
-
 // The overlay's keyboard sent text: to the text chat channel it names (digits, checked when the outbox is
 // read), or, with none, to the call's own chat (dropped outside a call).
 static void send_text(const char *text, const char *target)
@@ -1234,10 +1256,8 @@ static void send_text(const char *text, const char *target)
     if (!channel || !channel[0] || strlen(channel) >= sizeof m->channel ||
         (!target[0] && (!st || !strcmp(st, "idle") || !strcmp(st, "error"))))
         LOG("overlay: message dropped, no chat to send it to");
-    else if ((m = malloc(sizeof *m + strlen(text) + 1))) {
-        snprintf(m->channel, sizeof m->channel, "%s", channel);
-        strcpy(m->text, text);
-    }
+    else
+        m = outgoing_new(channel, text);
     cJSON_Delete(v);
     if (!m)
         return;
@@ -1251,39 +1271,6 @@ static void send_text(const char *text, const char *target)
         free(m);
     }
     pthread_attr_destroy(&attr);
-}
-
-static uint64_t launched_at;
-static volatile int reloading;
-// A payload from the app's assets to elfldr.
-static void send_elf(const char *path)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f)
-        return;
-    static char elf[1 << 20];
-    const size_t n = fread(elf, 1, sizeof elf, f);
-    fclose(f);
-    const int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0)
-        return;
-    struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(9021)}; // elfldr
-    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    size_t sent = 0;
-    if (n > 0 && n < sizeof elf && connect(fd, (struct sockaddr *)&to, sizeof to) == 0)
-        for (ssize_t w; sent < n && (w = send(fd, elf + sent, n - sent, 0)) > 0;)
-            sent += (size_t)w;
-    close(fd);
-    LOG("overlay: sent %s to elfldr (%zu of %zu bytes)", path, sent, n);
-}
-
-// The overlay service (overlay/, built into the app), when Settings have it on. A second
-// launch exits by itself (its lock). The engine loads once per system UI instance: after
-// a core restart it may need overlay_reload().
-static void launch(void)
-{
-    send_elf(APP_ASSETS "/dcord-overlay.elf");
-    launched_at = mono_ms();
 }
 
 // Stop the running service (its token from request.bin), restart the system UI (the
@@ -1304,34 +1291,7 @@ static void stop_service(void)
     }
 }
 
-static void *reload_thread(void *arg)
-{
-    (void)arg;
-    if (running()) {
-        stop_service();
-        for (int i = 0; i < 60 && running(); i++)
-            usleep(200000);
-    }
-    send_elf(APP_ASSETS "/dcord-overlay-restart.elf");
-    sleep(30); // the home screen comes back
-    launch();
-    reloading = 0;
-    return NULL;
-}
-
-int overlay_reload(void)
-{
-    if (reloading || prefs_get("overlay") != 1)
-        return -1;
-    reloading = 1;
-    pthread_t t;
-    if (pthread_create(&t, NULL, reload_thread, NULL) != 0) {
-        reloading = 0;
-        return -1;
-    }
-    pthread_detach(t);
-    return 0;
-}
+#include "overlay_launch.inc"
 
 // The running overlay is from another build than the app's (an update came): its build id
 // (request.bin, after the signature) against assets/dcord-overlay.build (the overlay Makefile's).
@@ -1360,11 +1320,12 @@ const char *overlay_state(void)
 {
     if (prefs_get("overlay") != 1)
         return "off";
-    if (reloading)
+    uint64_t at;
+    if (launch_state(&at))
         return "reloading";
     if (running())
         return outdated() ? "outdated" : "running";
-    return launched_at && mono_ms() - launched_at < 20000 ? "starting" : "stopped";
+    return at && mono_ms() - at < 20000 ? "starting" : "stopped";
 }
 
 static void *feed(void *arg)
@@ -1393,14 +1354,15 @@ static void *feed(void *arg)
         const uint64_t now = mono_ms();
         off_since = on ? 0 : off_since ? off_since : now; // switched off for a second, not a reload's blip
         const int up = running();
-        down_since = up || reloading ? 0 : down_since ? down_since : now; // a reload is not down
+        const int reload_busy = launch_state(NULL);
+        down_since = up || reload_busy ? 0 : down_since ? down_since : now; // a reload is not down
         if (on && !launched && down_since && now - down_since > 3000) {
             launch(); // one already running (a core before this one loaded it) is used as it is
             launched = 1;
-        } else if (!on && off_since && now - off_since > 1000 && up && !reloading) {
+        } else if (!on && off_since && now - off_since > 1000 && up && !reload_busy) {
             stop_service(); // switched off in Settings
             launched = 0;
-        } else if (on && launched && !auto_reloaded && !reloading && prefs_get("overlay_autoload") == 1 &&
+        } else if (on && launched && !auto_reloaded && !reload_busy && prefs_get("overlay_autoload") == 1 &&
                    now - started < 60000 && down_since && now - down_since > 10000) {
             // Load at start: only while this core starts (it outlives the app), and only after the
             // overlay stayed down for 10 s (the launch was refused: this home screen had one).
@@ -1408,7 +1370,7 @@ static void *feed(void *arg)
             reload_at = now + 5000;
             LOG("overlay: not loaded at start, reloading the home screen in 5 s");
             notify_system("Dcord", "Reloading the home screen in 5 seconds to load the overlay.", NULL);
-        } else if (on && up && !auto_reloaded && !reloading && now - started < 60000 && outdated()) {
+        } else if (on && up && !auto_reloaded && !reload_busy && now - started < 60000 && outdated()) {
             // An update came: the home screen still runs the old overlay. Reload it once, with notice.
             auto_reloaded = 1;
             reload_at = now + 5000;

@@ -23,6 +23,9 @@ along with this program; see the file COPYING. If not, see
 int pt_attach(pid_t pid);
 int pt_detach(pid_t pid, int sig);
 int pt_step(pid_t pid);
+int pt_step_timeout(pid_t pid, unsigned timeout_ms);
+int pt_cleanup_step_timeout(pid_t pid, unsigned timeout_ms);
+long pt_call(pid_t pid, intptr_t addr, ...);
 int pt_continue(pid_t pid, int sig);
 
 int pt_follow_fork(pid_t pid);
@@ -49,6 +52,7 @@ int   pt_getint(pid_t pid, intptr_t addr);
 long  pt_getlong(pid_t pid, intptr_t addr);
 
 long pt_syscall(pid_t pid, int sysno, ...);
+long pt_cleanup_syscall(pid_t pid, int sysno, ...);
 intptr_t pt_resolve(pid_t pid, const char* nid);
 int pt_backtrace(pid_t pid, char* addr2line, size_t size);
 
@@ -56,6 +60,7 @@ intptr_t pt_mmap(pid_t pid, intptr_t addr, size_t len, int prot, int flags,
 		 int fd, off_t off);
 int pt_msync(pid_t, intptr_t addr, size_t len, int flags);
 int pt_munmap(pid_t pid, intptr_t addr, size_t len);
+int pt_munmap_cleanup(pid_t pid, intptr_t addr, size_t len);
 int pt_mprotect(pid_t pid, intptr_t addr, size_t len, int prot);
 
 int pt_socket(pid_t pid, int domain, int type, int protocol);
@@ -66,6 +71,7 @@ int pt_bind(pid_t pid, int sockfd, intptr_t addr, uint32_t addrlen);
 ssize_t pt_recvmsg(pid_t pid, int fd, intptr_t msg, int flags);
 
 int pt_close(pid_t pid, int fd);
+int pt_close_cleanup(pid_t pid, int fd);
 
 int pt_dup2(pid_t pid, int oldfd, int newfd);
 int pt_rdup(pid_t pid, pid_t other_pid, int fd);
@@ -76,7 +82,15 @@ void pt_perror(pid_t pid, const char *s);
 intptr_t pt_sceKernelGetProcParam(pid_t pid);
 intptr_t pt_getargv(pid_t pid);
 
+// Remote execution budget; cancellation polling leaves the watchdog cleanup window.
+#define PT_CALL_TIMEOUT_MS 20000U
+#define PT_CALL_POLL_MS 50U
+// Cleanup-only budget: one short deadline per call, ignores the abort flag.
+#define PT_CLEANUP_TIMEOUT_MS 2000U
+// All cleanup after the abort shares this window (abort 80 s, kill 90 s).
+#define PT_CLEANUP_WINDOW_MS 5000U
 int pt_wait_stop(pid_t pid, int* status, unsigned timeout_ms);
+int pt_wait_call_stop(pid_t pid, int* status, unsigned timeout_ms);
 int pt_lwpid(pid_t pid, pid_t* out);
 int pt_getfpregs(pid_t pid, struct fpreg* r);
 int pt_setfpregs(pid_t pid, const struct fpreg* r);

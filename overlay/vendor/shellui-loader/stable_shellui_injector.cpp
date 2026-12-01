@@ -14,6 +14,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -22,9 +23,10 @@ extern "C" {
 #include <ps5/kernel.h>
 #include <ps5/nid.h>
 #include "pt.h"
+#include "payload_resources.h"
 
-intptr_t commonfps_stable_elfldr_load(pid_t pid, std::uint8_t* elf);
-intptr_t commonfps_stable_elfldr_payload_args(pid_t pid);
+intptr_t commonfps_stable_elfldr_load(pid_t pid, std::uint8_t* elf, intptr_t* base, std::size_t* size);
+intptr_t commonfps_stable_elfldr_payload_args(pid_t pid, elfldr_payload_resources* owned);
 int commonfps_stable_trace_continue_seen(void);
 int commonfps_stable_trace_stop_seen(void);
 unsigned commonfps_stable_import_resolved_count(void);
@@ -137,6 +139,10 @@ StableInjectionResult inject_shellui_stable(
         result.attached = true;
         pt_clear_regs_dirty();
 
+        intptr_t elf_base = 0, remote_stager = 0, remote_functions = 0;
+        std::size_t elf_size = 0, code_size = 0;
+        elfldr_payload_resources payload{0, -1, -1, -1, -1, 0};
+        bool bootstrap_attempted = false, bootstrap_completed = false;
         do {
             const std::uintptr_t pthread_create =
                 resolve_remote(shellui_pid, "pthread_create");
@@ -145,7 +151,7 @@ StableInjectionResult inject_shellui_stable(
 
             const intptr_t entry = commonfps_stable_elfldr_load(
                 shellui_pid,
-                const_cast<std::uint8_t*>(renderer_elf));
+                const_cast<std::uint8_t*>(renderer_elf), &elf_base, &elf_size);
 
             result.trace_continue_seen =
                 commonfps_stable_trace_continue_seen() != 0;
@@ -163,16 +169,16 @@ StableInjectionResult inject_shellui_stable(
             result.elf_loaded = true;
 
             const intptr_t payload_args =
-                commonfps_stable_elfldr_payload_args(shellui_pid);
+                commonfps_stable_elfldr_payload_args(shellui_pid, &payload);
             if (payload_args <= 0)
                 break;
             result.payload_args_ready = true;
 
-            const std::size_t code_size = stager_size();
+            code_size = stager_size();
             if (code_size == 0)
                 break;
 
-            const intptr_t remote_stager = pt_mmap(
+            remote_stager = pt_mmap(
                 shellui_pid,
                 0,
                 code_size,
@@ -211,7 +217,7 @@ StableInjectionResult inject_shellui_stable(
             functions.attr_destroy = reinterpret_cast<decltype(functions.attr_destroy)>(resolve_remote(shellui_pid,"pthread_attr_destroy"));
             if(!functions.attr_init || !functions.attr_setstacksize || !functions.attr_destroy) break;
 
-            const intptr_t remote_functions = pt_mmap(
+            remote_functions = pt_mmap(
                 shellui_pid,
                 0,
                 sizeof(functions),
@@ -244,11 +250,14 @@ StableInjectionResult inject_shellui_stable(
             for(std::size_t i=0;i<code_size;i++) if(stager_bytes[i]==0xcc) { trap=remote_stager+i; ++traps; }
             if(traps!=1) break;
             result.target_stack_preserved = true;
+            // bootstrap_attempted means target code really began; a helper
+            // failure before pt_continue leaves the mappings safe to release.
             const long bootstrap_rc = call_until_breakpoint_on_private_stack(
                 shellui_pid,static_cast<std::uintptr_t>(remote_stager),
                 static_cast<std::uint64_t>(remote_functions),0,0,0,0,0,trap,
-                &result.registers_restored);
+                &result.registers_restored, &bootstrap_attempted);
             if(bootstrap_rc==-1) break;
+            bootstrap_completed = true;
 
             RemoteBootstrapFunctions readback{};
             readback.pthread_create_rc = -777;
@@ -266,6 +275,29 @@ StableInjectionResult inject_shellui_stable(
             }
         } while (false);
 
+        // A completed bootstrap no longer executes stager/functions. Renderer
+        // ownership transfers only after a confirmed successful thread start.
+        // Failed/unknown call or readback can mean pthread_create already ran.
+        const bool stopped_safe = result.registers_restored && !pt_regs_dirty() &&
+            (!result.trace_continue_seen || result.trace_stop_seen);
+        const bool temporary_safe = !bootstrap_attempted || bootstrap_completed;
+        const bool payload_safe = !bootstrap_attempted ||
+            (bootstrap_completed && result.bootstrap_started && !result.pthread_create_ok);
+        if (stopped_safe && temporary_safe) {
+            if(remote_functions > 0 && pt_munmap_cleanup(shellui_pid, remote_functions, sizeof(RemoteBootstrapFunctions)))
+                std::puts("injector: functions unmap failed");
+            if(remote_stager > 0 && pt_munmap_cleanup(shellui_pid, remote_stager, code_size))
+                std::puts("injector: stager unmap failed");
+        } else if(remote_stager > 0 || remote_functions > 0) {
+            std::puts("injector: uncertain bootstrap; retaining temporary mappings");
+        }
+        if(stopped_safe && payload_safe) {
+            elfldr_payload_release(shellui_pid, &payload);
+            if(elf_base > 0 && !pt_regs_dirty() && pt_munmap_cleanup(shellui_pid, elf_base, elf_size))
+                std::puts("injector: ELF unmap failed");
+        } else if(!result.pthread_create_ok && (elf_base > 0 || payload.page > 0)) {
+            std::puts("injector: uncertain/live renderer; retaining payload resources");
+        }
         if (pt_regs_dirty())
             result.registers_restored = false;
         const bool safe_to_resume =

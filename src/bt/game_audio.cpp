@@ -19,6 +19,10 @@
 
 #ifdef GA_TEST
 void gaTestLog(const char*, ...);
+void gaTestTvCall();
+void gaTestTvOffWait();
+void gaTestTvDeferred();
+void gaTestTvInitFailed();
 #define GA_LOG(...) gaTestLog(__VA_ARGS__)
 extern "C" {
 int sceAudioOutInit(void);
@@ -89,6 +93,7 @@ struct Options
     int verifyMs = 1000; // after a consumer let go while others stay: records must still arrive
     int pollMs = 3;
     int tvMarkerRetryMs = 30000; // retry a failed marker only after this delay or a wanted-state change
+    int tvInitRetryMs = 1000; // audio service may still be starting
     int tvRecoveryMs = 15000; // startup recovery fallback when no app connects
     int closeWaitMs = 3000;
 };
@@ -247,6 +252,18 @@ class GameAudio
     void tvOff(bool final)
     {
         std::unique_lock<std::mutex> lock(m_mutex);
+        if (final)
+        {
+            m_tvOff = true;
+            // Quit must finish its unmute before exit, without racing app audio startup.
+            if (m_tvMayMuted)
+            {
+#ifdef GA_TEST
+                gaTestTvOffWait();
+#endif
+                m_wake.wait_until(lock, m_tvRecoverAt, [this] { return m_tvAppReady; });
+            }
+        }
         tvMute(lock, true, final);
     }
 
@@ -344,16 +361,23 @@ class GameAudio
         }
         bool want = m_tvPlayed != Clock::time_point() && now - m_tvPlayed < std::chrono::seconds(5) &&
                     tvPref() && !m_tvOff;
+        // Record quit intent even when AudioOut must wait for startup.
+        if (off) m_tvOff = m_tvOff || final;
+        if (!m_tvAppReady && now < m_tvRecoverAt)
+        {
+#ifdef GA_TEST
+            gaTestTvDeferred();
+#endif
+            return;
+        }
         if (m_tvRecover && !off)
         {
-            if (!m_tvAppReady && now < m_tvRecoverAt) return;
             GA_LOG("tv audio: start unmute (marker)");
             m_tvRecover = false;
             want = false;
         }
         if (off)
         {
-            m_tvOff = final;
             want = false;
             m_tvRecover = false;
             if (m_tvMayMuted) m_tvMuted = true;
@@ -368,15 +392,23 @@ class GameAudio
         {
             return;
         }
+        if (!off && now < m_tvInitRetryAt) return;
         m_tvMuted = want;
         lock.unlock(); // never hold the consumers' lock over a system call
+#ifdef GA_TEST
+        gaTestTvCall(); // let tests queue both callers before the first completes
+#endif
         int rc, init;
         {
             // One call at a time, each with the newest state: a late mute can never land after
             // the unmute at quit.
             std::lock_guard<std::mutex> call(m_tvCall);
             lock.lock();
-            want = m_tvMuted;
+            // Failed attempts restore m_tvMuted for retries, not the requested state.
+            // Shutdown intent stays authoritative even if recovery failed ahead of us.
+            want = m_tvOff ? false : m_tvWanted;
+            const bool mayMuted = m_tvMayMuted;
+            if (!want && !mayMuted) return; // another serialized caller already unmuted
             lock.unlock();
             // Never mute unless crash recovery evidence is already on disk.
             const bool marked = !want || data_tv_muted(m_tvDirectory.c_str(), 1) == 1;
@@ -393,8 +425,29 @@ class GameAudio
             if (!m_tvInitialized)
             {
                 m_tvInit = sceAudioOutInit();
-                m_tvInitialized = true;
+                m_tvInitialized = m_tvInit == 0;
                 GA_LOG("tv audio: init rc=%d", m_tvInit);
+                if (!m_tvInitialized)
+                {
+                    // No mute was attempted: discard only this attempt's new marker.
+                    if (want && !mayMuted && data_tv_muted(m_tvDirectory.c_str(), 0) < 0)
+                        GA_LOG("tv audio: marker removal failed");
+                    lock.lock();
+                    m_tvInitRetryAt = Clock::now() + std::chrono::milliseconds(m_options.tvInitRetryMs);
+                    if (!final || want)
+                    {
+                        if (m_tvMuted == want) m_tvMuted = !want;
+#ifdef GA_TEST
+                        gaTestTvInitFailed(); // cleanup complete; tests can hold retries here
+#endif
+                        return; // keep the transition pending, with the caller's lock held
+                    }
+                    lock.unlock();
+                    // Quit cannot rely on the worker retrying before process exit. The mute
+                    // service may still accept an unmute when initialization reports failure.
+                    // Attempt it now; retain the marker unless SetAllMute confirms success.
+                    GA_LOG("tv audio: final unmute despite init failure");
+                }
             }
             rc = sceAudioOutSetAllMute(want ? 1 : 0);
             if (!want && rc == 0 && data_tv_muted(m_tvDirectory.c_str(), 0) < 0)
@@ -584,7 +637,7 @@ class GameAudio
     bool m_tvRecover = false, m_tvAppReady = false, m_tvInitialized = false;
     int m_tvInit = 0;
     std::string m_tvDirectory;
-    Clock::time_point m_tvRecoverAt{}, m_tvMarkerRetryAt{};
+    Clock::time_point m_tvRecoverAt{}, m_tvMarkerRetryAt{}, m_tvInitRetryAt{};
     Clock::time_point m_tvPlayed{}; // when a headset last played the game sound
     std::mutex m_tvCall; // serialises the mute calls (taken before m_mutex, never while holding it)
     bool m_quit = false, m_loaded = false, m_flowed = false;

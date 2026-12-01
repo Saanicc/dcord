@@ -443,18 +443,27 @@ int main(void)
             code = gateway_run(token);
         }
         if (code == GATEWAY_SWITCH) { // the user on screen changed: their account next
-            // Clear the previous user's overlay before controller handback can block.
+            // Revoke account data before controller handback can block.
             overlay_account_reset();
+            chat_reset();
+            status_account_reset();
+            status_state("starting");
             end_calls();
             // What end_calls queued for the old account's gateway is gone with it; on the next
             // account's it would end that account's stream or call.
             stream_forget_gateway();
             voice_op4 old;
             voice_take_request(&old);
-            chat_reset();
+            voice_account_reset();
             overlay_account_reset();
             status_state("starting");
             continue;
+        }
+        if (code == 4004) {
+            overlay_account_reset();
+            chat_reset();
+            status_account_reset();
+            status_state("starting");
         }
         end_calls(); // a live broadcast holds the controller: give it back before waiting
         if (code != 4004) {
@@ -467,7 +476,7 @@ int main(void)
         }
         LOG("token rejected, logging in again");
         app_alert("Dcord", "Signed out. Open the app to sign in again.", NULL, 1);
-        chat_reset();
+        voice_account_reset();
         overlay_account_reset();
         forget_token_files();
     }

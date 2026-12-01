@@ -7,12 +7,14 @@
 #include <sys/wait.h>
 extern "C" {
 #include "pt.h"
+extern volatile sig_atomic_t overlay_abort_requested;
 }
 namespace common_fps::ps5 {
 long call_until_breakpoint_on_private_stack(pid_t pid,std::uintptr_t address,
     std::uint64_t a0,std::uint64_t a1,std::uint64_t a2,std::uint64_t a3,std::uint64_t a4,std::uint64_t a5,
-    std::uintptr_t expected_trap,bool* registers_restored) noexcept {
+    std::uintptr_t expected_trap,bool* registers_restored,bool* target_executed) noexcept {
     if(registers_restored)*registers_restored=!pt_regs_dirty();
+    if(target_executed)*target_executed=false;
     if(pid<=0||!address||!expected_trap||pt_regs_dirty())return -1;
     constexpr std::size_t stack_size=128*1024;
     auto stack=pt_mmap(pid,0,stack_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -24,7 +26,7 @@ long call_until_breakpoint_on_private_stack(pid_t pid,std::uintptr_t address,
     pid_t lwp=0;
     reg saved{},remote{},stopped{};fpreg saved_fp{};
     if(pt_lwpid(pid,&lwp)||lwp<=0||pt_getregs(lwp,&saved)||pt_getfpregs(lwp,&saved_fp)) {
-        (void)pt_munmap(pid,stack,stack_size);
+        (void)pt_munmap_cleanup(pid,stack,stack_size);
         if(registers_restored&&pt_regs_dirty())*registers_restored=false;
         return -1;
     }
@@ -36,8 +38,9 @@ long call_until_breakpoint_on_private_stack(pid_t pid,std::uintptr_t address,
     int status=0;bool dirty=false,continued=false,stopped_ok=true,ok=false;
     if(!pt_setregs(lwp,&remote)) {
         dirty=true;
-        if(!pt_continue(pid,0)) {
-            continued=true;stopped_ok=pt_wait_stop(pid,&status,3000)==0;
+        if(!overlay_abort_requested&&!pt_continue(pid,0)) {
+            if(target_executed)*target_executed=true;
+            continued=true;stopped_ok=pt_wait_call_stop(pid,&status,PT_CALL_TIMEOUT_MS)==0;
             pid_t stop_lwp=0;
             if(stopped_ok&&!pt_lwpid(pid,&stop_lwp)&&stop_lwp==lwp&&
                 !pt_getregs(lwp,&stopped)&&WSTOPSIG(status)==SIGTRAP&&
@@ -60,7 +63,7 @@ long call_until_breakpoint_on_private_stack(pid_t pid,std::uintptr_t address,
             return -1;
         }
     }
-    if(pt_munmap(pid,stack,stack_size)||pt_regs_dirty()) {
+    if(pt_munmap_cleanup(pid,stack,stack_size)||pt_regs_dirty()) {
         if(registers_restored&&pt_regs_dirty())*registers_restored=false;
         return -1;
     }

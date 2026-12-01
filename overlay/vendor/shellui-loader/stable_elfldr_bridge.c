@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -74,9 +75,20 @@ static int commonfps_trace_stop(pid_t pid) {
         return 0;
     if (kill(pid, SIGSTOP) != 0)
         return -1;
+    // Bound each stop attempt across signal redelivery.
+    // Each invocation is at most 3 s; two attempts plus final 1 s stop fit below 90 s.
+    struct timespec start, now;
+    if (clock_gettime(CLOCK_MONOTONIC, &start))
+        return -1;
     for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now))
+            return -1;
+        const int64_t elapsed = (int64_t)(now.tv_sec - start.tv_sec) * 1000 +
+            (now.tv_nsec - start.tv_nsec) / 1000000;
+        if (elapsed >= 3000)
+            return -1;
         int status = 0;
-        if (pt_wait_stop(pid, &status, 3000) < 0)
+        if (pt_wait_stop(pid, &status, (unsigned)(3000 - elapsed)) < 0)
             return -1;
         const int sig = WSTOPSIG(status);
         if (sig == SIGSTOP) {
@@ -265,7 +277,7 @@ static int commonfps_validate_shared_renderer(
     return have_load && entry_is_executable ? 0 : -1;
 }
 
-intptr_t commonfps_stable_elfldr_load(pid_t pid, uint8_t* elf) {
+intptr_t commonfps_stable_elfldr_load(pid_t pid, uint8_t* elf, intptr_t* base, size_t* size) {
     Elf64_Ehdr* ehdr = (Elf64_Ehdr*)elf;
     Elf64_Phdr* phdr = (Elf64_Phdr*)(elf + ehdr->e_phoff);
     Elf64_Shdr* shdr = (Elf64_Shdr*)(elf + ehdr->e_shoff);
@@ -371,16 +383,22 @@ intptr_t commonfps_stable_elfldr_load(pid_t pid, uint8_t* elf) {
     if (error) {
         if (g_trace_continued && !g_trace_stopped)
             (void)commonfps_trace_stop(pid);
-        if (!g_trace_continued || g_trace_stopped)
-            (void)pt_munmap(pid, ctx.base_addr, ctx.base_size);
+        if ((!g_trace_continued || g_trace_stopped) && !pt_regs_dirty()) {
+            if (pt_munmap_cleanup(pid, ctx.base_addr, ctx.base_size))
+                puts("ELF loader: failed mapping cleanup");
+        } else {
+            puts("ELF loader: uncertain target state; retaining mapping");
+        }
         return 0;
     }
 
+    *base = ctx.base_addr;
+    *size = ctx.base_size;
     return ctx.base_addr + ehdr->e_entry;
 }
 
-intptr_t commonfps_stable_elfldr_payload_args(pid_t pid) {
-    return elfldr_payload_args(pid);
+intptr_t commonfps_stable_elfldr_payload_args(pid_t pid, elfldr_payload_resources* owned) {
+    return elfldr_payload_args_owned(pid, owned);
 }
 
 int commonfps_stable_trace_continue_seen(void) {

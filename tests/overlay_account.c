@@ -91,6 +91,13 @@ http_response http_request(const char *method, const char *path, const char *jso
     return r;
 }
 
+char *chat_message_json(const char *channel, const char *text, const char *nonce,
+                        const char *sticker, const char *reply)
+{
+    (void)channel; (void)nonce; (void)sticker; (void)reply;
+    return strdup(text);
+}
+
 static void run_fetch(const char *chan, const char *around, uint64_t gen)
 {
     fetch_job *job = malloc(sizeof *job);
@@ -209,6 +216,34 @@ int main(void)
     assert(mentions_step(&checked) == 1 && fake_http_calls == calls_after_b);
     overlay_account_reset();
     assert(chat_state.nmen == 0 && mentions_done_gen != account_gen);
+
+    // A queued message from A cannot be admitted with B's token.
+    snprintf(fake_token, sizeof fake_token, "tokA");
+    outgoing *pending = outgoing_new("600", "A secret");
+    assert(pending);
+    overlay_account_reset();
+    snprintf(fake_token, sizeof fake_token, "tokB");
+    const int posts = fake_http_calls;
+    post_thread(pending);
+    assert(fake_http_calls == posts);
+    pending = outgoing_new("800", "B message");
+    assert(pending);
+    // Change the live credential without changing generation: the worker must
+    // still use the credential captured when this message was queued.
+    snprintf(fake_token, sizeof fake_token, "tokC");
+    post_thread(pending);
+    assert(fake_http_calls == posts + 1 && strcmp(fake_http_last_token, "tokB") == 0);
+
+    // No signed-in token: neither enqueue nor worker admission may POST.
+    fake_token[0] = 0;
+    const int unauth_posts = fake_http_calls;
+    assert(outgoing_new("800", "unsigned message") == NULL);
+    snprintf(fake_token, sizeof fake_token, "tokB");
+    pending = outgoing_new("800", "empty worker token");
+    assert(pending);
+    pending->token[0] = 0;
+    post_thread(pending);
+    assert(fake_http_calls == unauth_posts);
 
     // Silence unused-function warnings for static command helpers under -Werror.
     chat_back();

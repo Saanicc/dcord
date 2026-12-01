@@ -529,6 +529,14 @@ void voice_leave(void)
     console_drain(1);
 }
 
+void voice_account_reset(void)
+{
+    pthread_mutex_lock(&lock);
+    deaf = 0;
+    refused[0] = 0;
+    pthread_mutex_unlock(&lock);
+}
+
 int voice_set_flags(int m, int d)
 {
     pthread_mutex_lock(&lock);
