@@ -258,6 +258,7 @@ static void security()
     expired.bt.servicePendingChannels();
     assert(result(expired.transport) == 3);
     Fixture sdp;
+    sdp.bt.m_encOn = false; // the SDP exception is about the unencrypted link
     const std::uint8_t sdpRequest[] = {1, 0, 0x41, 0};
     sdp.bt.onChannelRequest(1, sdpRequest);
     assert(sdp.bt.m_sdp.theirCid == 0x41); // SDP allowed before encryption
