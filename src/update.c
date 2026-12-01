@@ -199,13 +199,14 @@ static int copy_file(const char *from, const char *to)
     return ok ? 0 : -1;
 }
 
-// The console keeps its own copies of an app's sce_sys files: refresh the ones it has.
+// Keep the registered title as evidence for the reinstall check; refresh only assets.
 static void refresh_registered(void)
 {
     char src[300];
     snprintf(src, sizeof src, "%s/sce_sys", app_dir);
     DIR *d = opendir(src);
-    for (struct dirent *e; d && (e = readdir(d));)
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (strcmp(e->d_name, "param.json") == 0) continue;
         for (size_t i = 0; i < sizeof registered / sizeof *registered; i++) {
             char from[600], to[600];
             struct stat st;
@@ -217,6 +218,7 @@ static void refresh_registered(void)
                 (copy_file(from, tmp) != 0 || rename(tmp, to) != 0))
                 unlink(tmp);
         }
+    }
     if (d)
         closedir(d);
 }

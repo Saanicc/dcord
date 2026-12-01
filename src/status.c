@@ -97,6 +97,19 @@ void status_reinstall_init(const char *registered, const char *package)
     (void)reinstall_needed();
 }
 
+void status_account_reset(void)
+{
+    pthread_mutex_lock(&lock);
+    user[0] = qr_url[0] = qr_bits[0] = note[0] = 0;
+    guilds = dms = attempt = qr_size = 0;
+    events = 0;
+#if CORE_LAN
+    memset(log_ring, 0, sizeof log_ring);
+    log_next = 0;
+#endif
+    pthread_mutex_unlock(&lock);
+}
+
 void status_session_begin(void)
 {
     pthread_mutex_lock(&lock);

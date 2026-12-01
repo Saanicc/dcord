@@ -203,7 +203,7 @@ $(HOST_BUILD)/%.o: %.c
 	@mkdir -p $(@D)
 	@$(HOST_CC) $(if $(filter .deps/%,$<),-w) $(HOST_CFLAGS) $(if $(filter src/% tests/%,$<),-Werror) -MMD -MP -c $< -o $@
 
-test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/overlay-account-test \
+test: $(HOST_BUILD)/overlay-launch-test $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/overlay-account-test \
 		$(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/gif-frames-test \
 		$(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/bt-bounds-test $(HOST_BUILD)/crash-hook-test $(HOST_BUILD)/release-test $(HOST_BUILD)/usb-headset-rescue-test \
 		$(HOST_BUILD)/uac-review-test $(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test \
@@ -220,6 +220,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/data-logs-test
 	./$(HOST_BUILD)/selftest
 	./$(HOST_BUILD)/overlay-account-test
+	./$(HOST_BUILD)/overlay-launch-test
 	./$(HOST_BUILD)/pcm-clients-test
 	./$(HOST_BUILD)/headset-volume-test
 	./$(HOST_BUILD)/mic-agc-test
@@ -349,6 +350,10 @@ $(HOST_BUILD)/uac-desc-test: tools/usb-audio-probe/uac_desc_test.c tools/usb-aud
 $(HOST_BUILD)/controller-prefs-test: tests/controller_prefs.c src/controller_voice.h src/prefs.c src/prefs.h $(CJSON)/cJSON.c
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -I$(CJSON) -o $@ tests/controller_prefs.c src/prefs.c $(CJSON)/cJSON.c -lpthread $(HOST_LDFLAGS)
+
+$(HOST_BUILD)/overlay-launch-test: tests/overlay_launch.c src/overlay_launch.inc
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) tests/overlay_launch.c -lpthread $(HOST_LDFLAGS) -o $@
 
 OVERLAY_ACCOUNT_TEST_FLAGS = $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -Isrc -I$(CJSON) $(OPUS_INCLUDES) $(HOST_DAVE_INC)
 $(HOST_BUILD)/overlay-account-test: tests/overlay_account.c src/overlay.c src/overlay.h $(CJSON)/cJSON.c

@@ -245,6 +245,37 @@ static int has(const char *path, const char *text)
     return read_line(path, line, sizeof line) == 0 && strcmp(line, text) == 0;
 }
 
+static void registration_title(void)
+{
+    const char *saved[2] = {registered[0], registered[1]};
+    char dirs[2][300], path[640], source[300];
+    snprintf(source, sizeof source, "%s/sce_sys", app_dir);
+    assert(mkdir(app_dir, 0777) == 0 && mkdir(source, 0777) == 0);
+    snprintf(path, sizeof path, "%s/param.json", source);
+    put_file(path, "{\"titleName\":\"new title\"}");
+    snprintf(path, sizeof path, "%s/icon0.png", source);
+    put_file(path, "new icon");
+    for (int i = 0; i < 2; i++) {
+        snprintf(dirs[i], sizeof dirs[i], "%s/registered%d", tmp, i);
+        assert(mkdir(dirs[i], 0777) == 0);
+        registered[i] = dirs[i];
+        snprintf(path, sizeof path, "%s/param.json", dirs[i]);
+        put_file(path, "{\"titleName\":\"old title\"}");
+        snprintf(path, sizeof path, "%s/icon0.png", dirs[i]);
+        put_file(path, "old icon");
+    }
+    refresh_registered(); // shared by apply, rollback and interrupted-swap recovery
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s/param.json", dirs[i]);
+        assert(has(path, "{\"titleName\":\"old title\"}"));
+        snprintf(path, sizeof path, "%s/icon0.png", dirs[i]);
+        assert(has(path, "new icon"));
+        registered[i] = saved[i];
+        remove_tree(dirs[i]);
+    }
+    remove_tree(app_dir);
+}
+
 static void zips(void)
 {
     char zip[300], out[300], path[400], why[96];
@@ -790,6 +821,7 @@ int main(void)
     snprintf(bad_file, sizeof bad_file, "%s/bad", tmp);
     snprintf(sandbox_dir, sizeof sandbox_dir, "%s/sandbox", tmp);
     mkdir(sandbox_dir, 0777);
+    registration_title();
     zips();
     swaps();
     journals();

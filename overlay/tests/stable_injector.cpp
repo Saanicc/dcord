@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Production injector + payload constructor: allocation and descriptor ledger.
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <vector>
+#include <netinet/in.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+extern "C" {
+#include <ps5/kernel.h>
+#include "../vendor/shellui-loader/pt.h"
+#include "../vendor/shellui-loader/payload_resources.h"
+}
+#define PAGE_SIZE 16384
+#ifndef IPV6_2292PKTOPTIONS
+#define IPV6_2292PKTOPTIONS 25
+#endif
+static std::map<intptr_t, size_t> maps;
+static std::vector<int> fds, closed;
+static intptr_t next_map;
+static int fail_write, writes, fail_socket, sockets, fail_option, options;
+static bool fail_stager_copy, rwx_seen, dirty;
+static bool helper_called, helper_runs_target;
+static int kill_stub(pid_t, int) { return 0; }
+#define kill kill_stub
+#include "../vendor/shellui-loader/stable_shellui_injector.cpp"
+#undef kill
+extern "C" {
+#include "../vendor/shellui-loader/payload_args.inc"
+}
+static void reset()
+{
+    assert(maps.empty() && fds.empty());
+    next_map = 0x100000;
+    fail_write = writes = fail_socket = sockets = fail_option = options = 0;
+    fail_stager_copy = rwx_seen = dirty = false;
+    helper_called = helper_runs_target = false;
+    closed.clear();
+}
+extern "C" {
+uint64_t kernel_get_ucred_authid(pid_t) { return 1; }
+int kernel_set_ucred_authid(pid_t, uint64_t) { return 0; }
+int kernel_mprotect(pid_t, intptr_t addr, size_t, int prot)
+{
+    assert(maps.count(addr));
+    rwx_seen = (prot & PROT_EXEC) != 0;
+    return 0;
+}
+int kernel_overlap_sockets(pid_t, int, int) { return 0; }
+intptr_t kernel_get_proc_file(pid_t, int) { return 0x1234; }
+int nid_encode(const char*, char* nid) { strcpy(nid, "fake"); return 1; }
+intptr_t pt_resolve(pid_t, const char*) { return 0x5000; }
+int pt_attach(pid_t) { return 0; }
+int pt_detach(pid_t, int) { return 0; }
+void pt_clear_regs_dirty() { dirty = false; }
+int pt_regs_dirty() { return dirty; }
+int pt_wait_stop(pid_t, int*, unsigned) { return 0; }
+intptr_t pt_mmap(pid_t, intptr_t, size_t len, int, int, int, off_t)
+{
+    const intptr_t addr = next_map;
+    next_map += 0x10000;
+    maps.emplace(addr, len);
+    return addr;
+}
+int pt_munmap(pid_t, intptr_t addr, size_t len)
+{
+    assert(maps.count(addr) && maps.at(addr) == len);
+    maps.erase(addr);
+    return 0;
+}
+int pt_munmap_cleanup(pid_t pid, intptr_t addr, size_t len)
+{
+    return pt_munmap(pid, addr, len);
+}
+int pt_copyin(pid_t, const void*, intptr_t, size_t)
+{
+    if (fail_stager_copy) { assert(rwx_seen); return -1; }
+    return 0;
+}
+int pt_copyout(pid_t, intptr_t, void* out, size_t len)
+{
+    assert(len == 2 * sizeof(int));
+    int pipes[2] = {12, 13};
+    memcpy(out, pipes, len);
+    return 0;
+}
+int pt_setint(pid_t, intptr_t, int) { return ++writes == fail_write ? -1 : 0; }
+int pt_setlong(pid_t, intptr_t, long) { return ++writes == fail_write ? -1 : 0; }
+int pt_socket(pid_t, int, int, int)
+{
+    if (++sockets == fail_socket) return -1;
+    int fd = 9 + sockets;
+    fds.push_back(fd);
+    return fd;
+}
+int pt_setsockopt(pid_t, int, int, int, intptr_t, uint32_t)
+{
+    return ++options == fail_option ? -1 : 0;
+}
+int pt_pipe(pid_t, intptr_t) { fds.push_back(12); fds.push_back(13); return 0; }
+int pt_close(pid_t, int fd)
+{
+    auto it = std::find(fds.begin(), fds.end(), fd);
+    assert(it != fds.end());
+    fds.erase(it);
+    closed.push_back(fd);
+    return 0;
+}
+int pt_close_cleanup(pid_t pid, int fd) { return pt_close(pid, fd); }
+void pt_perror(pid_t, const char*) {}
+intptr_t commonfps_stable_elfldr_load(pid_t pid, uint8_t*, intptr_t* base, size_t* size)
+{
+    *size = 4096;
+    *base = pt_mmap(pid, 0, *size, 0, 0, -1, 0);
+    return *base + 64;
+}
+intptr_t commonfps_stable_elfldr_payload_args(pid_t pid, elfldr_payload_resources* owned)
+{
+    return elfldr_payload_args_owned(pid, owned);
+}
+int commonfps_stable_trace_continue_seen() { return 0; }
+int commonfps_stable_trace_stop_seen() { return 0; }
+unsigned commonfps_stable_import_resolved_count() { return 0; }
+unsigned commonfps_stable_import_unresolved_count() { return 0; }
+const char* commonfps_stable_first_unresolved() { return ""; }
+}
+namespace common_fps::ps5 {
+long call_until_breakpoint_on_private_stack(pid_t, uintptr_t, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t, uint64_t, uintptr_t, bool* registers_restored,
+    bool* target_executed) noexcept
+{
+    // Never reached when the stager copy failed: nothing may have run.
+    assert(!fail_stager_copy);
+    helper_called = true;
+    if (registers_restored) *registers_restored = !dirty;
+    if (target_executed) *target_executed = helper_runs_target;
+    return -1; // e.g. pt_getfpregs failed before the target ever executed.
+}
+}
+int main()
+{
+    reset();
+    fail_stager_copy = true;
+    uint8_t elf[64]{};
+    const auto result = common_fps::ps5::inject_shellui_stable(42, elf, sizeof elf);
+    assert(rwx_seen && !result.remote_stager_ready && !result.bootstrap_started);
+    assert(maps.empty() && fds.empty());
+    assert((closed == std::vector<int>{13, 12, 11, 10}));
+
+    elfldr_payload_resources owned{};
+    for (int i = 1; i <= 2; ++i) {
+        reset(); fail_socket = i;
+        assert(!elfldr_payload_args_owned(42, &owned));
+        assert(maps.empty() && fds.empty());
+    }
+    // Every remote write failure, including final args publication, unwinds.
+    for (int i = 1; i <= 22; ++i) {
+        reset();
+        fail_write = i;
+        assert(!elfldr_payload_args_owned(42, &owned));
+        assert(maps.empty() && fds.empty());
+    }
+    for (int i = 1; i <= 2; ++i) {
+        reset(); fail_option = i;
+        assert(!elfldr_payload_args_owned(42, &owned));
+        assert(maps.empty() && fds.empty());
+    }
+    // Helper failed before the target ever executed (e.g. pt_getfpregs): the
+    // stager, functions, payload and ELF mappings are all known-safe to release.
+    {
+        reset();
+        const auto never_ran = common_fps::ps5::inject_shellui_stable(42, elf, sizeof elf);
+        assert(helper_called && !helper_runs_target);
+        assert(!never_ran.bootstrap_started && !never_ran.pthread_create_ok);
+        assert(never_ran.registers_restored && never_ran.detached);
+        assert(maps.empty() && fds.empty());
+        assert((closed == std::vector<int>{13, 12, 11, 10}));
+    }
+    // Contrast: once target execution began, nothing may be released.
+    {
+        reset();
+        helper_runs_target = true;
+        const auto ran = common_fps::ps5::inject_shellui_stable(42, elf, sizeof elf);
+        assert(helper_called && !ran.bootstrap_started);
+        assert(maps.size() == 4 && fds.size() == 4 && closed.empty());
+        maps.clear();
+        fds.clear();
+    }
+    return 0;
+}

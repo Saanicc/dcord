@@ -12,7 +12,9 @@ namespace common_fps::ps5 {
 
 /* Call the short bootstrap on a fresh 128KiB remote stack. Verify its
  * exact INT3, then restore the original GPR/FP state. No live target stack
- * bytes are borrowed. This local hardening remains console-untested. */
+ * bytes are borrowed. This local hardening remains console-untested.
+ * target_executed is set once the target actually ran (pt_continue succeeded),
+ * so callers can tell "never started" from "started, outcome unknown". */
 [[nodiscard]] long call_until_breakpoint_on_private_stack(
     pid_t pid,
     std::uintptr_t address,
@@ -23,6 +25,7 @@ namespace common_fps::ps5 {
     std::uint64_t arg4 = 0,
     std::uint64_t arg5 = 0,
     std::uintptr_t expected_trap = 0,
-    bool* registers_restored = nullptr) noexcept;
+    bool* registers_restored = nullptr,
+    bool* target_executed = nullptr) noexcept;
 
 } // namespace common_fps::ps5

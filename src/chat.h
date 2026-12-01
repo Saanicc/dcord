@@ -36,6 +36,11 @@ int chat_call_people(const char *channel_id, char *name, size_t name_cap, chat_p
 // what, the sender's avatar URL, urgent for a ring. main.c: app_alert (notify.h).
 void chat_set_alert(void (*sink)(const char *context, const char *text, const char *icon, int urgent));
 char *chat_events_json(long since, int wait_ms); // {"next":N, "events":[...]}; waits up to wait_ms for one; caller frees
+#ifndef __PROSPERO__
+// Host regression hook, called under the chat mutex immediately before a poll waits.
+// The hook must not call chat functions. NULL disables it.
+void chat_test_set_wait_hook(void (*hook)(void));
+#endif
 
 // Every new, edited or deleted message after the tree took it (gateway thread, no lock held; d is only
 // valid during the call). mention: a new message that counts as a mention (we are mentioned, or a DM).

@@ -22,6 +22,7 @@ void voice_leave(void);
 // End the call now; the controller worker retains and releases console mute ownership.
 // No console IPC or transaction-lock wait: safe before capture/controller teardown.
 void voice_leave_deferred(void);
+void voice_account_reset(void); // after leaving the previous account
 void voice_mute_start(void); // once at initialization, independent of the gateway
 void voice_mute_shutdown(void); // after capture/controller teardown; wait until owned mutes release
 void voice_console_unmuted(int32_t user); // controller lock held; cancel obsolete releases
