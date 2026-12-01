@@ -6,6 +6,8 @@ struct RelayWorker {
     bool started=false;
     int fd=-1,out=-1,in=-1;
     unsigned wanted=0;
+    std::uint32_t mic_generation=0;
+    bool mic_ack_pending=false;
     bool unavailable=false;
     voice_relay_parser parser{};
     RelayAudio audio;
@@ -38,14 +40,38 @@ struct RelayWorker {
     }
     unsigned status()const{return (out>=0?1:0)|(in>=0?2:0)|(unavailable?4:0);}
     bool report(){return send_frame('S',status(),nullptr,0);}
-    void close_audio(){
-        if(in>=0){note("RELAY AudioIn close rc=0x%x",unsigned(fn<Close>(AudioInClose)(in)));in=-1;if(fd>=0)(void)report();}
+    void close_mic(){
+        if(in<0)return;
+        int rc=0;
+        for(unsigned attempt=0;attempt<3;attempt++){
+            rc=fn<Close>(AudioInClose)(in);
+            if(rc>=0)break;
+            if(attempt<2)usleep(5000);
+        }
+        if(rc<0)note("RELAY AudioIn close failed after 3 attempts rc=0x%x; treating as closed",unsigned(rc));
+        else note("RELAY AudioIn close rc=0x%x",unsigned(rc));
+        in=-1;
+    }
+    bool close_audio(){
+        if(in>=0){close_mic();if(fd>=0)(void)report();}
         if(out>=0){note("RELAY AudioOut close rc=0x%x",unsigned(fn<Close>(AudioOutClose)(out)));out=-1;if(fd>=0)(void)report();}
-        audio.clear();
+        audio.clear();return true;
+    }
+    void reset_link(){
+        wanted=0;unavailable=false;tx_len=0;parser={};
+        mic_ack_pending=false;mic_generation=0;
     }
     bool update_audio(){
         if(!(wanted&1)&&out>=0){note("RELAY AudioOut close rc=0x%x",unsigned(fn<Close>(AudioOutClose)(out)));out=-1;audio.clear();if(!report())return false;}
-        if(!(wanted&2)&&in>=0){note("RELAY AudioIn close rc=0x%x",unsigned(fn<Close>(AudioInClose)(in)));in=-1;if(!report())return false;}
+        if(!(wanted&2)&&in>=0){
+            close_mic();if(!report())return false;
+        }
+        if(!(wanted&2)&&in<0&&mic_ack_pending){
+            std::uint8_t generation[4];
+            for(unsigned i=0;i<4;i++)generation[i]=std::uint8_t(mic_generation>>(8*i));
+            if(!send_frame('A',0,generation,4))return false;
+            mic_ack_pending=false;
+        }
         if((wanted&1)&&out<0){
             int rc=fn<int(*)()>(AudioOutInit)();note("RELAY AudioOut init rc=0x%x",unsigned(rc));
             // PERSONAL may reach the DualSense speaker without a jack headset (issue #6).
@@ -67,7 +93,10 @@ struct RelayWorker {
     static int frame(void* context,std::uint8_t type,std::uint8_t flags,const std::uint8_t* data,unsigned n){
         auto& r=*static_cast<RelayWorker*>(context);
         if(type=='C'){
-            if(n)return 0;
+            if(n!=4)return 0;
+            r.mic_generation=std::uint32_t(data[0])|(std::uint32_t(data[1])<<8)|
+                             (std::uint32_t(data[2])<<16)|(std::uint32_t(data[3])<<24);
+            r.mic_ack_pending=!(flags&2);
             r.wanted=flags&3;note("RELAY C play=%u mic=%u",flags&1,(flags>>1)&1);
             if(!(r.wanted&1))r.audio.clear();
         }else if(type=='P'){
@@ -87,6 +116,7 @@ struct RelayWorker {
         return true;
     }
     bool connect_core(){
+        reset_link(); // No previous connection's ACK or generation can escape.
         char key[64];FILE* f=std::fopen("/user/data/homebrew/PPSA99072/control.key","rb");
         if(!f)return false;
         bool ok=std::fread(key,1,sizeof key,f)==sizeof key;std::fclose(f);if(!ok)return false;
@@ -134,9 +164,10 @@ struct RelayWorker {
                     if(!primed&&audio.primed)++primes;
                     int rc=fn<Output>(AudioOutOutput)(out,playback);++grains;
                     if(rc<0){note("RELAY AudioOut output rc=0x%x",unsigned(rc));ok=false;}}
-                if(in>=0){int rc=fn<Input>(AudioInInput)(in,mic);
+                if(in>=0&&(wanted&2)){int rc=fn<Input>(AudioInInput)(in,mic);
                     if(rc<0){++mic_errors;unavailable=true;note("RELAY AudioIn read rc=0x%x",unsigned(rc));
-                        note("RELAY AudioIn close rc=0x%x",unsigned(fn<Close>(AudioInClose)(in)));in=-1;ok=report()&&ok;}
+                        close_mic();
+                        wanted&=~2u;ok=report()&&ok;}
                     else{++mic_grains;ok=send_frame('M',0,mic,sizeof mic)&&ok;}}
                 if(out<0&&in<0){pollfd p{fd,short(POLLIN|(tx_len?POLLOUT:0)),0};if(fn<Poll>(RelayPoll)(&p,1,20)<0&&error()!=EINTR)ok=false;}
             }
@@ -147,10 +178,11 @@ struct RelayWorker {
                 hook_diag::report(note); // relay thread only; hooks never log diagnostics
                 grains=underruns=primes=mic_grains=mic_errors=0;last_log=now_ms();
             }
-            if(!ok){close_audio();close(fd);fd=-1;wanted=0;unavailable=false;tx_len=0;parser={};note("RELAY disconnected");
+            if(!ok){close_audio();close(fd);fd=-1;reset_link();note("RELAY disconnected");
                 for(unsigned i=0;i<50&&!stop.load();i++)usleep(20000);}
         }
-        close_audio();if(fd>=0)close(fd);fd=-1;done.store(true,std::memory_order_release);
+        close_audio();
+        if(fd>=0)close(fd);fd=-1;done.store(true,std::memory_order_release);
     }
     static void* entry(void* context){static_cast<RelayWorker*>(context)->run();return nullptr;}
     void start(){

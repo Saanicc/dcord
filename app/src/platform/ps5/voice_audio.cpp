@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "platform/ps5/voice_audio.hpp"
+#include "../../../../src/voice_relay.h"
+#include "../../../../src/mic_owner.h"
 
 #include "platform/ps5/sce_module.hpp"
 #include "platform/ps5/system.hpp"
@@ -87,7 +89,9 @@ int connect_core(std::uint16_t port)
     if (fd < 0)
         return -1;
     sockaddr_in to{};
+#ifdef __FreeBSD__
     to.sin_len = sizeof to;
+#endif
     to.sin_family = AF_INET;
     to.sin_port = htons(port);
     to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -101,7 +105,8 @@ int connect_core(std::uint16_t port)
     }
     // The key first (src/core_key.h), while the socket still blocks: 64 bytes on loopback.
     const std::string key = core_key();
-    if (key.empty() || send(fd, key.data(), key.size(), 0) != static_cast<ssize_t>(key.size()))
+    const std::string hello = "@" + key; // Opt in to framed C/P/M/A/L on existing 9042.
+    if (key.empty() || send(fd, hello.data(), hello.size(), 0) != static_cast<ssize_t>(hello.size()))
     {
         close(fd);
         return -1;
@@ -116,6 +121,22 @@ int connect_core(std::uint16_t port)
 void sleep_ms(std::uint32_t ms)
 {
     sys::sleep_us(ms * 1000);
+}
+
+// Invalid/revoked OS handles can fail every close. Bound retries so handoff
+// and stop/join finish; after exhaustion log and retire the handle locally.
+void close_mic(int &handle)
+{
+    if (handle < 0) return;
+    int rc = 0;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        rc = mic_api().close(handle);
+        if (rc >= 0) break;
+        if (attempt < 2) sleep_ms(5);
+    }
+    if (rc < 0) sys::log("[HUI] voice mic close failed after 3 attempts rc=0x%08x; treating as closed",
+                         static_cast<unsigned>(rc));
+    handle = -1;
 }
 
 } // namespace
@@ -134,6 +155,9 @@ void VoiceAudio::start(int user)
     user_ = user;
     std::signal(SIGPIPE, SIG_IGN); // a core that closes mid-write is an error, not a crash
     stop_.store(false);
+    mic_command_.store(256);
+    mic_closed_.store(256);
+    mic_finished_.store(false);
     if (pthread_create(&mic_thread_, nullptr, &VoiceAudio::mic_main, this) != 0)
     {
         sys::log("[HUI] voice mic thread creation failed");
@@ -179,16 +203,17 @@ void VoiceAudio::mic_run()
     std::int16_t grain[kGrainFrames];
     while (!stop_.load(std::memory_order_relaxed))
     {
-        if (!want_mic_.load(std::memory_order_relaxed))
+        const auto command = mic_command_.load(std::memory_order_acquire);
+        if (!(command & 2) || !want_mic_.load(std::memory_order_relaxed))
         {
             if (handle >= 0)
             {
-                mic_api().close(handle);
-                handle = -1;
+                close_mic(handle);
                 sys::log("[HUI] voice mic closed");
             }
+            mic_closed_.store(command, std::memory_order_release);
             level_.store(0.0f, std::memory_order_relaxed);
-            sleep_ms(20);
+            sleep_ms(5);
             continue;
         }
         if (handle < 0)
@@ -218,8 +243,7 @@ void VoiceAudio::mic_run()
         if (rc < 0)
         {
             sys::log("[HUI] voice mic read failed rc=0x%08x", static_cast<unsigned>(rc));
-            mic_api().close(handle);
-            handle = -1;
+            close_mic(handle);
             retry_at = sys::monotonic_us() + 1000000;
             continue;
         }
@@ -230,8 +254,48 @@ void VoiceAudio::mic_run()
         level_.store(std::fmin(1.0f, rms / kLevelFullScale), std::memory_order_relaxed);
         mic_ring_.push(grain, kGrainFrames);
     }
-    if (handle >= 0)
-        mic_api().close(handle);
+    close_mic(handle);
+    mic_finished_.store(true, std::memory_order_release);
+}
+
+float VoiceAudio::mic_level() const
+{
+    if (stop_.load(std::memory_order_relaxed) || !want_link_.load(std::memory_order_relaxed) ||
+        !want_mic_.load(std::memory_order_relaxed))
+        return 0.0f;
+    const auto at = core_level_at_.load(std::memory_order_acquire);
+    const auto now = sys::monotonic_us();
+    const float remote = at && now >= at && now - at < 500000
+                             ? core_level_.load(std::memory_order_relaxed) : 0.0f;
+    const float local = (mic_command_.load(std::memory_order_acquire) & 2)
+                            ? level_.load(std::memory_order_relaxed) : 0.0f;
+    return std::fmax(remote, local);
+}
+
+int VoiceAudio::link_frame(std::uint8_t type, std::uint8_t flags, const std::uint8_t *data,
+                          unsigned n, std::size_t &played)
+{
+    if (type == 'C') {
+        if (n != 4) return 0;
+        mic_command_.store((std::uint64_t(mic_owner_unpack(data)) << 32) | (flags & 2),
+                           std::memory_order_release);
+    } else if (type == 'L') {
+        if (n != 2) return 0;
+        if (want_link_.load(std::memory_order_relaxed) && want_mic_.load(std::memory_order_relaxed)) {
+            core_level_.store((data[0] | unsigned(data[1]) << 8) / 65535.0f,
+                              std::memory_order_relaxed);
+            core_level_at_.store(sys::monotonic_us(), std::memory_order_release);
+        }
+    } else if (type == 'P') {
+        if (n & 3) return 0;
+        if (want_playback_.load(std::memory_order_relaxed)) {
+            float stereo[VOICE_RELAY_MAX / 2];
+            for (unsigned i = 0; i < n / 2; ++i)
+                stereo[i] = static_cast<std::int16_t>(data[2*i] | data[2*i+1] << 8) / 32768.0f;
+            played += playback_.write(stereo, n / 4);
+        }
+    }
+    return 1;
 }
 
 void VoiceAudio::link_run()
@@ -239,11 +303,18 @@ void VoiceAudio::link_run()
     int fd = -1;
     std::int64_t retry_at = 0;
     std::vector<std::uint8_t> out;     // mic bytes waiting for the socket (even length kept)
-    std::vector<std::uint8_t> in_left; // received bytes not yet a whole stereo frame
+    voice_relay_parser parser{};
+    std::size_t st_played = 0;
+    struct FrameContext { VoiceAudio *self; std::size_t *played; } context{this, &st_played};
+    const auto frame = +[](void *opaque, std::uint8_t type, std::uint8_t flags,
+                           const std::uint8_t *data, unsigned n) -> int {
+        auto &ctx = *static_cast<FrameContext *>(opaque);
+        return ctx.self->link_frame(type, flags, data, n, *ctx.played);
+    };
     std::int16_t mic[1024];
     std::uint8_t buf[4096];
     // A stats line every 5 s while linked: where audio stops, at a glance.
-    std::size_t st_recv = 0, st_played = 0, st_sent = 0;
+    std::size_t st_recv = 0, st_sent = 0;
     std::int64_t st_at = sys::monotonic_us();
     const auto stats = [&]
     {
@@ -257,13 +328,25 @@ void VoiceAudio::link_run()
         st_recv = st_played = st_sent = 0;
         st_at = now;
     };
+    std::uint64_t acknowledged = UINT64_MAX;
+    std::uint32_t disconnect_serial = 1;
     const auto drop = [&]
     {
+        core_level_at_.store(0, std::memory_order_release);
+        // Close-before-socket-close: link loss never leaves capture running.
+        // Unique local command: an earlier closed state must not satisfy this
+        // barrier while a mic thread is still opening from an older grant.
+        const std::uint64_t revoke = mic_owner_local_command(++disconnect_serial);
+        mic_command_.store(revoke, std::memory_order_release);
+        while (!mic_finished_.load(std::memory_order_acquire) &&
+               mic_closed_.load(std::memory_order_acquire) != revoke)
+            sleep_ms(1);
+        acknowledged = UINT64_MAX;
         if (fd >= 0)
             close(fd);
         fd = -1;
         out.clear();
-        in_left.clear();
+        parser = {};
     };
     while (!stop_.load(std::memory_order_relaxed))
     {
@@ -308,17 +391,26 @@ void VoiceAudio::link_run()
             continue;
         }
 
+        const auto command = mic_command_.load(std::memory_order_acquire);
+        if (!(command & 2) && mic_owner_is_core_command(command) && command != acknowledged &&
+            mic_closed_.load(std::memory_order_acquire) == command) {
+            const auto at = out.size(); out.resize(at + 8);
+            voice_relay_header(out.data() + at, 'A', 0, 4);
+            mic_owner_pack(out.data() + at + 4, std::uint32_t(command >> 32));
+            acknowledged = command;
+        }
+
         // Mic: whatever the ring holds, after what is already waiting.
         for (std::size_t n; (n = mic_ring_.pop(mic, 1024)) > 0;)
         {
+            if (!(command & 2)) continue;
             const std::size_t at = out.size();
-            out.resize(at + n * 2);
-            std::memcpy(out.data() + at, mic, n * 2);
+            out.resize(at + 4 + n * 2);
+            voice_relay_header(out.data() + at, 'M', 0, unsigned(n * 2));
+            std::memcpy(out.data() + at + 4, mic, n * 2);
         }
-        if (out.size() > kPendingMax) // the socket fell behind: the oldest goes
-            out.erase(out.begin(),
-                      out.begin() + static_cast<std::ptrdiff_t>((out.size() - kPendingMax + 1) &
-                                                                ~std::size_t{1}));
+        // Never truncate a partially sent frame. Reconnect if buffering overruns.
+        if (out.size() > kPendingMax) { drop(); continue; }
         if (!out.empty())
         {
             // MSG_DONTWAIT on every call: O_NONBLOCK from fcntl did not take on the console,
@@ -352,23 +444,11 @@ void VoiceAudio::link_run()
                 }
                 if (got < 0)
                     break;
-                in_left.insert(in_left.end(), buf, buf + got);
+                if (!voice_relay_feed(&parser, buf, std::size_t(got), frame, &context)) {
+                    closed = true; break;
+                }
                 st_recv += static_cast<std::size_t>(got);
             }
-            const std::size_t frames = in_left.size() / 4;
-            if (frames > 0 && want_playback_.load(std::memory_order_relaxed))
-            {
-                std::vector<float> stereo(frames * 2);
-                for (std::size_t i = 0; i < frames * 2; ++i)
-                {
-                    const std::int16_t s =
-                        static_cast<std::int16_t>(in_left[i * 2] | (in_left[i * 2 + 1] << 8));
-                    stereo[i] = s / 32768.0f;
-                }
-                st_played += playback_.write(stereo.data(), frames);
-            }
-            in_left.erase(in_left.begin(),
-                          in_left.begin() + static_cast<std::ptrdiff_t>(frames * 4));
             if (closed)
             {
                 sys::log("[HUI] voice link closed by the core, retrying");

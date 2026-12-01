@@ -533,8 +533,10 @@ int main()
                 }
             }
             client.take(snapshot);
-            // The mic is open while connected and neither muted nor deafened (deafen mutes too,
-            // as in Discord); playback while not deafened.
+            // Call intent only: VoiceAudio also requires the core's exclusive mic grant.
+            // The persistent ShellUI relay owns capture while connected, even with its
+            // panel hidden; this app captures only when the relay is unavailable.
+            // Playback remains enabled while not deafened.
             const bool linked = snapshot.voice.state == discord::VoiceState::connected;
             const bool hearing = !snapshot.voice.deafened;
             voice_audio.set_wanted(linked, linked && hearing && !snapshot.voice.muted && !snapshot.voice.system_mute, linked && hearing);
