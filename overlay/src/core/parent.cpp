@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "protocol.hpp"
 #include "log_rotation.hpp"
+#include "legacy_locks.hpp"
 #include "stable_shellui_injector.hpp"
 #include <ps5/kernel.h>
 #include <ps5/nid.h>
@@ -224,13 +225,9 @@ int main(){
 #if OVERLAY_MODE!=4
     // Old workers use different runtime files and locks. Never run two engines at once;
     // leave their files untouched. Restart mode may reload ShellUI to retire the old worker.
-    const char* old_locks[]={"/data/discord-overlay-poc/parent.lock","/data/discord-overlay-poc/worker.lock"};
-    for(const char* old_lock:old_locks){
-        int old=open(old_lock,O_RDWR);
-        if(old<0){if(errno==ENOENT)continue;note("REFUSED: cannot check legacy overlay lock");return 1;}
-        bool busy=flock(old,LOCK_EX|LOCK_NB)!=0;close(old);
-        if(busy){note("REFUSED: legacy overlay still running; reload the home screen or reboot");return 1;}
-    }
+    const auto legacy=probe_legacy_locks();
+    if(legacy==LegacyLocks::unavailable){note("REFUSED: cannot check legacy overlay lock");return 1;}
+    if(legacy==LegacyLocks::busy){note("REFUSED: legacy overlay still running; reload the home screen or reboot");return 1;}
 #endif
     std::signal(SIGTERM,stop);std::signal(SIGINT,stop);
 #if OVERLAY_MODE==5

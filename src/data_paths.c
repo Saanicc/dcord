@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "data_paths.h"
+#include "data_path_errors.h"
 #include "log.h"
 
 #include <ctype.h>
@@ -26,13 +27,13 @@ static int cleanup_tree(int parent, const char *name, const char *where, int gua
 // PS5 /data reports EPERM for some absent names as well as ENOENT.
 static int path_absent(void)
 {
-    return errno == ENOENT || errno == EPERM;
+    return data_path_absent_error(errno);
 }
 
 // Only for existence probes of names known to report EINVAL when missing on PS5.
 static int path_lookup_absent(void)
 {
-    return path_absent() || errno == EINVAL;
+    return data_path_lookup_absent_error(errno);
 }
 
 static int rollback_error(const char *call, const char *path)

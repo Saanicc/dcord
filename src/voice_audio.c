@@ -22,6 +22,7 @@
 #include "pcm_stream.h"
 #include "pcm_clients.h"
 #include "voice_relay.h"
+#include "mic_owner.h"
 #include "overlay.h"
 #include "controller_voice.h"
 #include "notify.h"
@@ -267,6 +268,15 @@ static pcm_clients audio_clients = PCM_CLIENTS_INIT;
 static pcm_client relay_client = PCM_CLIENT_INIT;
 static voice_relay_parser relay_parser, relay_sent_parser;
 static unsigned relay_status_flags;
+static mic_owner console_mic;
+static int app_control = -1;
+static uint32_t relay_generation;
+static int app_framed;
+static voice_relay_parser app_parser, app_sent_parser;
+static uint8_t app_tx[32768];
+static size_t app_tx_len;
+static uint32_t app_generation;
+static int64_t app_level_next_ms;
 static int relay_control = -1, relay_discarding;
 static uint8_t relay_tx[32768];
 static size_t relay_tx_len;
@@ -309,7 +319,6 @@ static int dave_version, dave_ready, dave_dirty;
 static DAVEEncryptorHandle encryptor;
 static int mute = 1, deaf = 0, system_mute;
 static int mic_wanted;
-static int64_t app_mic_ms, mic_wanted_ms;
 static peer peers[MAX_PEERS];
 
 // our stream: counters never reset, so a key is never reused with a nonce
@@ -512,27 +521,17 @@ static void mic_state_reset(void);
 static void mic_wanted_update(void)
 {
     int wanted = attached && !mute && !system_mute && !deaf;
-    if (wanted && !mic_wanted) mic_wanted_ms = now_ms();
     mic_wanted = wanted;
-}
-
-static int app_mic_live(void)
-{
-    int64_t now = now_ms();
-    return audio_clients.app.fd >= 0 &&
-           ((app_mic_ms && now - app_mic_ms < 500) ||
-            (mic_wanted && now - mic_wanted_ms < 1000));
 }
 
 static void client_discard(pcm_client *socket)
 {
-    if (pcm_clients_discard(socket) && socket == &audio_clients.app)
-        app_mic_ms = now_ms();
+    pcm_clients_discard(socket);
 }
 
 static pcm_client *route_client_dir(int owner, int input)
 {
-    return owner == ROUTE_APP ? (relay_client.fd >= 0 && (!input || (!app_mic_live() && !(relay_status_flags & 4)))
+    return owner == ROUTE_APP ? (relay_client.fd >= 0 && (!input || !(relay_status_flags & 4))
                                 ? &relay_client : &audio_clients.app)
            : owner == ROUTE_CONTROLLER ? &audio_clients.controller : NULL;
 }
@@ -553,6 +552,8 @@ static void relay_pick_finish(int ok, const char *reason)
 
 static void relay_drop(void)
 {
+    // No ACK/EOF path remains after any core-side disconnect.
+    mic_owner_gone(&console_mic, MIC_RELAY);
     if (relay_client.fd >= 0) {
         close(relay_client.fd);
         LOG("voice relay: disconnected");
@@ -569,8 +570,11 @@ static void relay_drop(void)
 static int relay_queue(uint8_t type, uint8_t flags, const void *payload, unsigned n)
 {
     if (relay_client.fd < 0) return 0;
-    // Never drop a partially sent frame: reconnect if the bounded wire queue fills.
-    if (n > VOICE_RELAY_MAX || n + 4 > sizeof relay_tx - relay_tx_len) { relay_drop(); return 0; }
+    if (n > VOICE_RELAY_MAX) { relay_drop(); return 0; }
+    if (n + 4 > sizeof relay_tx - relay_tx_len)
+        relay_tx_len = voice_relay_prune_playback(relay_tx, relay_tx_len, &relay_sent_parser);
+    // A suspended peer must retain its socket for controls and eventual EOF.
+    if (n + 4 > sizeof relay_tx - relay_tx_len) return 0;
     voice_relay_header(relay_tx + relay_tx_len, type, flags, n);
     if (n) memcpy(relay_tx + relay_tx_len + 4, payload, n);
     relay_tx_len += n + 4;
@@ -591,7 +595,9 @@ static void relay_flush(void)
         ssize_t n = send(relay_client.fd, relay_tx, relay_tx_len, RELAY_SEND_FLAGS);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-        if (n <= 0) { relay_drop(); return; }
+        if (n <= 0) {
+            relay_drop(); return;
+        }
         voice_relay_feed(&relay_sent_parser, relay_tx, (size_t)n, relay_sent, NULL);
         memmove(relay_tx, relay_tx + n, relay_tx_len - (size_t)n);
         relay_tx_len -= (size_t)n;
@@ -614,12 +620,24 @@ static void relay_output_reset(void)
     relay_control = -1;
 }
 
+static void console_mic_select(void)
+{
+    unsigned target = mic_owner_pick(mic_wanted && input_owner == ROUTE_APP,
+                                    audio_clients.app.fd >= 0 && app_framed,
+                                    relay_client.fd >= 0 && !(relay_status_flags & 4));
+    mic_owner_select(&console_mic, target);
+}
+
 static void relay_controls(void)
 {
+    console_mic_select();
     if (relay_client.fd < 0) return;
     int flags = (attached && !deaf && output_owner == ROUTE_APP && output_fd == relay_client.fd ? 1 : 0)
-              | (attached && !mute && !system_mute && !deaf && input_owner == ROUTE_APP && input_fd == relay_client.fd ? 2 : 0);
-    if (relay_control != flags && relay_queue('C', (uint8_t)flags, NULL, 0)) {
+              | (attached && !mute && !system_mute && !deaf && input_owner == ROUTE_APP && input_fd == relay_client.fd && mic_owner_granted(&console_mic, MIC_RELAY) ? 2 : 0);
+    uint8_t generation[4]; mic_owner_pack(generation, console_mic.generation);
+    if ((relay_control != flags || relay_generation != console_mic.generation) &&
+        relay_queue('C', (uint8_t)flags, generation, sizeof generation)) {
+        relay_generation = console_mic.generation;
         relay_control = flags;
     }
 }
@@ -627,14 +645,17 @@ static void relay_controls(void)
 static int relay_frame(void *context, uint8_t type, uint8_t flags, const uint8_t *data, unsigned n)
 {
     (void)context;
-    if (type == 'S') {
+    if (type == 'A') {
+        if (n != 4) return 0;
+        mic_owner_closed(&console_mic, MIC_RELAY, mic_owner_unpack(data));
+    } else if (type == 'S') {
         if (n) return 0;
         relay_status_flags = flags;
         LOG("voice relay: S out=%d in=%d mic_unavailable=%d", flags & 1, !!(flags & 2), !!(flags & 4));
     } else if (type == 'M') {
         if (n & 1) return 0;
         relay_mic_bytes += n;
-        if (!relay_discarding && input_owner == ROUTE_APP && input_fd == relay_client.fd) {
+        if (!relay_discarding && mic_owner_granted(&console_mic, MIC_RELAY) && input_owner == ROUTE_APP && input_fd == relay_client.fd) {
             mic_push(data, n);
             st_mic_bytes += n;
         }
@@ -651,7 +672,9 @@ static void relay_read(void)
             if (!voice_relay_feed(&relay_parser, bytes, (size_t)n, relay_frame, NULL)) { relay_drop(); break; }
         } else if (n < 0 && errno == EINTR) continue;
         else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        else { relay_drop(); break; }
+        else {
+            relay_drop(); break;
+        }
         if (i == 15 && relay_discarding) relay_drop();
     }
 }
@@ -722,6 +745,7 @@ static void external_buffers_reset(void)
     memset(out_buf, 0, out_len);
     memset(&ext_out, 0, sizeof ext_out);
     relay_output_reset();
+    app_tx_len = voice_relay_prune_playback(app_tx, app_tx_len, &app_sent_parser);
     controller_volume = (headset_volume){0};
 }
 
@@ -733,8 +757,12 @@ static void client_flags(void)
 
 static void client_drop_role(int usb)
 {
+    if (!usb) mic_owner_gone(&console_mic, MIC_APP);
     pcm_clients_drop(&audio_clients, usb);
-    if (!usb) app_mic_ms = 0;
+    if (!usb) {
+        app_control = -1; app_framed = 0; app_level_next_ms = 0;
+        app_parser = app_sent_parser = (voice_relay_parser){0}; app_tx_len = 0;
+    }
     client_flags();
     external_select();
 }
@@ -747,7 +775,7 @@ static void client_drop(void)
 // A new connection first sends the core key (core_key.h); until then it is only a
 // candidate, and the app on the link keeps it. One candidate at a time, 2 s to show it.
 static int pending_fd = -1, pending_usb;
-static char pending_key[CORE_KEY_LEN];
+static char pending_key[CORE_KEY_LEN + 1];
 static size_t pending_len;
 static int64_t pending_ms;
 
@@ -763,21 +791,24 @@ static void check_pending(void)
 {
     if (pending_fd < 0)
         return;
-    ssize_t r = recv(pending_fd, pending_key + pending_len, sizeof pending_key - pending_len, MSG_DONTWAIT);
+    size_t wanted = CORE_KEY_LEN + (pending_len && !pending_usb && pending_key[0] == '@');
+    ssize_t r = recv(pending_fd, pending_key + pending_len, wanted - pending_len, MSG_DONTWAIT);
     if (r > 0)
         pending_len += (size_t)r;
     else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
         pending_drop();
         return;
     }
-    if (pending_len < sizeof pending_key) {
+    int framed = !pending_usb && pending_len && pending_key[0] == '@';
+    wanted = CORE_KEY_LEN + framed;
+    if (pending_len < wanted) {
         if (now_ms() - pending_ms > 2000) {
             LOG("voice audio: refused a connection that sent no key");
             pending_drop();
         }
         return;
     }
-    if (!core_key_ok(pending_key, pending_len)) {
+    if (!core_key_ok(pending_key + framed, pending_len - framed)) {
         LOG("voice audio: refused a connection with the wrong key");
         pending_drop();
         return;
@@ -817,13 +848,21 @@ static void check_pending(void)
             return;
         }
     }
+    // Replacing a mic-owning socket would discard its only close-ACK path.
+    if (!pending_usb && audio_clients.app.fd >= 0 &&
+        (console_mic.owner == MIC_APP || console_mic.waiting == MIC_APP)) {
+        pending_drop(); return;
+    }
     int one = 1;
     setsockopt(pending_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (pcm_clients_take(&audio_clients, pending_fd, pending_usb) < 0) {
         pending_drop();
         return;
     }
-    if (!pending_usb) app_mic_ms = 0;
+    if (!pending_usb) {
+        app_control = -1; app_framed = framed; app_level_next_ms = 0;
+        app_parser = app_sent_parser = (voice_relay_parser){0}; app_tx_len = 0;
+    }
     client_flags();
     external_select();
     pending_fd = -1;
@@ -861,12 +900,77 @@ static void accept_client(void)
     }
 }
 
+static int app_frame(void *context, uint8_t type, uint8_t flags, const uint8_t *data, unsigned n)
+{
+    (void)context; (void)flags;
+    if (type == 'A') {
+        if (n != 4) return 0;
+        mic_owner_closed(&console_mic, MIC_APP, mic_owner_unpack(data));
+    } else if (type == 'M') {
+        if (n & 1) return 0;
+        if (mic_owner_granted(&console_mic, MIC_APP) && input_owner == ROUTE_APP &&
+            input_fd == audio_clients.app.fd) {
+            mic_push(data, n);
+            st_mic_bytes += n;
+        }
+    }
+    return 1;
+}
+
+static int app_sent(void *context, uint8_t type, uint8_t flags, const uint8_t *data, unsigned n)
+{
+    (void)context; (void)type; (void)flags; (void)data; (void)n;
+    return 1;
+}
+
+static void app_flush(void)
+{
+    while (audio_clients.app.fd >= 0 && app_tx_len) {
+        ssize_t n = send(audio_clients.app.fd, app_tx, app_tx_len, RELAY_SEND_FLAGS);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (n <= 0) {
+            client_drop_role(0); return;
+        }
+        voice_relay_feed(&app_sent_parser, app_tx, (size_t)n, app_sent, NULL);
+        memmove(app_tx, app_tx + n, app_tx_len - (size_t)n);
+        app_tx_len -= (size_t)n;
+    }
+}
+
+static int app_queue(uint8_t type, uint8_t flags, const void *data, unsigned n)
+{
+    if (audio_clients.app.fd < 0) return 0;
+    if (n > VOICE_RELAY_MAX) { client_drop_role(0); return 0; }
+    if (n + 4 > sizeof app_tx - app_tx_len)
+        app_tx_len = voice_relay_prune_playback(app_tx, app_tx_len, &app_sent_parser);
+    if (n + 4 > sizeof app_tx - app_tx_len) return 0;
+    voice_relay_header(app_tx + app_tx_len, type, flags, n);
+    if (n) memcpy(app_tx + app_tx_len + 4, data, n);
+    app_tx_len += n + 4;
+    return 1;
+}
+
+static void app_controls(void)
+{
+    console_mic_select();
+    if (!app_framed) return;
+    int flags = mic_owner_granted(&console_mic, MIC_APP) ? 2 : 0;
+    uint8_t generation[4]; mic_owner_pack(generation, console_mic.generation);
+    if ((app_control != flags || app_generation != console_mic.generation) &&
+        app_queue('C', (uint8_t)flags, generation, sizeof generation)) {
+        app_control = flags;
+        app_generation = console_mic.generation;
+    }
+    app_flush();
+}
+
 static void read_mic(void)
 {
     uint8_t buf[4096];
     for (int usb = 0; usb < 2; ++usb) {
         pcm_client *socket = pcm_clients_socket(&audio_clients, usb);
-        if (socket != route_client_dir(input_owner, 1)) {
+        if ((usb || !app_framed) && socket != route_client_dir(input_owner, 1)) {
             socket->mic_stale = 1;
             client_discard(socket);
             client_flags();
@@ -876,7 +980,11 @@ static void read_mic(void)
         for (int i = 0; i < 8 && socket->fd >= 0; ++i) {
             ssize_t r = recv(socket->fd, buf, sizeof buf, MSG_DONTWAIT);
             if (r > 0) {
-                if (!usb) app_mic_ms = now_ms();
+                if (!usb && app_framed) {
+                    if (!voice_relay_feed(&app_parser, buf, (size_t)r, app_frame, NULL)) client_drop_role(0);
+                    continue;
+                }
+                if (!usb && socket != route_client_dir(input_owner, 1)) continue;
                 socket->mic_phase ^= (unsigned)(r & 1);
                 size_t skip = mic_skip ? 1u : 0u;
                 mic_skip = 0;
@@ -900,11 +1008,21 @@ static void out_flush(void)
     if (socket == &relay_client) {
         while (out_len) {
             unsigned n = out_len > VOICE_RELAY_MAX ? VOICE_RELAY_MAX : (unsigned)out_len;
-            if (!relay_queue('P', 0, out_buf, n)) break;
+            if (!relay_queue('P', 0, out_buf, n)) { out_len = 0; break; }
             st_out_bytes += n;
             memmove(out_buf, out_buf + n, out_len - n); out_len -= n;
         }
         relay_flush();
+        return;
+    }
+    if (socket == &audio_clients.app && app_framed) {
+        while (out_len) {
+            unsigned n = out_len > VOICE_RELAY_MAX ? VOICE_RELAY_MAX : (unsigned)out_len;
+            if (!app_queue('P', 0, out_buf, n)) { out_len = 0; break; }
+            st_out_bytes += n;
+            memmove(out_buf, out_buf + n, out_len - n); out_len -= n;
+        }
+        app_flush();
         return;
     }
     while (socket && socket->fd >= 0 && out_len) {
@@ -1052,6 +1170,19 @@ static void mic_process(const int16_t *in, uint8_t *scratch, int captured)
         int v = raw * gain / 5;
         clipped += v > 32767 || v < -32768;
         pcm[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+    }
+    // Selected input, before gain/AGC; synthetic gap frames are not capture.
+    const int64_t level_ms = now_ms();
+    if (captured && mic_wanted && app_framed && audio_clients.app.fd >= 0 &&
+        level_ms >= app_level_next_ms) {
+        const double normalized = sqrt((double)energy / VAU_FRAME) / 6000.0;
+        const unsigned level = normalized >= 1.0 ? 65535 : (unsigned)(normalized * 65535.0);
+        const uint8_t payload[2] = {(uint8_t)level, (uint8_t)(level >> 8)};
+        if (app_queue('L', 0, payload, sizeof payload)) {
+            // Average ~15 Hz on the 20 ms engine clock, without catch-up bursts.
+            app_level_next_ms = (app_level_next_ms && level_ms - app_level_next_ms < 67)
+                                    ? app_level_next_ms + 67 : level_ms + 67;
+        }
     }
     int sp = vau_vad_frame(&vad, pcm, VAU_FRAME);
     // The VAD heard the mic as set; the call gets it at a normal speaking level. A new
@@ -1480,6 +1611,7 @@ static void tick(void)
     read_mic();
     relay_read();
     external_select();
+    app_controls();
     relay_tick();
     read_ext_mic();
     if (!attached) { // no call: the mic is not wanted
@@ -1800,7 +1932,7 @@ static void external_select(void)
             if (relay_parser.used && relay_parser.header[0] == 'M') relay_parser.header[0] = 0;
             continue; // Status or disconnect may have changed input availability.
         }
-        if (next_input && next_input->fd >= 0 && next_input->mic_stale) {
+        if (next_input && (next_input != &audio_clients.app || !app_framed) && next_input->fd >= 0 && next_input->mic_stale) {
             // Before resuming a retained socket, discard its unselected backlog.
             client_discard(next_input);
             client_flags();
@@ -1831,6 +1963,7 @@ static void external_select(void)
         client_buffers_reset();
     }
     pthread_mutex_unlock(&ext_mu);
+    console_mic_select();
 }
 
 int vau_ext_acquire(vau_ext_owner owner)

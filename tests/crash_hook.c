@@ -8,6 +8,15 @@
 #define gateway_switching lifecycle_gateway_switching
 #define chat_token lifecycle_chat_token
 #define http_request lifecycle_http_request
+// end_calls' teardown, recorded in order (R14-7).
+#define voice_leave_deferred teardown_voice_leave
+#define cv_stop teardown_cv_stop
+#define vau_usb_release teardown_vau_usb_release
+#define stream_stop teardown_stream_stop
+#define bc_stop teardown_bc_stop
+#define cv_holds_controller teardown_cv_holds_controller
+#define bc_holds_controller teardown_bc_holds_controller
+#define bc_state teardown_bc_state
 #include "../src/main.c"
 #undef main
 #undef usb_headset_rescue
@@ -18,8 +27,48 @@
 #undef gateway_switching
 #undef chat_token
 #undef http_request
+#undef voice_leave_deferred
+#undef cv_stop
+#undef vau_usb_release
+#undef stream_stop
+#undef bc_stop
+#undef cv_holds_controller
+#undef bc_holds_controller
+#undef bc_state
 #include <assert.h>
 #include <sys/wait.h>
+
+static char teardown[64];
+static int cv_holding;
+static void teardown_note(char c)
+{
+    size_t n = strlen(teardown);
+    if (n + 1 < sizeof teardown)
+        teardown[n] = c;
+}
+void teardown_voice_leave(void) { teardown_note('L'); }
+void teardown_cv_stop(void) { teardown_note('c'); }
+void teardown_vau_usb_release(void) { teardown_note('u'); }
+void teardown_stream_stop(void) { teardown_note('s'); }
+void teardown_bc_stop(void) { teardown_note('b'); }
+int teardown_cv_holds_controller(void)
+{
+    teardown_note('w');
+    return cv_holding > 0 ? cv_holding-- : 0;
+}
+int teardown_bc_holds_controller(void) { return 0; }
+const char *teardown_bc_state(void) { return "off"; }
+
+// The call ends before capture teardown and the controller handback wait: the app is gone,
+// so the call must not stay up, silent, holding the console mic mute meanwhile.
+static void end_calls_order_case(void)
+{
+    teardown[0] = 0;
+    cv_holding = 1; // one handback poll still waits
+    end_calls();
+    assert(!strncmp(teardown, "Lcusbww", 7)); // leave, stops, then the handback wait
+    assert(strchr(teardown, 'L') == strrchr(teardown, 'L'));
+}
 
 static int marker;
 void crash_usb_rescue(void) { if (write(marker, "U", 1) != 1) _exit(3); }
@@ -87,6 +136,7 @@ static void user_lifecycle_cases(void)
 int main(void)
 {
     user_lifecycle_cases();
+    end_calls_order_case();
     int pipefd[2];
     assert(pipe(pipefd) == 0);
     pid_t child = fork();

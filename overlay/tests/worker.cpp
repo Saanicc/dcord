@@ -293,15 +293,16 @@ static void relay_lifecycle(){
     auto set=[](Function index,auto value){request.functions[index]=reinterpret_cast<std::uintptr_t>(value);};
     set(AudioOutInit,relay_init);set(AudioOutOpen,relay_out_open);set(AudioInOpen,relay_in_open);
     set(AudioOutClose,relay_out_close);set(AudioInClose,relay_in_close);set(UserGetForegroundUser,relay_user);set(RelaySend,relay_send);
+    const std::uint8_t generation[4] = {1,0,0,0};
     RelayWorker relay;relay.fd=123; // fake send only; no OS socket is touched
     assert(relay.update_audio()&&!relay_open_out&&!relay_open_in); // standby closes both
-    assert(RelayWorker::frame(&relay,'C',3,nullptr,0));assert(relay.update_audio());
+    assert(RelayWorker::frame(&relay,'C',3,generation,4));assert(relay.update_audio());
     assert(relay_open_out==1&&relay_open_in==1&&relay.status()==3);
     assert(relay.update_audio()&&relay_open_out==1&&relay_open_in==1); // no repeated opens
-    assert(RelayWorker::frame(&relay,'C',0,nullptr,0));assert(relay.update_audio());
+    assert(RelayWorker::frame(&relay,'C',0,generation,4));assert(relay.update_audio());
     assert(relay_close_out==1&&relay_close_in==1&&relay.status()==0);
     relay_input_result=-1;
-    assert(RelayWorker::frame(&relay,'C',2,nullptr,0));assert(relay.update_audio());
+    assert(RelayWorker::frame(&relay,'C',2,generation,4));assert(relay.update_audio());
     assert(relay.status()==4&&relay_open_in==2);
     assert(relay.update_audio()&&relay_open_in==2); // unavailable latches per connection
     assert(!RelayWorker::frame(&relay,'C',0,nullptr,1));
@@ -539,6 +540,11 @@ int main(){
         // Idle watchdog forces closure and returns focus, even if already hidden.
         request.mode=Mode::Widget; // Input mode returns before the UI/watchdog path.
         enabled=true;widgets_created=1;root_found=1;
+        // A pad timestamp newer than update's clock read is fresh input, not an unsigned wrap.
+        b.set_capture(true);oui::app::shown=true;
+        assert(capture.load()&&holding.load());
+        last_input_ms=now_ms()+60000;update_hook(nullptr);
+        assert(capture.load()&&holding.load()&&oui::app::shown);
         for(bool shown:{true,false})for(bool recording:{false,true}){
             b.set_capture(true);oui::app::shown=shown;
             b.set_recording(recording); // forced close must cancel even an active recorder

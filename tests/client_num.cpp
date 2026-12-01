@@ -1,6 +1,74 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Exercise double-to-integer clamping and apply_tree against out-of-range JSON numbers.
+// Fake only loopback/file boundaries; production poll_state and start_core run unchanged.
+#include <algorithm>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <cassert>
+#include <cerrno>
+namespace {
+constexpr int kFakeSocket = 100000;
+std::string fixture_version, fixture_core, state_body, wire_reply;
+std::vector<std::string> http_requests;
+bool elf_socket, fail_upload, refuse_http;
+int fallback_files, bundled_files, http_status = 200;
+const char *test_file_path(const char *path)
+{
+    if (!strcmp(path, "/app0/version.txt")) return fixture_version.c_str();
+    if (!strcmp(path, "/app0/assets/dcord.prev.elf")) { ++fallback_files; return fixture_core.c_str(); }
+    if (!strcmp(path, "/app0/assets/dcord.elf")) { ++bundled_files; return fixture_core.c_str(); }
+    return path;
+}
+int fake_socket(int, int, int) { return kFakeSocket; }
+int fake_connect(int fd, const sockaddr *to, socklen_t)
+{
+    assert(fd == kFakeSocket);
+    elf_socket = ntohs(reinterpret_cast<const sockaddr_in *>(to)->sin_port) == 9021;
+    if (!elf_socket && refuse_http) { errno = ECONNREFUSED; return -1; }
+    wire_reply = "HTTP/1.0 " + std::to_string(http_status) + " OK\r\n\r\n" + state_body;
+    return 0;
+}
+int fake_setsockopt(int, int, int, const void *, socklen_t) { return 0; }
+ssize_t fake_send(int fd, const void *data, size_t size, int)
+{
+    assert(fd == kFakeSocket);
+    if (elf_socket && fail_upload) { errno = EIO; return -1; }
+    if (!elf_socket) http_requests.emplace_back(static_cast<const char *>(data), size);
+    return static_cast<ssize_t>(size);
+}
+ssize_t fake_recv(int fd, void *data, size_t size, int)
+{
+    assert(fd == kFakeSocket);
+    const size_t n = std::min(size, wire_reply.size());
+    memcpy(data, wire_reply.data(), n);
+    wire_reply.erase(0, n);
+    return static_cast<ssize_t>(n);
+}
+int fake_close(int fd) { return fd == kFakeSocket ? 0 : ::close(fd); }
+} // namespace
+#define socket fake_socket
+#define connect fake_connect
+#define setsockopt fake_setsockopt
+#define send fake_send
+#define recv fake_recv
+#define close fake_close
+#define fopen(path, mode) fopen(test_file_path(path), mode)
 #include "../app/src/discord/client.cpp"
+#undef socket
+#undef connect
+#undef setsockopt
+#undef send
+#undef recv
+#undef close
+#undef fopen
+
 
 #include <atomic>
 #include <cassert>
@@ -29,6 +97,13 @@ void log(const char *, ...)
 
 namespace discord
 {
+struct ClientTestAccess
+{
+    static void poll(Client &client) { client.poll_state(); }
+    static void idle_voice(Client &client) { client.voice_known_ = true; }
+    static bool replaced(const Client &client) { return client.replaced_core_; }
+    static Connection connection(const Client &client) { return client.snapshot_.connection; }
+};
 const User *find_user(const Snapshot &snapshot, const std::string &id)
 {
     if (snapshot.me.id == id)
@@ -50,8 +125,107 @@ stbi_uc *stbi_load_from_memory(stbi_uc const *, int, int *, int *, int *, int) {
 void stbi_image_free(void *) {}
 }
 
+static void fallback_cases()
+{
+    char version_path[] = "/tmp/dcord-client-version-XXXXXX";
+    char core_path[] = "/tmp/dcord-client-core-XXXXXX";
+    int fd = mkstemp(version_path);
+    assert(fd >= 0 && write(fd, "new-version\n", 12) == 12);
+    close(fd);
+    fd = mkstemp(core_path);
+    assert(fd >= 0 && write(fd, "fake-elf", 8) == 8);
+    close(fd);
+    fixture_version = version_path;
+    fixture_core = core_path;
+    using namespace discord;
+    auto reset = [&] {
+        g_fallback = false;
+        g_fallback_sent = false;
+        g_fallback_version.clear();
+        sends = 3; // three bundled starts failed
+        g_last_start = {};
+        fail_upload = refuse_http = false;
+        http_requests.clear();
+        fallback_files = bundled_files = 0;
+        http_status = 200;
+        state_body = R"({"api_version":5,"version":"alpha.2","state":"ready"})";
+    };
+    auto quits = [&] {
+        int n = 0;
+        for (const auto &request : http_requests)
+            if (request.find("POST /api/quit ") == 0) ++n;
+        return n;
+    };
+    reset();
+    start_core();
+    assert(g_fallback_sent && !g_fallback); // upload alone is not confirmation
+    {
+        Client client;
+        http_status = 500;
+        ClientTestAccess::poll(client);
+        assert(!g_fallback && g_fallback_sent && quits() == 0);
+        http_status = 200;
+        ClientTestAccess::poll(client); // usable fallback needs no voice probe before Home
+        assert(g_fallback && !ClientTestAccess::replaced(client));
+        assert(quits() == 0 && ClientTestAccess::connection(client) == Connection::ready);
+        assert(sends == 0);
+        // A later refusal must launch the fallback again despite the reset send count.
+        refuse_http = true;
+        for (int i = 0; i < 3; ++i) {
+            g_last_start = {};
+            ClientTestAccess::poll(client);
+        }
+        assert(fallback_files == 2 && g_fallback_sent);
+        refuse_http = false;
+        ClientTestAccess::poll(client);
+        assert(quits() == 0 && ClientTestAccess::connection(client) == Connection::ready);
+        // Compatibility is mandatory even for this confirmed fallback version.
+        ClientTestAccess::idle_voice(client);
+        state_body = R"({"api_version":4,"version":"alpha.2","state":"ready"})";
+        ClientTestAccess::poll(client);
+        assert(quits() == 1 && ClientTestAccess::connection(client) != Connection::ready);
+        assert(!g_fallback); // same version string cannot retain an incompatible fallback
+        assert(ClientTestAccess::replaced(client));
+        // Replacement must try the bundled core on the very next refusal.
+        const int previous_fallback_files = fallback_files;
+        const int previous_bundled_files = bundled_files;
+        refuse_http = true;
+        g_last_start = {}; // bypass the upload throttle without waiting
+        ClientTestAccess::poll(client);
+        assert(sends == 1 && !g_fallback_sent);
+        assert(fallback_files == previous_fallback_files);
+        assert(bundled_files == previous_bundled_files + 1);
+    }
+    for (bool failed_send : {false, true}) {
+        reset();
+        fail_upload = failed_send;
+        if (failed_send) start_core(); // full-send requirement
+        else {
+            g_fallback = true;
+            g_fallback_version = "different-version";
+        }
+        assert(!g_fallback_sent);
+        Client client;
+        ClientTestAccess::idle_voice(client);
+        ClientTestAccess::poll(client);
+        assert(quits() == 1 && ClientTestAccess::replaced(client));
+    }
+    // A bundled response to a successful fallback attempt must not retain fallback status.
+    reset();
+    start_core();
+    state_body = R"({"api_version":5,"version":"new-version","state":"ready"})";
+    {
+        Client client;
+        ClientTestAccess::poll(client);
+        assert(!g_fallback && quits() == 0);
+    }
+    unlink(version_path);
+    unlink(core_path);
+}
+
 int main()
 {
+    fallback_cases();
     using discord::clamp_num;
     using nlohmann::json;
 
@@ -218,5 +392,5 @@ int main()
             w.join();
     }
 
-    std::cout << "client num: NaN/inf/out-of-range clamping, apply_tree and failed() concurrency passed\n";
+    std::cout << "client num: fallback retention, NaN/inf/out-of-range clamping, apply_tree and failed() concurrency passed\n";
 }
