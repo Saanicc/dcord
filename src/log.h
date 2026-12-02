@@ -7,6 +7,7 @@
 // Core file writes use a bounded background queue; busy/full queues drop file copies,
 // preserving the existing kernel/web output without waiting for disk I/O.
 int log_init(const char *directory, const char *app_source);
+void log_flush(int timeout_ms); // bounded wait for queued core.log lines before exit
 void log_app_activity(void);
 int log_copy_tail(const char *source, const char *destination);
 // Startup maintenance audit: synchronous INFO file entry, outside the lossy LOG queue.

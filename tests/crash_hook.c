@@ -8,7 +8,7 @@
 #define gateway_switching lifecycle_gateway_switching
 #define chat_token lifecycle_chat_token
 #define http_request lifecycle_http_request
-// end_calls' teardown, recorded in order (R14-7).
+// end_calls' teardown, recorded in order (R14-7, R14-12).
 #define voice_leave_deferred teardown_voice_leave
 #define cv_stop teardown_cv_stop
 #define vau_usb_release teardown_vau_usb_release
@@ -17,6 +17,26 @@
 #define cv_holds_controller teardown_cv_holds_controller
 #define bc_holds_controller teardown_bc_holds_controller
 #define bc_state teardown_bc_state
+#define voice_wait_stopped teardown_voice_wait
+#define stream_wait_stopped teardown_stream_wait
+#define log_flush teardown_log_flush
+#define voice_mute_shutdown teardown_voice_mute_shutdown
+#define usb_headset_shutdown teardown_usb_shutdown
+#define hs_shutdown teardown_hs_shutdown
+#define ga_tv_unmute teardown_ga_tv_unmute
+#define overlay_shutdown teardown_overlay_shutdown
+#define remove test_remove
+#define tls_global_init startup_tls_init
+#define tls_random startup_tls_random
+#define core_key_make startup_core_key_make
+#define voice_init startup_voice_init
+#define cv_init startup_cv_init
+#define rp_init startup_rp_init
+#define hs_init startup_hs_init
+#define usb_headset_init startup_usb_init
+#define ga_tv_start startup_ga_start
+#define overlay_init startup_overlay_init
+#define stream_init startup_stream_init
 #include "../src/main.c"
 #undef main
 #undef usb_headset_rescue
@@ -35,6 +55,26 @@
 #undef cv_holds_controller
 #undef bc_holds_controller
 #undef bc_state
+#undef voice_wait_stopped
+#undef stream_wait_stopped
+#undef log_flush
+#undef voice_mute_shutdown
+#undef usb_headset_shutdown
+#undef hs_shutdown
+#undef ga_tv_unmute
+#undef overlay_shutdown
+#undef remove
+#undef tls_global_init
+#undef tls_random
+#undef core_key_make
+#undef voice_init
+#undef cv_init
+#undef rp_init
+#undef hs_init
+#undef usb_headset_init
+#undef ga_tv_start
+#undef overlay_init
+#undef stream_init
 #include <assert.h>
 #include <sys/wait.h>
 
@@ -43,8 +83,10 @@ static int cv_holding;
 static void teardown_note(char c)
 {
     size_t n = strlen(teardown);
-    if (n + 1 < sizeof teardown)
+    if (n + 1 < sizeof teardown) {
         teardown[n] = c;
+        teardown[n + 1] = 0;
+    }
 }
 void teardown_voice_leave(void) { teardown_note('L'); }
 void teardown_cv_stop(void) { teardown_note('c'); }
@@ -58,6 +100,61 @@ int teardown_cv_holds_controller(void)
 }
 int teardown_bc_holds_controller(void) { return 0; }
 const char *teardown_bc_state(void) { return "off"; }
+int teardown_voice_wait(int timeout_ms) { assert(timeout_ms > 0); teardown_note('V'); return 0; }
+int teardown_stream_wait(int timeout_ms) { assert(timeout_ms > 0); teardown_note('S'); return 0; }
+static int flush_pipe = -1;
+void teardown_log_flush(int timeout_ms)
+{
+    assert(timeout_ms > 0);
+    if (flush_pipe >= 0 && write(flush_pipe, "F", 1) != 1)
+        _exit(4);
+}
+void teardown_voice_mute_shutdown(void) {}
+void teardown_usb_shutdown(void) {}
+void teardown_hs_shutdown(void) {}
+void teardown_ga_tv_unmute(int force) { (void)force; }
+void teardown_overlay_shutdown(void) {}
+
+static int remove_calls;
+static char removed_paths[2][128];
+int test_remove(const char *path)
+{
+    if (remove_calls < 2)
+        snprintf(removed_paths[remove_calls], sizeof removed_paths[0], "%s", path);
+    remove_calls++;
+    if (remove_calls == 1) {
+        // Simulate a concurrent user switch right between the two deletes (R1-8).
+        pthread_mutex_lock(&name_lock);
+        snprintf(token_name, sizeof token_name, "token-00000002");
+        pthread_mutex_unlock(&name_lock);
+    }
+    return 0;
+}
+
+static int fail_tls_init, fail_tls_rand, worker_inits;
+int startup_tls_init(void) { return fail_tls_init ? -1 : 0; }
+int startup_tls_random(void *unused, unsigned char *out, size_t len)
+{
+    (void)unused;
+    if (fail_tls_rand)
+        return -1;
+    memset(out, 0x5a, len);
+    return 0;
+}
+int startup_core_key_make(const char *dir, const unsigned char raw[32])
+{
+    (void)dir;
+    (void)raw;
+    return 0;
+}
+void startup_voice_init(const char *d) { (void)d; worker_inits++; }
+void startup_cv_init(void) { worker_inits++; }
+void startup_rp_init(const char *d) { (void)d; worker_inits++; }
+void startup_hs_init(const char *d, const char *f) { (void)d; (void)f; worker_inits++; }
+void startup_usb_init(void) { worker_inits++; }
+void startup_ga_start(const char *d) { (void)d; worker_inits++; }
+void startup_overlay_init(void) { worker_inits++; }
+void startup_stream_init(void) { worker_inits++; }
 
 // The call ends before capture teardown and the controller handback wait: the app is gone,
 // so the call must not stay up, silent, holding the console mic mute meanwhile.
@@ -67,7 +164,43 @@ static void end_calls_order_case(void)
     cv_holding = 1; // one handback poll still waits
     end_calls();
     assert(!strncmp(teardown, "Lcusbww", 7)); // leave, stops, then the handback wait
+    // Two handback loop polls (hold, release), the post-loop timeout check (cv_holds_controller),
+    // then bounded voice and stream worker drains (R14-12).
+    assert(!strcmp(teardown, "LcusbwwwVS"));
     assert(strchr(teardown, 'L') == strrchr(teardown, 'L'));
+}
+
+// R1-8: forget_token_files must snapshot token_name once so a user switch between
+// deletes cannot remove another user's rollback copy.
+static void forget_token_snapshot_case(void)
+{
+    pthread_mutex_lock(&name_lock);
+    snprintf(token_name, sizeof token_name, "token-00000001");
+    pthread_mutex_unlock(&name_lock);
+    remove_calls = 0;
+    forget_token_files();
+    assert(remove_calls == 2);
+    assert(strcmp(removed_paths[0], DATA_DIR "/token-00000001") == 0);
+    assert(strcmp(removed_paths[1], "/data/ps5-discord/token-00000001") == 0);
+}
+
+// R2-14 / R1-11: TLS and random initialization must run before detached C++/audio workers start.
+static void startup_order_case(void)
+{
+    worker_inits = 0;
+    fail_tls_init = 1;
+    fail_tls_rand = 0;
+    assert(init_core_subsystems() == -1 && worker_inits == 0);
+
+    worker_inits = 0;
+    fail_tls_init = 0;
+    fail_tls_rand = 1;
+    assert(init_core_subsystems() == -1 && worker_inits == 0);
+
+    worker_inits = 0;
+    fail_tls_init = 0;
+    fail_tls_rand = 0;
+    assert(init_core_subsystems() == 0 && worker_inits == 8);
 }
 
 static int marker;
@@ -137,6 +270,27 @@ int main(void)
 {
     user_lifecycle_cases();
     end_calls_order_case();
+    forget_token_snapshot_case();
+    startup_order_case();
+    // R1-11: core_quit must flush logs before calling _exit(0).
+    {
+        int fpipe[2];
+        assert(pipe(fpipe) == 0);
+        pid_t qchild = fork();
+        assert(qchild >= 0);
+        if (!qchild) {
+            close(fpipe[0]);
+            flush_pipe = fpipe[1];
+            core_quit(0);
+            _exit(2);
+        }
+        close(fpipe[1]);
+        int qstatus;
+        assert(waitpid(qchild, &qstatus, 0) == qchild && WIFEXITED(qstatus) && WEXITSTATUS(qstatus) == 0);
+        char fbuf[2] = {0};
+        assert(read(fpipe[0], fbuf, sizeof fbuf) == 1 && fbuf[0] == 'F');
+        close(fpipe[0]);
+    }
     int pipefd[2];
     assert(pipe(pipefd) == 0);
     pid_t child = fork();

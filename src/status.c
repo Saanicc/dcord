@@ -3,13 +3,17 @@
 #include "build_config.h"
 #include "log.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <cJSON.h>
 #include <qrcodegen.h>
@@ -37,14 +41,27 @@ static time_t reinstall_next;
 
 static int read_title(const char *path, char title[256])
 {
-    FILE *file = fopen(path, "rb");
-    if (!file) return 0;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return 0;
+    }
     const size_t limit = 16384;
     char *buffer = malloc(limit + 2);
-    if (!buffer) { fclose(file); return 0; }
-    size_t n = fread(buffer, 1, limit + 1, file);
-    int ok = !ferror(file) && n <= limit;
-    if (fclose(file) != 0) ok = 0;
+    if (!buffer) { close(fd); return 0; }
+    size_t n = 0;
+    int ok = 1;
+    while (n <= limit) {
+        ssize_t r = read(fd, buffer + n, limit + 1 - n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) { ok = 0; break; }
+        if (r == 0) break;
+        n += (size_t)r;
+    }
+    if (close(fd) != 0) ok = 0;
+    ok = ok && n <= limit;
     buffer[n] = 0;
     cJSON *param = ok ? cJSON_ParseWithLengthOpts(buffer, n + 1, NULL, 1) : NULL;
     free(buffer);

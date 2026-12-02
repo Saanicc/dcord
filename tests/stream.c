@@ -164,6 +164,10 @@ static int fake_ws_open_rc = -1;
 static char ws_sent_text[16][256];
 static int ws_sent_count;
 
+static tls_cancel_fn fake_ws_cancel;
+static void *fake_ws_cancel_ctx;
+static int fake_ws_cancelled_on_exit;
+
 int ws_open(ws_conn *ws, const char *url)
 {
     (void)ws;
@@ -176,6 +180,19 @@ int ws_open(ws_conn *ws, const char *url)
     }
     int rc = fake_ws_open_rc;
     pthread_mutex_unlock(&ws_mu);
+    return rc;
+}
+
+int ws_open_cancel(ws_conn *ws, const char *url, tls_cancel_fn cancel, void *ctx)
+{
+    pthread_mutex_lock(&ws_mu);
+    fake_ws_cancel = cancel;
+    fake_ws_cancel_ctx = ctx;
+    fake_ws_cancelled_on_exit = 0;
+    pthread_mutex_unlock(&ws_mu);
+    int rc = ws_open(ws, url);
+    if (cancel && cancel(ctx))
+        fake_ws_cancelled_on_exit = 1;
     return rc;
 }
 
@@ -696,12 +713,49 @@ static void test_r1_17_pacing_generation(void)
     free(c);
 }
 
+// R14-12: stream_main passes a cancel predicate to ws_open_cancel that becomes
+// true on stream_stop(), and stream_wait_stopped() waits until stream_main exits.
+static void test_r14_12_stream_cancel_and_wait(void)
+{
+    fake_voice_in_call = 1;
+    fake_voice_wanted = 1;
+    fake_bc_mode = BC_START_OK;
+    check_lock_in_bc_stop = 0;
+    stream_forget_gateway();
+    fake_ws_open_gate = 1;
+    fake_ws_entered = 0;
+    fake_ws_release = 0;
+    fake_ws_open_rc = -1;
+    assert(stream_start() == 0);
+    dispatch_json("STREAM_CREATE", "{\"stream_key\":\"guild:100:200:42\",\"rtc_server_id\":\"999\"}");
+    dispatch_json("STREAM_SERVER_UPDATE",
+                  "{\"stream_key\":\"guild:100:200:42\",\"endpoint\":\"127.0.0.1:1\",\"token\":\"tok\"}");
+    pthread_mutex_lock(&ws_mu);
+    wait_flag(&ws_cv, &ws_mu, &fake_ws_entered);
+    tls_cancel_fn cancel = fake_ws_cancel;
+    void *ctx = fake_ws_cancel_ctx;
+    pthread_mutex_unlock(&ws_mu);
+    assert(cancel && !cancel(ctx));
+    stream_stop();
+    assert(cancel(ctx)); // cancel predicate fires immediately on stop
+    assert(stream_wait_stopped(20) == -1); // still running while gated
+    pthread_mutex_lock(&ws_mu);
+    fake_ws_release = 1;
+    pthread_cond_broadcast(&ws_cv);
+    pthread_mutex_unlock(&ws_mu);
+    assert(stream_wait_stopped(2000) == 0); // drained cleanly once thread exits
+    assert(fake_ws_cancelled_on_exit == 1);
+    fake_ws_open_gate = 0;
+    stream_forget_gateway();
+}
+
 int main(void)
 {
     test_r1_4_golive_and_getters();
     test_failed_starts_without_gateway_drain();
     test_r7_7_generation_teardown();
     test_r1_17_pacing_generation();
-    printf("PASS: stream-test (R1-4, R7-7, R1-17)\n");
+    test_r14_12_stream_cancel_and_wait();
+    printf("PASS: stream-test (R1-4, R7-7, R1-17, R14-12)\n");
     return 0;
 }

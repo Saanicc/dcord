@@ -16,12 +16,15 @@ void voice_set_self(const char *user_id);                      // READY
 void voice_retry(void); // Retry now: ends the wait before the next resume
 void voice_tick(void);  // the gateway thread, every second: a join that is never confirmed ends
 void voice_init(const char *data_dir); // where our last gateway session id is kept
+void voice_set_session_dir(const char *data_dir); // sets voice_session path without starting audio/mute workers
 void voice_on_ready(cJSON *ready);      // READY: rejoin the wanted call or leave our own ghost
+void voice_on_call(cJSON *d);           // CALL_CREATE: leave a ghost DM call from our previous run
 void voice_join(const char *guild_id, const char *channel_id); // guild_id NULL for DM calls
 void voice_leave(void);
 // End the call now; the controller worker retains and releases console mute ownership.
 // No console IPC or transaction-lock wait: safe before capture/controller teardown.
 void voice_leave_deferred(void);
+int voice_wait_stopped(int timeout_ms); // wait up to timeout_ms for active voice threads to exit
 void voice_account_reset(void); // after leaving the previous account
 void voice_mute_start(void); // once at initialization, independent of the gateway
 void voice_mute_shutdown(void); // after capture/controller teardown; retries owned mute releases for up to

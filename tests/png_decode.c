@@ -114,6 +114,37 @@ int main(void)
     memcpy(duplicate + n - 37, png + 8, 25);
     memcpy(duplicate + n - 12, png + n - 12, 12);
     reject(duplicate, n);
+    // R1-3: png_circle must write valid CRCs for every chunk, including empty IEND.
+    {
+        unsigned char circle[65536];
+        FILE *mem = fmemopen(circle, sizeof circle, "wb");
+        assert(mem);
+        assert(png_circle(png, n, 32, mem) == 0);
+        long out_len = ftell(mem);
+        assert(out_len > 33 && fclose(mem) == 0);
+        size_t at = 8;
+        int saw_iend = 0;
+        while (at + 12 <= (size_t)out_len) {
+            uint32_t clen = be32(circle + at);
+            assert(clen <= (size_t)out_len - at - 12);
+            uint32_t got_crc = be32(circle + at + 8 + clen);
+            uint32_t want_crc = (uint32_t)crc32(0, circle + at + 4, 4 + clen);
+            assert(got_crc == want_crc);
+            if (!memcmp(circle + at + 4, "IEND", 4)) {
+                assert(clen == 0 && got_crc == 0xae426082u);
+                saw_iend = 1;
+                at += 12;
+                break;
+            }
+            at += 12 + (size_t)clen;
+        }
+        assert(saw_iend && at == (size_t)out_len);
+        unsigned char *out_rgba = NULL;
+        int ow = 0, oh = 0;
+        assert(png_decode(circle, (size_t)out_len, &out_rgba, &ow, &oh) == 0 && ow == 32 && oh == 32);
+        free(out_rgba);
+    }
+
     puts("png decode ok");
     return 0;
 }

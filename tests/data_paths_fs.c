@@ -20,6 +20,12 @@ const char *data_test_fail_lstat;
 const char *data_test_fail_mkdir;
 const char *data_test_fail_unlink;
 int data_test_fail_errno = EIO;
+int data_test_fail_fsync_file;
+int data_test_fail_fsync_dir;
+int data_test_fail_fsync_dir_on_marker;
+const char *data_test_marker_path;
+unsigned data_test_fsync_file_hits;
+unsigned data_test_fsync_dir_hits;
 
 int __real_lstat(const char *, struct stat *);
 int __real_mkdir(const char *, mode_t);
@@ -28,6 +34,7 @@ int __real_openat(int, const char *, int, ...);
 int __real_unlink(const char *);
 int __real_rmdir(const char *);
 int __real_rename(const char *, const char *);
+int __real_fsync(int);
 
 static int unsupported_at(void)
 {
@@ -193,4 +200,31 @@ int __wrap_rename(const char *source, const char *target)
         return -1;
     }
     return __real_rename(source, target);
+}
+
+int __wrap_fsync(int fd)
+{
+    struct stat st;
+    int is_dir = fstat(fd, &st) == 0 && S_ISDIR(st.st_mode);
+    if (is_dir) {
+        data_test_fsync_dir_hits++;
+        if (data_test_fail_fsync_dir) {
+            errno = data_test_fail_errno;
+            return -1;
+        }
+        if (data_test_fail_fsync_dir_on_marker && data_test_marker_path) {
+            struct stat mst;
+            if (__real_lstat(data_test_marker_path, &mst) == 0) {
+                errno = data_test_fail_errno;
+                return -1;
+            }
+        }
+    } else {
+        data_test_fsync_file_hits++;
+        if (data_test_fail_fsync_file) {
+            errno = data_test_fail_errno;
+            return -1;
+        }
+    }
+    return __real_fsync(fd);
 }

@@ -210,15 +210,16 @@ $(HOST_BUILD)/%.o: %.c
 	@mkdir -p $(@D)
 	@$(HOST_CC) $(if $(filter .deps/%,$<),-w) $(HOST_CFLAGS) $(if $(filter src/% tests/%,$<),-Werror) -MMD -MP -c $< -o $@
 
-test: $(HOST_BUILD)/bt-radio-test $(HOST_BUILD)/bt-storage-test $(HOST_BUILD)/aacp-decoder-test $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUILD)/app-mic-owner-test $(HOST_BUILD)/mic-owner-test $(HOST_BUILD)/relay-mic-test $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/overlay-account-test $(HOST_BUILD)/controller-holds-test \
+test: $(HOST_BUILD)/bt-radio-test $(HOST_BUILD)/bt-storage-test $(HOST_BUILD)/aacp-decoder-test $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUILD)/app-mic-owner-test $(HOST_BUILD)/sce-module-test $(HOST_BUILD)/mic-owner-test $(HOST_BUILD)/relay-mic-test $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/overlay-account-test $(HOST_BUILD)/controller-holds-test \
 		$(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/gif-frames-test \
 		$(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/bt-bounds-test $(HOST_BUILD)/crash-hook-test $(HOST_BUILD)/release-test $(HOST_BUILD)/usb-headset-rescue-test $(HOST_BUILD)/client-core-launch-test $(HOST_BUILD)/app-overlay-prompt-test \
 		$(HOST_BUILD)/uac-review-test $(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test \
 		$(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/usb-headset-driver-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test $(HOST_BUILD)/ds5-usb-test \
-		$(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test \
+		$(HOST_BUILD)/web-test $(HOST_BUILD)/ws-http-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test \
 		$(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test $(HOST_BUILD)/stream-test $(HOST_BUILD)/client-session-test $(HOST_BUILD)/ime-reset-test $(HOST_BUILD)/chat-actions-test capture-test controller-audio-test
 	./$(HOST_BUILD)/controller-holds-test
 	./$(HOST_BUILD)/app-mic-owner-test
+	./$(HOST_BUILD)/sce-module-test
 	./$(HOST_BUILD)/mic-owner-test
 	./$(HOST_BUILD)/relay-mic-test
 	./$(HOST_BUILD)/crash-hook-test
@@ -257,6 +258,7 @@ test: $(HOST_BUILD)/bt-radio-test $(HOST_BUILD)/bt-storage-test $(HOST_BUILD)/aa
 	./$(HOST_BUILD)/stream-test
 	./$(HOST_BUILD)/ds5-usb-test
 	./$(HOST_BUILD)/web-test
+	./$(HOST_BUILD)/ws-http-test
 	./$(HOST_BUILD)/gateway-test
 	./$(HOST_BUILD)/update-test
 	./$(HOST_BUILD)/browser-storage-test
@@ -282,6 +284,14 @@ $(HOST_BUILD)/app-mic-owner-test: tests/app_mic_owner.cpp app/src/platform/ps5/v
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_SAN_FLAGS) -std=c++17 -Wall -Wextra -Werror -g -Iapp/src -pthread -o $@ $< $(HOST_LDFLAGS)
 
+$(HOST_BUILD)/sce-module-test: tests/sce_module.cpp app/src/platform/ps5/sce_module.cpp app/src/platform/ps5/sce_module.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_CXXFLAGS) -std=c++17 -Wall -Wextra -Werror -g -Iapp/src -pthread -o $@ $< $(HOST_LDFLAGS)
+
+$(HOST_BUILD)/ws-http-test: tests/ws_http.c src/tls.c src/tls.h src/ws.c src/ws.h src/http.c src/http.h src/props.h src/log.h src/platform/mbedtls_config_core.h $(HOST_BUILD)/build/ca_bundle.o $(patsubst %.c,$(HOST_BUILD)/%.o,$(wildcard $(MBED)/library/*.c))
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_CFLAGS) -Werror -o $@ tests/ws_http.c $(HOST_BUILD)/build/ca_bundle.o $(patsubst %.c,$(HOST_BUILD)/%.o,$(wildcard $(MBED)/library/*.c)) -lpthread $(HOST_LDFLAGS)
+
 $(HOST_BUILD)/mic-owner-test: tests/mic_owner.c src/mic_owner.h
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g -o $@ $< $(HOST_LDFLAGS)
@@ -303,7 +313,7 @@ $(HOST_BUILD)/sdp-server-test: tests/sdp_server.cpp $(BLUEV)/src/core/bluetooth/
 $(HOST_BUILD)/data-logs-test: tests/data_logs.c tests/data_paths_fs.c src/data_paths.c src/data_paths.h src/data_path_errors.h src/log.c src/log.h src/status.h
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_LDFLAGS) $(HOST_SAN_FLAGS) -std=gnu11 -g -O1 -Wall -Wextra -Werror -pthread -I$(CJSON) tests/data_logs.c tests/data_paths_fs.c src/data_paths.c -o $@ \
-		$(foreach call,link linkat lstat fstatat mkdir mkdirat fchmodat symlinkat readlinkat open openat unlink unlinkat rmdir rename renameat,-Wl,--wrap=$(call))
+		$(foreach call,link linkat lstat fstatat mkdir mkdirat fchmodat symlinkat readlinkat open openat unlink unlinkat rmdir rename renameat fsync,-Wl,--wrap=$(call))
 
 $(HOST_BUILD)/usb-owner-test: tests/usb_owner.c $(DS5)/ds5_usb_owner.c $(DS5)/ds5_usb_owner.h $(DS5)/ds5_usb.h
 	@mkdir -p $(@D)
@@ -419,7 +429,7 @@ $(HOST_BUILD)/controller-holds-test: tests/controller_holds.c src/controller_voi
 
 $(HOST_BUILD)/controller-prefs-test: tests/controller_prefs.c src/controller_voice.h src/prefs.c src/prefs.h $(CJSON)/cJSON.c
 	@mkdir -p $(@D)
-	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -I$(CJSON) -o $@ tests/controller_prefs.c src/prefs.c $(CJSON)/cJSON.c -lpthread $(HOST_LDFLAGS)
+	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -I$(CJSON) -o $@ tests/controller_prefs.c src/prefs.c $(CJSON)/cJSON.c -lpthread $(HOST_LDFLAGS) -Wl,--wrap=fsync
 
 $(HOST_BUILD)/overlay-launch-test: tests/overlay_launch.c src/overlay_launch.inc
 	@mkdir -p $(@D)
@@ -565,7 +575,7 @@ $(HOST_BUILD)/update-test: $(HOST_BUILD)/tests/update.o $(HOST_BUILD)/$(ZLIB)/de
 	@mkdir -p $(@D)
 	@echo "  LD    $@"
 	@$(HOST_CC) -o $@ $^ $(HOST_DAVE_LINK) -lm $(HOST_LDFLAGS)
-$(HOST_BUILD)/tests/update.o: src/update.c src/update_guard.h src/update_verify.c app/src/main.cpp | build/build_config.h
+$(HOST_BUILD)/tests/update.o: src/update.c src/update_guard.h src/update_verify.c src/data_paths.h app/src/main.cpp | build/build_config.h
 # The bridge's checks (tools/ds5-usb-bridge: make test there adds sanitizers).
 $(HOST_BUILD)/ds5-usb-test: $(DS5)/test_usb.c $(DS5)/pcm_stream.c $(wildcard $(DS5)/*.h)
 	@mkdir -p $(@D)

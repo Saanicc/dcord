@@ -2,16 +2,64 @@
 #include "../src/prefs.h"
 #include "../src/controller_voice.h"
 #include <assert.h>
+#include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+static int fail_dir_sync, durability_logs;
+
+int __real_fsync(int fd);
+int __wrap_fsync(int fd)
+{
+    struct stat st;
+    assert(fstat(fd, &st) == 0);
+    if (fail_dir_sync && S_ISDIR(st.st_mode)) {
+        fail_dir_sync = 0;
+        errno = EIO;
+        return -1;
+    }
+    return __real_fsync(fd);
+}
+
 void log_printf(const char *format, ...)
 {
-    (void)format;
+    if (strstr(format, "could not sync parent directory"))
+        ++durability_logs;
 }
+
+static pthread_mutex_t hook_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t hook_cv = PTHREAD_COND_INITIALIZER;
+static int hook_arm, hook_entered, hook_release;
+
+void prefs_test_save_hook(void)
+{
+    pthread_mutex_lock(&hook_mu);
+    if (hook_arm) {
+        hook_entered = 1;
+        pthread_cond_broadcast(&hook_cv);
+        while (!hook_release)
+            pthread_cond_wait(&hook_cv, &hook_mu);
+    }
+    pthread_mutex_unlock(&hook_mu);
+}
+
+static void *slow_save_writer(void *arg)
+{
+    (void)arg;
+    assert(prefs_set("call_volume", 6) == 0);
+    return NULL;
+}
+
 int main(void)
 {
+    // R11-14: prefs_set must fail before prefs_load establishes a user file.
+    assert(!prefs_loaded());
+    assert(prefs_set("call_volume", 8) == -1);
+    assert(prefs_get("call_volume") == 5);
     // R6-21: preview never persists, even if another key is saved meanwhile.
     // Ownership is invalidated by explicit overlay writes, including same-value writes.
     // Tested below after prefs_load establishes a real temporary file.
@@ -136,6 +184,103 @@ int main(void)
     assert(fclose(old) == 0);
     prefs_load(directory, 1);
     assert(prefs_get("speaker") == 1 && prefs_get("microphone") == 1);
+    assert(unlink(path) == 0);
+    // R1-11: user < 0 must not migrate legacy prefs or mark prefs loaded.
+    {
+        char legacy[256], neg[256];
+        snprintf(legacy, sizeof legacy, "%s/prefs", directory);
+        snprintf(neg, sizeof neg, "%s/prefs-ffffffff", directory);
+        FILE *lf = fopen(legacy, "w");
+        assert(lf && fputs("call_volume 9\n", lf) >= 0 && fclose(lf) == 0);
+        prefs_load(directory, -1);
+        assert(!prefs_loaded() && prefs_get("call_volume") == 5);
+        assert(prefs_set("call_volume", 8) == -1 && prefs_get("call_volume") == 5);
+        struct stat st;
+        assert(stat(legacy, &st) == 0 && stat(neg, &st) != 0);
+        prefs_load(directory, 1);
+        assert(prefs_loaded() && prefs_get("call_volume") == 9);
+        assert(stat(legacy, &st) != 0 && stat(path, &st) == 0);
+    }
+    // R11-13: malformed/overflow/overlong lines are skipped without dropping later settings.
+    {
+        FILE *cf = fopen(path, "w");
+        assert(cf);
+        assert(fputs("call_volume 7\n", cf) >= 0);
+        assert(fputs("not_a_pair\n", cf) >= 0);
+        assert(fputs("mic_gain 99999999999999999999999999999\n", cf) >= 0);
+        assert(fputs("mic_gain 4junk\n", cf) >= 0);
+        assert(fputs("headset_volume 99\n", cf) >= 0);
+        char long_line[400];
+        memset(long_line, 'a', sizeof long_line - 4);
+        memcpy(long_line + sizeof long_line - 4, " 1\n", 4);
+        assert(fputs(long_line, cf) >= 0);
+        assert(fputs("mic_gain 8\n", cf) >= 0);
+        assert(fclose(cf) == 0);
+        prefs_load(directory, 1);
+        assert(prefs_get("call_volume") == 7 && prefs_get("mic_gain") == 8 && prefs_get("headset_volume") == 10);
+    }
+    // R12-3: a FIFO at the prefs path must not block prefs_load.
+    {
+        char fifo[256];
+        snprintf(fifo, sizeof fifo, "%s/prefs-00000003", directory);
+        assert(mkfifo(fifo, 0600) == 0);
+        alarm(2);
+        prefs_load(directory, 3);
+        alarm(0);
+        assert(prefs_loaded() && prefs_get("call_volume") == 5);
+        assert(unlink(fifo) == 0);
+    }
+    // R1-9: prefs_get must not block while prefs_set is doing disk I/O.
+    {
+        prefs_load(directory, 1);
+        assert(prefs_get("call_volume") == 7);
+        pthread_mutex_lock(&hook_mu);
+        hook_arm = 1;
+        hook_entered = 0;
+        hook_release = 0;
+        pthread_mutex_unlock(&hook_mu);
+        pthread_t w;
+        assert(pthread_create(&w, NULL, slow_save_writer, NULL) == 0);
+        pthread_mutex_lock(&hook_mu);
+        while (!hook_entered)
+            pthread_cond_wait(&hook_cv, &hook_mu);
+        pthread_mutex_unlock(&hook_mu);
+        alarm(2);
+        assert(prefs_get("call_volume") == 7);
+        alarm(0);
+        pthread_mutex_lock(&hook_mu);
+        hook_release = 1;
+        hook_arm = 0;
+        pthread_cond_broadcast(&hook_cv);
+        pthread_mutex_unlock(&hook_mu);
+        assert(pthread_join(w, NULL) == 0);
+        assert(prefs_get("call_volume") == 6);
+    }
+    // A directory sync failure after rename must not reject published settings.
+    {
+        pref_update updates[] = {{"call_volume", 9}, {"mic_gain", 3}};
+        int logs_before = durability_logs;
+        fail_dir_sync = 1;
+        assert(prefs_set_many(updates, sizeof updates / sizeof *updates) == 0);
+        assert(!fail_dir_sync && durability_logs == logs_before + 1);
+        assert(prefs_get("call_volume") == 9 && prefs_get("mic_gain") == 3);
+        assert(prefs_set("headset_volume", 4) == 0);
+        prefs_load(directory, 1);
+        assert(prefs_get("call_volume") == 9 && prefs_get("mic_gain") == 3);
+        assert(prefs_get("headset_volume") == 4);
+    }
+    // R11-14: save failure returns -1 and leaves in-memory value untouched.
+    {
+        char gone[] = "/tmp/controller-prefs-gone-XXXXXX";
+        assert(mkdtemp(gone));
+        prefs_load(gone, 1);
+        assert(prefs_set("call_volume", 4) == 0);
+        char gone_file[256];
+        snprintf(gone_file, sizeof gone_file, "%s/prefs-00000001", gone);
+        assert(unlink(gone_file) == 0 && rmdir(gone) == 0);
+        assert(prefs_set("call_volume", 2) == -1);
+        assert(prefs_get("call_volume") == 4);
+    }
     assert(unlink(path) == 0);
     assert(rmdir(directory) == 0);
     puts("Controller/route preferences: defaults, integer bounds, per-user persistence, JSON, "

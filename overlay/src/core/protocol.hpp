@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 namespace overlay {
 constexpr std::uint64_t magic=0x31434f504c564f44ULL;
@@ -96,10 +98,31 @@ inline bool valid(const Request& r,int pid,std::uint64_t build,std::uint64_t epo
     return true;
 }
 inline bool path(char* out,std::size_t n,const char* dir,const char* file){int rc=std::snprintf(out,n,"%s/%s",dir,file);return rc>=0&&std::size_t(rc)<n;}
+inline bool read_regular(const char* p,void* out,std::size_t cap,std::size_t& got,bool exact_eof){
+    got=0;
+    int fd=open(p,O_RDONLY|O_NONBLOCK|O_NOFOLLOW);
+    if(fd<0)return false;
+    struct stat st{};
+    bool ok=fstat(fd,&st)==0&&S_ISREG(st.st_mode);
+    auto* dst=static_cast<unsigned char*>(out);
+    while(ok&&got<cap){
+        ssize_t n=read(fd,dst+got,cap-got);
+        if(n<0){ok=false;break;}
+        if(n==0)break;
+        got+=static_cast<std::size_t>(n);
+    }
+    if(ok&&exact_eof){
+        unsigned char extra=0;
+        ok=got==cap&&read(fd,&extra,1)==0;
+    }
+    close(fd);
+    return ok;
+}
 template<class T>bool read_file(const char* dir,const char* name,T& out){
-    char p[256];if(!path(p,sizeof p,dir,name))return false;FILE* f=std::fopen(p,"rb");if(!f)return false;
-    T value{};bool ok=std::fread(&value,1,sizeof value,f)==sizeof value&&std::fgetc(f)==EOF&&!std::ferror(f);
-    std::fclose(f);if(ok)out=value;return ok;
+    char p[256];if(!path(p,sizeof p,dir,name))return false;
+    T value{};std::size_t got=0;
+    if(!read_regular(p,&value,sizeof value,got,true))return false;
+    out=value;return true;
 }
 template<class T>bool write_file(const char* dir,const char* name,const T& value){
     char p[256],tmp[272];if(!path(p,sizeof p,dir,name))return false;

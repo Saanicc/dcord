@@ -134,8 +134,59 @@ static void selected_input_meter()
     fake_now_us = 10000000;
 }
 
+// R12-2: connect_core_with_key uses bounded non-blocking connect and hello send,
+// respects stop, and delivers the full "@" + key framing on loopback.
+static void bounded_core_link()
+{
+    const std::string key(64, 'a');
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv >= 0);
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(srv, reinterpret_cast<sockaddr *>(&addr), sizeof addr) == 0);
+    socklen_t alen = sizeof addr;
+    assert(getsockname(srv, reinterpret_cast<sockaddr *>(&addr), &alen) == 0);
+    assert(listen(srv, 4) == 0);
+    const std::uint16_t port = ntohs(addr.sin_port);
+
+    // 1. Valid loopback server receives "@" + 64-byte key and returns a non-blocking fd.
+    std::string received;
+    std::thread server([&] {
+        int c = accept(srv, nullptr, nullptr);
+        assert(c >= 0);
+        char buf[128];
+        while (received.size() < 65) {
+            ssize_t r = recv(c, buf, sizeof buf, 0);
+            if (r <= 0) break;
+            received.append(buf, static_cast<std::size_t>(r));
+        }
+        close(c);
+    });
+    std::atomic<bool> stop{false};
+    int fd = hui::ps5::connect_core_with_key(port, key, &stop, 1000);
+    assert(fd >= 0);
+    assert((fcntl(fd, F_GETFL, 0) & O_NONBLOCK) != 0);
+    close(fd);
+    server.join();
+    assert(received == "@" + key);
+
+    // 2. Pre-set stop cancels immediately; empty key fails immediately.
+    stop.store(true);
+    assert(hui::ps5::connect_core_with_key(port, key, &stop, 1000) == -1);
+    stop.store(false);
+    assert(hui::ps5::connect_core_with_key(port, "", &stop, 1000) == -1);
+
+    close(srv);
+    // 3. Refused port returns -1 cleanly.
+    assert(hui::ps5::connect_core_with_key(port, key, &stop, 500) == -1);
+}
+
 int main()
 {
+    bounded_core_link();
     selected_input_meter();
     // R6-4: framed playback-off discards old PCM, preserves PCM after boundary.
     {

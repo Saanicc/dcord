@@ -2,6 +2,8 @@
 #include "json_num.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -9,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -137,9 +140,12 @@ static char refused[160];
 static int64_t joined_ms, since_ms;
 static int op4_due;
 static char listed[32]; // the channel Discord last said we are in (our VOICE_STATE_UPDATE); "" none
+static char prev_gw_session[64]; // previous run's gateway session id, for DM ghost calls arriving in CALL_CREATE
 static voice_op4 op4;
 static vthread *cur; // the connection that may report; NULL when none
 static vthread *att_owner; // the connection the audio engine serves (voice_audio.c)
+static int active_threads; // detached voice_main threads still running
+static pthread_cond_t threads_done = PTHREAD_COND_INITIALIZER;
 
 static int64_t mono_ms(void)
 {
@@ -243,8 +249,10 @@ static void maybe_start_locked(void)
 void voice_set_self(const char *user_id)
 {
     pthread_mutex_lock(&lock);
-    if (strcmp(self_id, user_id ? user_id : "") != 0)
+    if (strcmp(self_id, user_id ? user_id : "") != 0) {
         listed[0] = 0; // another account: where Discord listed the last one is not ours
+        prev_gw_session[0] = 0;
+    }
     copy(self_id, sizeof self_id, user_id);
     pthread_mutex_unlock(&lock);
 }
@@ -459,6 +467,7 @@ void voice_join(const char *guild_id, const char *channel_id)
         copy(want_guild, sizeof want_guild, guild_id);
         if (strcmp(want_channel, channel_id) && ++call_serial == 0) ++call_serial;
         copy(want_channel, sizeof want_channel, channel_id);
+        prev_gw_session[0] = 0;
         op4 = (voice_op4){.mute = mute, .deaf = deaf, .leave_first = !cur && listed[0]};
         copy(op4.guild, sizeof op4.guild, guild_id);
         copy(op4.channel, sizeof op4.channel, channel_id);
@@ -475,24 +484,78 @@ void voice_join(const char *guild_id, const char *channel_id)
 
 static char session_file[256]; // our last gateway session id, to spot our own ghost
 
+void voice_set_session_dir(const char *data_dir)
+{
+    pthread_mutex_lock(&lock);
+    if (data_dir && data_dir[0])
+        snprintf(session_file, sizeof session_file, "%s/voice_session", data_dir);
+    else
+        session_file[0] = 0;
+    pthread_mutex_unlock(&lock);
+}
+
 void voice_init(const char *data_dir)
 {
-    snprintf(session_file, sizeof session_file, "%s/voice_session", data_dir);
+    voice_set_session_dir(data_dir);
     voice_mute_start();
     vau_init();
+}
+
+static int has_ghost_voice_state(cJSON *voice_states, const char *prev)
+{
+    cJSON *vs;
+    cJSON_ArrayForEach(vs, voice_states) {
+        const char *user = str(vs, "user_id"), *sid = str(vs, "session_id");
+        if (user && sid && strcmp(user, self_id) == 0 && strcmp(sid, prev) == 0)
+            return 1;
+    }
+    return 0;
 }
 
 // The guild where READY shows us in voice under session prev (our previous run), or NULL.
 static const char *ghost_guild(cJSON *ready, const char *prev)
 {
-    cJSON *g, *vs;
+    cJSON *g;
     cJSON_ArrayForEach(g, cJSON_GetObjectItem(ready, "guilds"))
-        cJSON_ArrayForEach(vs, cJSON_GetObjectItem(g, "voice_states")) {
-            const char *user = str(vs, "user_id"), *sid = str(vs, "session_id");
-            if (user && sid && strcmp(user, self_id) == 0 && strcmp(sid, prev) == 0)
-                return str(g, "id");
-        }
+        if (has_ghost_voice_state(cJSON_GetObjectItem(g, "voice_states"), prev))
+            return str(g, "id");
     return NULL;
+}
+
+static int ghost_dm_call(cJSON *ready, const char *prev)
+{
+    cJSON *call;
+    cJSON_ArrayForEach(call, cJSON_GetObjectItem(ready, "calls"))
+        if (has_ghost_voice_state(cJSON_GetObjectItem(call, "voice_states"), prev))
+            return 1;
+    return 0;
+}
+
+static void read_session_file(char prev[64])
+{
+    prev[0] = 0;
+    if (!session_file[0])
+        return;
+    int fd = open(session_file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0)
+        return;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        size_t at = 0;
+        while (at + 1 < 64) {
+            ssize_t n = read(fd, prev + at, 63 - at);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                break;
+            at += (size_t)n;
+        }
+        prev[at] = 0;
+        char *nl = strpbrk(prev, "\r\n");
+        if (nl)
+            *nl = 0;
+    }
+    close(fd);
 }
 
 // A fresh gateway session (READY): our old voice connection cannot be resumed. Rejoin
@@ -501,34 +564,49 @@ static const char *ghost_guild(cJSON *ready, const char *prev)
 // (the same account on a phone or PC) is left alone: Discord allows one call per account.
 void voice_on_ready(cJSON *ready)
 {
-    char prev[64] = "";
-    FILE *f = session_file[0] ? fopen(session_file, "r") : NULL;
-    if (f) {
-        if (!fgets(prev, sizeof prev, f))
-            prev[0] = 0;
-        fclose(f);
-    }
+    char prev[64];
+    read_session_file(prev);
     const char *sid = str(ready, "session_id");
+    FILE *f;
     if (sid && session_file[0] && (f = fopen(session_file, "w"))) {
         fputs(sid, f);
         fclose(f);
     }
     pthread_mutex_lock(&lock);
     const char *ghost = prev[0] ? ghost_guild(ready, prev) : NULL;
+    const int ghost_dm = (!ghost && prev[0]) ? ghost_dm_call(ready, prev) : 0;
     stop_locked();
     session_id[0] = token[0] = endpoint[0] = channel[0] = guild[0] = 0;
     copy(gw_session, sizeof gw_session, sid);
-    if (want_channel[0] || ghost) {
+    // Keep previous session id for DM CALL_CREATE events that arrive right after READY.
+    copy(prev_gw_session, sizeof prev_gw_session,
+         (!want_channel[0] && !ghost && !ghost_dm && prev[0] && (!sid || strcmp(prev, sid) != 0)) ? prev : NULL);
+    if (want_channel[0] || ghost || ghost_dm) {
         op4 = (voice_op4){.mute = mute, .deaf = deaf};
-        copy(op4.guild, sizeof op4.guild, want_channel[0] ? want_guild : ghost);
+        copy(op4.guild, sizeof op4.guild, want_channel[0] ? want_guild : ghost ? ghost : "");
         copy(op4.channel, sizeof op4.channel, want_channel);
         op4_due = 1;
     }
     if (want_channel[0]) {
         joined_ms = mono_ms();
         set_state_locked(V_JOINING);
-    } else if (ghost)
+    } else if (ghost) {
         LOG("voice: leaving the call our previous run left behind");
+    } else if (ghost_dm) {
+        LOG("voice: leaving the DM call our previous run left behind");
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+void voice_on_call(cJSON *d)
+{
+    pthread_mutex_lock(&lock);
+    if (!want_channel[0] && prev_gw_session[0] &&
+        has_ghost_voice_state(cJSON_GetObjectItem(d, "voice_states"), prev_gw_session)) {
+        prev_gw_session[0] = 0;
+        queue_leave_locked();
+        LOG("voice: leaving the DM call our previous run left behind");
+    }
     pthread_mutex_unlock(&lock);
 }
 
@@ -544,11 +622,32 @@ void voice_leave_deferred(void)
     pthread_mutex_lock(&lock);
     stop_locked();
     queue_leave_locked();
+    prev_gw_session[0] = 0;
     want_guild[0] = want_channel[0] = guild[0] = channel[0] = 0;
     session_id[0] = token[0] = endpoint[0] = 0;
     err_text[0] = 0;
     set_state_locked(V_IDLE);
     pthread_mutex_unlock(&lock);
+}
+
+int voice_wait_stopped(int timeout_ms)
+{
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += timeout_ms / 1000;
+    until.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&lock);
+    while (active_threads > 0) {
+        if (pthread_cond_timedwait(&threads_done, &lock, &until) != 0)
+            break;
+    }
+    int done = active_threads == 0;
+    pthread_mutex_unlock(&lock);
+    return done ? 0 : -1;
 }
 
 void voice_leave(void)
@@ -562,6 +661,7 @@ void voice_account_reset(void)
 {
     pthread_mutex_lock(&lock);
     vau_call_intent(0);
+    prev_gw_session[0] = 0;
     deaf = 0;
     refused[0] = 0;
     pthread_mutex_unlock(&lock);
@@ -848,7 +948,7 @@ static int discover(vthread *t, char address[64], uint16_t *port)
 {
     uint8_t req[74], rep[74];
     voice_ip_discovery_request(req, t->ssrc);
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 5 && !t->stop; i++) {
         if (send(t->udp, req, sizeof req, 0) != (ssize_t)sizeof req)
             return -1;
         ssize_t n = recv(t->udp, rep, sizeof rep, 0);
@@ -1292,14 +1392,21 @@ static int run_session(vthread *t)
     }
 }
 
+static int voice_cancelled(void *ctx)
+{
+    return ((const vthread *)ctx)->stop != 0;
+}
+
 static int connect_once(vthread *t)
 {
     char url[400];
     t->healthy = 0;
+    if (t->stop)
+        return 0;
     snprintf(url, sizeof url, "wss://%s%s", t->endpoint, VOICE_QUERY);
-    if (ws_open(&t->ws, url) != 0) {
+    if (ws_open_cancel(&t->ws, url, voice_cancelled, t) != 0) {
         tls_close(&t->ws.tls);
-        return VOICE_UNREACHABLE;
+        return t->stop ? 0 : VOICE_UNREACHABLE;
     }
     int code = run_session(t);
     audio_release(t);
@@ -1426,6 +1533,10 @@ static void *voice_main(void *arg)
     if (t->udp >= 0)
         close(t->udp);
     free(t);
+    pthread_mutex_lock(&lock);
+    if (--active_threads == 0)
+        pthread_cond_broadcast(&threads_done);
+    pthread_mutex_unlock(&lock);
     return NULL;
 }
 
@@ -1455,6 +1566,7 @@ static void start_locked(void)
     if (voice_test_thread_create) create = voice_test_thread_create;
 #endif
     if (create(&th, &attr, voice_main, t) == 0) {
+        active_threads++;
         cur = t;
         set_state_locked(V_CONNECTING);
     } else {

@@ -12,6 +12,7 @@
 #include <csignal>
 #include <cmath>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 extern "C"
@@ -70,8 +72,10 @@ const MicApi &mic_api()
     static MicApi api;
     if (api.ok())
         return api;
-    const std::string path =
-        std::string("/") + sceKernelGetFsSandboxRandomWord() + "/common/lib/libSceAudioIn.sprx";
+    const char *sandbox = sceKernelGetFsSandboxRandomWord();
+    if (!sandbox)
+        return api;
+    const std::string path = std::string("/") + sandbox + "/common/lib/libSceAudioIn.sprx";
     const int lib = sceKernelLoadStartModule(path.c_str(), 0, nullptr, 0, nullptr, nullptr);
     MicApi found;
     resolve(lib, "libSceAudioIn.sprx", "sceAudioInOpen", found.open);
@@ -82,12 +86,39 @@ const MicApi &mic_api()
     return api;
 }
 
-// The core's audio socket on loopback; -1 when it is not listening (yet).
-int connect_core(std::uint16_t port)
+std::int64_t real_mono_ms()
 {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return static_cast<std::int64_t>(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
+}
+
+// Bounded non-blocking connect and framed hello send so a stalled loopback listener
+// never blocks the link thread or VoiceAudio::stop().
+int connect_core_with_key(std::uint16_t port, const std::string &key,
+                          const std::atomic<bool> *stop = nullptr, int timeout_ms = 2000)
+{
+    if (key.empty() || timeout_ms <= 0)
+        return -1;
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
+    timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    // Best effort only: O_NONBLOCK from fcntl does not take on the console (see link_run).
+    // Every call below polls first and passes MSG_DONTWAIT, so a blocking socket still
+    // honours the deadline; loopback connect answers at once.
+    const int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0)
+    {
+        static bool logged = false;
+        if (!logged)
+        {
+            logged = true;
+            sys::log("[HUI] voice link: O_NONBLOCK not set (errno=%d), continuing", errno);
+        }
+    }
     sockaddr_in to{};
 #ifdef __FreeBSD__
     to.sin_len = sizeof to;
@@ -95,27 +126,99 @@ int connect_core(std::uint16_t port)
     to.sin_family = AF_INET;
     to.sin_port = htons(port);
     to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(fd, reinterpret_cast<sockaddr *>(&to), sizeof to) != 0)
+    const std::int64_t deadline = real_mono_ms() + timeout_ms;
+    bool connected = connect(fd, reinterpret_cast<sockaddr *>(&to), sizeof to) == 0;
+    int err = connected ? 0 : errno;
+    if (!connected && err == EINPROGRESS)
+    {
+        for (;;)
+        {
+            if (stop && stop->load(std::memory_order_relaxed))
+            {
+                err = ECANCELED;
+                break;
+            }
+            const std::int64_t rem = deadline - real_mono_ms();
+            if (rem <= 0)
+            {
+                err = ETIMEDOUT;
+                break;
+            }
+            const int slice = rem > 50 ? 50 : static_cast<int>(rem);
+            pollfd p{fd, POLLOUT, 0};
+            const int pr = poll(&p, 1, slice);
+            if (pr < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                err = errno;
+                break;
+            }
+            if (pr == 0)
+                continue;
+            socklen_t elen = sizeof err;
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0)
+                err = errno;
+            connected = err == 0;
+            break;
+        }
+    }
+    if (!connected)
     {
         static int failures = 0; // every 20th (10 s at the retry pace), so the log stays readable
-        if (failures++ % 20 == 0)
-            sys::log("[HUI] voice link connect to %u failed errno=%d", port, errno);
+        if (err != ECANCELED && failures++ % 20 == 0)
+            sys::log("[HUI] voice link connect to %u failed errno=%d", port, err);
         close(fd);
         return -1;
     }
-    // The key first (src/core_key.h), while the socket still blocks: 64 bytes on loopback.
-    const std::string key = core_key();
-    const std::string hello = "@" + key; // Opt in to framed C/P/M/A/L on existing 9042.
-    if (key.empty() || send(fd, hello.data(), hello.size(), 0) != static_cast<ssize_t>(hello.size()))
-    {
-        close(fd);
-        return -1;
-    }
-    const int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     const int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    // The key first (src/core_key.h), bounded by the same monotonic deadline.
+    const std::string hello = "@" + key; // Opt in to framed C/P/M/A/L on existing 9042.
+    std::size_t sent = 0;
+    while (sent < hello.size())
+    {
+        if (stop && stop->load(std::memory_order_relaxed))
+        {
+            close(fd);
+            return -1;
+        }
+        const std::int64_t rem = deadline - real_mono_ms();
+        if (rem <= 0)
+        {
+            close(fd);
+            return -1;
+        }
+        const int slice = rem > 50 ? 50 : static_cast<int>(rem);
+        pollfd p{fd, POLLOUT, 0};
+        const int pr = poll(&p, 1, slice);
+        if (pr < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            return -1;
+        }
+        if (pr == 0)
+            continue;
+        const ssize_t w = send(fd, hello.data() + sent, hello.size() - sent, MSG_DONTWAIT);
+        if (w > 0)
+        {
+            sent += static_cast<std::size_t>(w);
+            continue;
+        }
+        if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+            continue;
+        close(fd);
+        return -1;
+    }
     return fd;
+}
+
+// The core's audio socket on loopback; -1 when it is not listening (yet).
+int connect_core(std::uint16_t port, const std::atomic<bool> *stop = nullptr)
+{
+    return connect_core_with_key(port, core_key(), stop, 2000);
 }
 
 void sleep_ms(std::uint32_t ms)
@@ -222,10 +325,11 @@ void VoiceAudio::mic_run()
         }
         if (!foreground_attempted) {
             foreground_attempted = true;
-            const std::string path = std::string("/") + sceKernelGetFsSandboxRandomWord() +
-                                     "/common/lib/libSceUserService.sprx";
-            const int module = sceKernelLoadStartModule(path.c_str(), 0, nullptr, 0, nullptr, nullptr);
-            resolve(module, "libSceUserService.sprx", "sceUserServiceGetForegroundUser", foreground);
+            if (const char *sandbox = sceKernelGetFsSandboxRandomWord()) {
+                const std::string path = std::string("/") + sandbox + "/common/lib/libSceUserService.sprx";
+                const int module = sceKernelLoadStartModule(path.c_str(), 0, nullptr, 0, nullptr, nullptr);
+                resolve(module, "libSceUserService.sprx", "sceUserServiceGetForegroundUser", foreground);
+            }
         }
         int user = user_;
         if (foreground && foreground(&user) != 0) user = -1;
@@ -387,7 +491,7 @@ void VoiceAudio::link_run()
                 sleep_ms(50);
                 continue;
             }
-            fd = connect_core(kCorePort);
+            fd = connect_core(kCorePort, &stop_);
             if (fd < 0)
             {
                 retry_at = sys::monotonic_us() + 500000;

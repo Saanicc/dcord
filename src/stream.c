@@ -81,6 +81,7 @@ typedef struct {
 } conn;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;  // the gateway side below
+static pthread_cond_t stopped_cond = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t mlock = PTHREAD_MUTEX_INITIALIZER; // conn's shared part, DAVE
 static char state[16] = "off", error[200];
 static int want, running, viewers;
@@ -1091,13 +1092,18 @@ static int serve(conn *c)
 
 static void connect_locked(void);
 
+static int stream_cancelled(void *ctx)
+{
+    return !still_wanted((const conn *)ctx);
+}
+
 static void *stream_main(void *arg)
 {
     conn *c = arg;
     char url[400];
     snprintf(url, sizeof url, "wss://%s/?v=8", c->endpoint);
     int code = -1;
-    if (ws_open(&c->ws, url) == 0) {
+    if (ws_open_cancel(&c->ws, url, stream_cancelled, c) == 0) {
         code = serve(c);
         if (c->announced) {
             send_plain(c, voice_json_speaking(0, c->audio_ssrc));
@@ -1134,6 +1140,8 @@ static void *stream_main(void *arg)
     running = 0;
     if (!current)
         connect_locked(); // the newer stream's details may have come while this one ended
+    if (!running)
+        pthread_cond_broadcast(&stopped_cond);
     pthread_mutex_unlock(&lock);
     if (c->enc)
         daveEncryptorDestroy(c->enc);
@@ -1239,6 +1247,26 @@ void stream_stop(void)
     pthread_mutex_lock(&lock);
     stream_stop_locked();
     pthread_mutex_unlock(&lock);
+}
+
+int stream_wait_stopped(int timeout_ms)
+{
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += timeout_ms / 1000;
+    until.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&lock);
+    while (running) {
+        if (pthread_cond_timedwait(&stopped_cond, &lock, &until) != 0)
+            break;
+    }
+    int done = !running;
+    pthread_mutex_unlock(&lock);
+    return done ? 0 : -1;
 }
 
 void stream_on_dispatch(const char *type, cJSON *d)

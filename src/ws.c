@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,12 +84,15 @@ static int msg_reserve(ws_conn *ws, size_t need)
     return 0;
 }
 
-int ws_open(ws_conn *ws, const char *url)
+int ws_open_cancel(ws_conn *ws, const char *url, tls_cancel_fn cancel, void *ctx)
 {
     char host[256], path[512];
     memset(ws, 0, sizeof *ws);
+    ws->tls.wake_fd = -1;
     mbedtls_net_init(&ws->tls.net); // fd -1, so tls_close after an early failure is harmless
     mbedtls_ssl_init(&ws->tls.ssl);
+    if (cancel && cancel(ctx))
+        return -1;
     const char *rest = strncmp(url, "wss://", 6) == 0 ? url + 6 : url;
     size_t hlen = strcspn(rest, "/?");
     if (hlen == 0 || hlen >= sizeof host)
@@ -105,7 +109,8 @@ int ws_open(ws_conn *ws, const char *url)
         *colon = 0;
         snprintf(port, sizeof port, "%s", colon + 1);
     }
-    if (tls_connect(&ws->tls, name, port) != 0)
+    int64_t deadline = tls_now_ms() + 15000;
+    if (tls_connect_cancel(&ws->tls, name, port, deadline, cancel, ctx) != 0)
         return -1;
 
     char req[1024];
@@ -137,7 +142,13 @@ int ws_open(ws_conn *ws, const char *url)
         LOG("ws: upgrade refused: HTTP %d (%zu header bytes)", status, len);
         return -1;
     }
+    tls_set_deadline(&ws->tls, 0); // handshake done; normal per-frame timeouts apply
     return 0;
+}
+
+int ws_open(ws_conn *ws, const char *url)
+{
+    return ws_open_cancel(ws, url, NULL, NULL);
 }
 
 int ws_recv(ws_conn *ws, int timeout_ms)
@@ -145,72 +156,150 @@ int ws_recv(ws_conn *ws, int timeout_ms)
     return ws_recv_wake(ws, timeout_ms, -1);
 }
 
+// Fill dst[*have..need) without blocking past end or ignoring wake_fd.
+// Returns 1 when complete, 0 when interrupted by wake_fd/timeout, -1 on EOF/error.
+static int pull_bytes(ws_conn *ws, unsigned char *dst, size_t *have, size_t need, int64_t end, int wake_fd)
+{
+    while (*have < need) {
+        if (ws->rpos == ws->rlen) {
+            int buffered = mbedtls_ssl_get_bytes_avail(&ws->tls.ssl) > 0;
+            int64_t rem = end - tls_now_ms();
+            if (rem < 0)
+                rem = 0;
+            int wait = buffered ? 0 : (rem > INT_MAX ? INT_MAX : (int)rem);
+            if (wake_fd < 0) {
+                if (!buffered) {
+                    int w = tls_wait(&ws->tls, wait);
+                    if (w < 0)
+                        return errno == EINTR ? 0 : -1;
+                    if (w == 0)
+                        return 0;
+                }
+            } else {
+                struct pollfd p[2] = {{.fd = ws->tls.net.fd, .events = POLLIN},
+                                      {.fd = wake_fd, .events = POLLIN}};
+                int w = poll(p, 2, wait);
+                if (w < 0)
+                    return errno == EINTR ? 0 : -1;
+                if (p[1].revents)
+                    return 0; // SPEAKING takes priority over another incoming message.
+                if (!buffered && !p[0].revents)
+                    return 0;
+            }
+            rem = end - tls_now_ms();
+            if (rem < 0)
+                rem = 0;
+            int r = tls_read_wake(&ws->tls, ws->rbuf, sizeof ws->rbuf,
+                                  rem > INT_MAX ? INT_MAX : (int)rem, wake_fd);
+            if (r == MBEDTLS_ERR_SSL_WANT_READ)
+                return 0;
+            if (r <= 0)
+                return -1;
+            ws->rpos = 0;
+            ws->rlen = (size_t)r;
+        }
+        size_t take = ws->rlen - ws->rpos < need - *have ? ws->rlen - ws->rpos : need - *have;
+        memcpy(dst + *have, ws->rbuf + ws->rpos, take);
+        ws->rpos += take;
+        *have += take;
+    }
+    return 1;
+}
+
+static int prepare_payload(ws_conn *ws)
+{
+    if (ws->rx_op >= 8) { // control frame, max 125 bytes, may arrive mid-message
+        if (ws->rx_frame_len > sizeof ws->rx_ctl)
+            return -1;
+        ws->rx_have = 0;
+        ws->rx_need = (size_t)ws->rx_frame_len;
+        ws->rx_stage = 3;
+        return 0;
+    }
+    if (!ws->rx_in_msg) {
+        ws->msg_len = 0;
+        ws->rx_msg_op = 0;
+        ws->rx_in_msg = 1;
+    }
+    if (ws->rx_op != 0)
+        ws->rx_msg_op = ws->rx_op;
+    if (ws->rx_frame_len > WS_MAX_MESSAGE - ws->msg_len) { // also keeps msg_len + len + 1 from wrapping
+        LOG("ws: message over %zu MiB, dropping the connection", WS_MAX_MESSAGE >> 20);
+        return -1;
+    }
+    if (msg_reserve(ws, ws->msg_len + (size_t)ws->rx_frame_len + 1) != 0)
+        return -1;
+    ws->rx_have = 0;
+    ws->rx_need = (size_t)ws->rx_frame_len;
+    ws->rx_stage = 4;
+    return 0;
+}
+
 int ws_recv_wake(ws_conn *ws, int timeout_ms, int wake_fd)
 {
-    if (ws->rpos == ws->rlen) {
-        int w;
-        if (wake_fd < 0)
-            w = tls_wait(&ws->tls, timeout_ms);
-        else {
-            struct pollfd p[2] = {{.fd = ws->tls.net.fd, .events = POLLIN},
-                                 {.fd = wake_fd, .events = POLLIN}};
-            // Do not sleep over plaintext already buffered by TLS.
-            int buffered = mbedtls_ssl_get_bytes_avail(&ws->tls.ssl) > 0;
-            w = poll(p, 2, buffered ? 0 : timeout_ms);
-            if (w < 0)
-                return errno == EINTR ? 0 : -1; // a signal is not a broken connection
-            if (p[1].revents)
-                return 0; // SPEAKING takes priority over another incoming message.
-            w = buffered || p[0].revents;
-        }
-        if (w <= 0)
-            return w;
-    }
-    ws->msg_len = 0;
-    int msg_op = 0;
+    int64_t end = tls_now_ms() + (timeout_ms > 0 ? timeout_ms : 0);
     for (;;) {
-        unsigned char h[2];
-        if (read_exact(ws, h, 2) != 0)
-            return -1;
-        int fin = h[0] & 0x80, op = h[0] & 0x0f;
-        uint64_t len = h[1] & 0x7f;
-        if (h[1] & 0x80) // servers must not mask
-            return -1;
-        if (len >= 126) {
-            unsigned char ext[8];
-            int k = len == 126 ? 2 : 8;
-            if (read_exact(ws, ext, (size_t)k) != 0)
-                return -1;
-            len = 0;
-            for (int i = 0; i < k; i++)
-                len = len << 8 | ext[i];
+        if (ws->rx_stage == 0) {
+            ws->rx_have = 0;
+            ws->rx_need = 2;
+            ws->rx_stage = 1;
         }
-        if (op >= 8) { // control frame, max 125 bytes, may arrive mid-message
-            unsigned char ctl[125];
-            if (len > sizeof ctl || read_exact(ws, ctl, (size_t)len) != 0)
+        if (ws->rx_stage == 1) {
+            int p = pull_bytes(ws, ws->rx_hdr, &ws->rx_have, 2, end, wake_fd);
+            if (p <= 0)
+                return p;
+            ws->rx_fin = ws->rx_hdr[0] & 0x80;
+            ws->rx_op = ws->rx_hdr[0] & 0x0f;
+            if (ws->rx_hdr[1] & 0x80) // servers must not mask
                 return -1;
+            ws->rx_frame_len = ws->rx_hdr[1] & 0x7f;
+            if (ws->rx_frame_len >= 126) {
+                ws->rx_have = 0;
+                ws->rx_need = ws->rx_frame_len == 126 ? 2 : 8;
+                ws->rx_stage = 2;
+            } else if (prepare_payload(ws) != 0) {
+                return -1;
+            }
+        }
+        if (ws->rx_stage == 2) {
+            int p = pull_bytes(ws, ws->rx_hdr, &ws->rx_have, ws->rx_need, end, wake_fd);
+            if (p <= 0)
+                return p;
+            uint64_t flen = 0;
+            for (size_t i = 0; i < ws->rx_need; i++)
+                flen = flen << 8 | ws->rx_hdr[i];
+            ws->rx_frame_len = flen;
+            if (prepare_payload(ws) != 0)
+                return -1;
+        }
+        if (ws->rx_stage == 3) {
+            int p = pull_bytes(ws, ws->rx_ctl, &ws->rx_have, ws->rx_need, end, wake_fd);
+            if (p <= 0)
+                return p;
+            size_t clen = ws->rx_need;
+            int op = ws->rx_op;
+            ws->rx_stage = 0;
             if (op == WS_PING) {
-                ws_send(ws, WS_PONG, ctl, (size_t)len);
+                ws_send(ws, WS_PONG, ws->rx_ctl, clen);
             } else if (op == WS_CLOSE) {
-                ws->close_code = len >= 2 ? ctl[0] << 8 | ctl[1] : 1005;
-                LOG("ws: server closed %d (%zu reason bytes)", ws->close_code, len > 2 ? (size_t)len - 2 : 0);
+                ws->close_code = clen >= 2 ? ws->rx_ctl[0] << 8 | ws->rx_ctl[1] : 1005;
+                ws->rx_in_msg = 0;
+                LOG("ws: server closed %d (%zu reason bytes)", ws->close_code, clen > 2 ? clen - 2 : 0);
                 return WS_CLOSE;
             }
             continue;
         }
-        if (op != 0)
-            msg_op = op;
-        if (len > WS_MAX_MESSAGE - ws->msg_len) { // also keeps msg_len + len + 1 from wrapping
-            LOG("ws: message over %zu MiB, dropping the connection", WS_MAX_MESSAGE >> 20);
-            return -1;
-        }
-        if (msg_reserve(ws, ws->msg_len + (size_t)len + 1) != 0 ||
-            read_exact(ws, ws->msg + ws->msg_len, (size_t)len) != 0)
-            return -1;
-        ws->msg_len += (size_t)len;
-        if (fin) {
-            ws->msg[ws->msg_len] = 0; // text messages can be used as C strings
-            return msg_op;
+        if (ws->rx_stage == 4) {
+            int p = pull_bytes(ws, ws->msg + ws->msg_len, &ws->rx_have, ws->rx_need, end, wake_fd);
+            if (p <= 0)
+                return p;
+            ws->msg_len += ws->rx_need;
+            ws->rx_stage = 0;
+            if (ws->rx_fin) {
+                ws->msg[ws->msg_len] = 0; // text messages can be used as C strings
+                ws->rx_in_msg = 0;
+                return ws->rx_msg_op;
+            }
         }
     }
 }

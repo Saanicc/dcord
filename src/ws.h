@@ -14,10 +14,18 @@ typedef struct {
     unsigned char *msg; // last reassembled message, NUL-terminated, owned by ws
     size_t msg_len, msg_cap;
     int close_code;     // set when the server closes
+    // Incremental frame state so ws_recv_wake can return 0 on wake_fd/timeout mid-frame.
+    int rx_stage, rx_in_msg;
+    int rx_fin, rx_op, rx_msg_op;
+    unsigned char rx_hdr[8];
+    unsigned char rx_ctl[125];
+    size_t rx_have, rx_need;
+    uint64_t rx_frame_len;
 } ws_conn;
 
 // url like "wss://gateway.discord.gg/?v=9&encoding=json"; 0 on success.
 int ws_open(ws_conn *ws, const char *url);
+int ws_open_cancel(ws_conn *ws, const char *url, tls_cancel_fn cancel, void *ctx);
 int ws_send(ws_conn *ws, int opcode, const void *data, size_t len);
 // Next data message: returns WS_TEXT/WS_BINARY (payload in ws->msg/msg_len),
 // 0 on timeout, WS_CLOSE when the server closed (ws->close_code), <0 on error.

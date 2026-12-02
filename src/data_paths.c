@@ -62,6 +62,21 @@ static int data_path(char *out, size_t size, const char *directory, const char *
     return rollback_error("build path", directory);
 }
 
+static int sync_dir_path(const char *directory)
+{
+    int dir_fd = FS_CALL(open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
+    if (dir_fd < 0)
+        return -1;
+    int ok = FS_CALL(fsync(dir_fd)) == 0;
+    int error = errno;
+    if (FS_CALL(close(dir_fd)) != 0) {
+        if (ok) error = errno;
+        ok = 0;
+    }
+    if (!ok) errno = error;
+    return ok ? 0 : -1;
+}
+
 int data_tv_muted(const char *directory, int action)
 {
     char path[1024];
@@ -75,14 +90,27 @@ int data_tv_muted(const char *directory, int action)
         if (!present) return 0; // Missing-path unlink can fail without errno on PS5.
         return FS_CALL(unlink(path)) == 0 ? 0 : -1;
     }
-    if (present) return 1;
+    // Always sync both the marker file and its containing directory before reporting
+    // durable success, including retries after an earlier sync failure left the file visible.
     int fd = FS_CALL(open(path, O_WRONLY | O_CREAT | O_NOFOLLOW, 0600));
     if (fd < 0) return -1;
-    int ok = FS_CALL(fsync(fd)) == 0;
-    int error = errno;
+    int ok = FS_CALL(fstat(fd, &st)) == 0;
+    int error = ok ? 0 : errno;
+    if (ok && !S_ISREG(st.st_mode)) {
+        ok = 0;
+        error = EINVAL;
+    }
+    if (ok && FS_CALL(fsync(fd)) != 0) {
+        ok = 0;
+        error = errno;
+    }
     if (FS_CALL(close(fd)) != 0) {
         if (ok) error = errno;
         ok = 0;
+    }
+    if (ok && sync_dir_path(directory) != 0) {
+        ok = 0;
+        error = errno;
     }
     if (!ok) errno = error;
     return ok ? 1 : -1;
@@ -585,7 +613,7 @@ int data_prepare(const char *legacy, const char *current)
             ours = FS_CALL(stat(legacy, &linked)) == 0 && linked.st_dev == now.st_dev && linked.st_ino == now.st_ino;
         }
         if (!ours)
-            result |= DATA_BOTH_EXIST;
+            result |= DATA_BOTH_EXIST | DATA_COPY_FAILED;
         else if (marker < 0)
             result |= DATA_COPY_FAILED;
         else if (!marker || have_old) {
@@ -1047,6 +1075,13 @@ int data_cleanup(const char *current, const char *legacy_probe, const char *lega
     }
     int general = cleanup_marker(current, ".cleanup-v1");
     int overlay = cleanup_marker(current, ".cleanup-v1-overlay");
+    // A visible marker may have survived a failed directory fsync in atomic_record;
+    // sync the marker directory before accepting existing completion records.
+    if ((general == 1 || overlay == 1) && FS_CALL(fsync(root)) != 0) {
+        cleanup_error("fsync marker directory", current);
+        if (general == 1) general = -1;
+        if (overlay == 1) overlay = -1;
+    }
     if (general < 0 || overlay < 0)
         log_info_printf("cleanup: invalid or unreadable completion marker; affected cleanup deferred");
     if (!general)

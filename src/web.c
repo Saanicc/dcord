@@ -3,9 +3,12 @@
 
 #include <sys/time.h>
 #include <time.h>
+#include <limits.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <arpa/inet.h>
@@ -37,17 +40,95 @@
 #include "rp_pair.h"
 #include "stream.h"
 #include "browser_auth.h"
+#include "notify.h"
+#include "playing.h"
 
 #ifdef __PROSPERO__
 #include <ps5/kernel.h>
 #endif
 
 
+enum { QUIT_NONE = 0, QUIT_ACTIVE = 1, QUIT_SIGNING_OUT = 2 };
 static atomic_int quitting;
+static pthread_mutex_t quit_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t quit_done = PTHREAD_COND_INITIALIZER;
+static int in_flight;
+static int web_read_timeout_ms = 5000;
+
+static int64_t web_mono_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
 
 int web_begin_quit(void)
 {
-    return !atomic_exchange(&quitting, 1);
+    pthread_mutex_lock(&quit_lock);
+    int won = 0;
+    if (atomic_load(&quitting) == QUIT_NONE) {
+        atomic_store(&quitting, QUIT_ACTIVE);
+        won = 1;
+    }
+    pthread_mutex_unlock(&quit_lock);
+    return won;
+}
+
+static int web_begin_signout(void)
+{
+    pthread_mutex_lock(&quit_lock);
+    int won = 0;
+    if (atomic_load(&quitting) == QUIT_NONE) {
+        atomic_store(&quitting, QUIT_SIGNING_OUT);
+        won = 1;
+    }
+    pthread_mutex_unlock(&quit_lock);
+    return won;
+}
+
+static void web_finish_signout(int ok)
+{
+    pthread_mutex_lock(&quit_lock);
+    atomic_store(&quitting, ok ? QUIT_ACTIVE : QUIT_NONE);
+    pthread_mutex_unlock(&quit_lock);
+}
+
+static int request_enter(void)
+{
+    pthread_mutex_lock(&quit_lock);
+    if (atomic_load(&quitting) == QUIT_ACTIVE) {
+        pthread_mutex_unlock(&quit_lock);
+        return 0;
+    }
+    in_flight++;
+    pthread_mutex_unlock(&quit_lock);
+    return 1;
+}
+
+static void request_leave(void)
+{
+    pthread_mutex_lock(&quit_lock);
+    if (--in_flight == 0)
+        pthread_cond_broadcast(&quit_done);
+    pthread_mutex_unlock(&quit_lock);
+}
+
+void web_drain_requests(int timeout_ms)
+{
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += timeout_ms / 1000;
+    until.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&quit_lock);
+    while (in_flight > 0) {
+        if (pthread_cond_timedwait(&quit_done, &quit_lock, &until) != 0)
+            break;
+    }
+    pthread_mutex_unlock(&quit_lock);
 }
 
 static void reply_raw(int c, const char *status, const char *type, const void *body, size_t len)
@@ -70,7 +151,7 @@ static void reply_raw(int c, const char *status, const char *type, const void *b
 static void reply(int c, const char *status, const char *type, const void *body, size_t len)
 {
     // This also covers replies from requests already in flight when quit began.
-    if (atomic_load(&quitting)) {
+    if (atomic_load(&quitting) == QUIT_ACTIVE) {
         static const char marker[] = "{\"quitting\":true}";
         reply_raw(c, "503 Service Unavailable", "application/json", marker, sizeof marker - 1);
         return;
@@ -83,7 +164,8 @@ static int acknowledge_quit(int c)
     // Publish before acknowledging: the next app can start as soon as this reply
     // reaches it. The listener stays bound until teardown releases all resources.
     if (!web_begin_quit()) {
-        reply(c, "503 Service Unavailable", "application/json", "", 0);
+        static const char marker[] = "{\"quitting\":true}";
+        reply_raw(c, "503 Service Unavailable", "application/json", marker, sizeof marker - 1);
         return 0;
     }
     reply_raw(c, "200 OK", "application/json", "{\"ok\":true}", 11);
@@ -615,15 +697,38 @@ static void api_bt(int c, const char *path, const char *body)
 }
 
 // The console-side settings (prefs.h): {"golive_quality": 2, ...}, any of them.
+// Validate the entire request before persisting any setting.
 static void api_prefs(int c, const char *body)
 {
     cJSON *in = cJSON_Parse(body ? body : "");
-    int ok = cJSON_IsObject(in) && in->child;
-    for (cJSON *k = in ? in->child : NULL; ok && k; k = k->next)
-        ok = cJSON_IsNumber(k) && k->valuedouble == k->valueint && prefs_set(k->string, k->valueint) == 0;
+    size_t count = 0;
+    int valid = cJSON_IsObject(in) && in->child;
+    for (cJSON *k = valid ? in->child : NULL; valid && k; k = k->next) {
+        valid = k->string && cJSON_IsNumber(k) &&
+                k->valuedouble >= (double)INT_MIN && k->valuedouble <= (double)INT_MAX &&
+                (double)(int)k->valuedouble == k->valuedouble;
+        count++;
+    }
+    int rc = -1;
+    if (valid && count > 0) {
+        pref_update *updates = malloc(count * sizeof *updates);
+        if (!updates) {
+            rc = -2;
+        } else {
+            size_t i = 0;
+            for (cJSON *k = in->child; k; k = k->next, i++) {
+                updates[i].key = k->string;
+                updates[i].value = (int)k->valuedouble;
+            }
+            rc = prefs_set_many(updates, count);
+            free(updates);
+        }
+    }
     cJSON_Delete(in);
-    if (ok)
+    if (rc == 0)
         reply_ok(c);
+    else if (rc == -2)
+        reply(c, "503 Service Unavailable", "text/plain", "prefs unavailable", 17);
     else
         refuse(c, "400 Bad Request", "Unknown setting or value out of range.");
 }
@@ -757,15 +862,44 @@ static void api_dlsym(int c, const char *query)
     reply(c, "200 OK", "application/json", json, strlen(json));
 }
 
-// The app polls every few seconds while it is on screen; a game in front suspends it
-// (or the PS button closes it), and then it is silent. Only the app sends the native
+// The app polls every few seconds; starting a game or Close app kills it,
+// and then it is silent. Only the app sends the native
 // header. The core stays either way, for alerts and calls; the app's Quit stops it.
 static _Atomic time_t app_seen;
 static _Atomic int app_front = 1; // its last X-App-Front: 0 on the home screen or under the PS menu
+#define APP_SEEN_TIMEOUT 8
 
 int web_app_on_screen(void)
 {
-    return app_front && app_seen && time(NULL) - app_seen <= 8;
+    return app_front && app_seen && time(NULL) - app_seen <= APP_SEEN_TIMEOUT;
+}
+
+// Only the user watcher calls this. Front/background is not a close: wait for silence.
+void web_app_close_tick(void)
+{
+    static time_t observed;
+    static int done;
+    time_t seen = atomic_load(&app_seen), now = time(NULL);
+    if (!seen)
+        return;
+    if (seen != observed) {
+        observed = seen;
+        done = 0;
+    }
+    if (done)
+        return;
+    char title[16];
+    if (playing_title(title)) // Dcord is still the running app: suspended, not closed
+        return;
+    // Latch suppression even before the heartbeat expires: a game may start and end.
+    if (voice_wanted() || title[0] || atomic_load(&quitting) != QUIT_NONE) {
+        done = 1;
+        return;
+    }
+    if (now - seen < 10 || atomic_load(&app_seen) != seen)
+        return;
+    done = 1;
+    notify_system("Dcord", "Dcord is still running for alerts. To stop it, open Dcord and choose Quit in Settings.", NULL);
 }
 
 // The line is among the headers: body text cannot impersonate one.
@@ -805,6 +939,64 @@ static int key_header_ok(const char *req, const char *body)
     return h[n] == '\r' && core_key_ok(h, n);
 }
 
+// Parse Content-Length across headers (case-insensitive); -1 on malformed or duplicate.
+static int parse_content_length(const char *req, const char *body, size_t *out)
+{
+    *out = 0;
+    int seen = 0;
+    const char *p = strstr(req, "\r\n");
+    while (p && p + 2 < body) {
+        p += 2;
+        const char *eol = strstr(p, "\r\n");
+        if (!eol || eol >= body)
+            break;
+        if (eol - p >= 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
+            if (seen)
+                return -1;
+            const char *v = p + 15;
+            while (v < eol && (*v == ' ' || *v == '\t'))
+                v++;
+            if (v >= eol || *v < '0' || *v > '9')
+                return -1;
+            size_t val = 0;
+            while (v < eol && *v >= '0' && *v <= '9') {
+                size_t d = (size_t)(*v - '0');
+                if (val > (SIZE_MAX - d) / 10)
+                    return -1;
+                val = val * 10 + d;
+                v++;
+            }
+            while (v < eol && (*v == ' ' || *v == '\t'))
+                v++;
+            if (v != eol)
+                return -1;
+            *out = val;
+            seen = 1;
+        }
+        p = eol;
+    }
+    return 0;
+}
+
+static ssize_t read_more(int c, char *dst, size_t cap, int64_t deadline)
+{
+    for (;;) {
+        int64_t rem = deadline - web_mono_ms();
+        if (rem <= 0)
+            return -1;
+        struct pollfd p = {.fd = c, .events = POLLIN};
+        int pr = poll(&p, 1, rem > INT_MAX ? INT_MAX : (int)rem);
+        if (pr < 0 && errno == EINTR)
+            continue;
+        if (pr <= 0)
+            return -1;
+        ssize_t r = recv(c, dst, cap, MSG_DONTWAIT);
+        if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+            continue;
+        return r;
+    }
+}
+
 // local: the peer is on this console (the native app). Chat data is only served to it.
 static void handle(int c, int local)
 {
@@ -812,17 +1004,19 @@ static void handle(int c, int local)
     size_t len = 0;
     req[0] = 0;
     char *body = NULL;
+    const int64_t deadline = web_mono_ms() + web_read_timeout_ms;
     while (len < sizeof req - 1) { // no memmem in the PS5 libc, so strstr on a NUL-terminated buffer
         if ((body = strstr(req, "\r\n\r\n"))) {
             body += 4;
-            const char *cl = strstr(req, "Content-Length:");
-            size_t want = cl && cl < body ? strtoul(cl + 15, NULL, 10) : 0;
-            if ((size_t)(req + len - body) >= want)
-                break;
+            break;
         }
-        ssize_t r = recv(c, req + len, sizeof req - 1 - len, 0);
+        ssize_t r = read_more(c, req + len, sizeof req - 1 - len, deadline);
         if (r <= 0)
             return;
+        if (memchr(req + len, 0, (size_t)r)) {
+            reply(c, "400 Bad Request", "text/plain", "bad request", 11);
+            return;
+        }
         len += (size_t)r;
         req[len] = 0;
     }
@@ -831,15 +1025,26 @@ static void handle(int c, int local)
         reply(c, "400 Bad Request", "text/plain", "bad request", 11);
         return;
     }
+    size_t want = 0;
+    if (parse_content_length(req, body, &want) != 0) {
+        reply(c, "400 Bad Request", "text/plain", "bad request", 11);
+        return;
+    }
+    if (want > sizeof req - 1 - (size_t)(body - req)) {
+        reply(c, "413 Payload Too Large", "text/plain", "too large", 9);
+        return;
+    }
     char *query = strchr(target, '?');
     if (query)
         *query++ = 0;
     const char *path = target;
     int get = strcmp(method, "GET") == 0, post = strcmp(method, "POST") == 0;
-    if (atomic_load(&quitting)) {
+    if (atomic_load(&quitting) == QUIT_ACTIVE) {
         reply(c, "503 Service Unavailable", "application/json", "", 0);
         return; // no new API work during teardown
     }
+    // Authenticate and authorize headers before buffering the body, so unauthenticated
+    // peers cannot hold worker slots open waiting for slow bodies.
     // A page in the console's own browser connects from 127.x too. Browsers always
     // send Host, so a name other than ours is DNS rebinding. The custom header makes
     // a cross-origin request need a preflight, which this server never grants. The key
@@ -850,18 +1055,15 @@ static void handle(int c, int local)
         return;
     }
     int open_path = strncmp(path, "/api/", 5) != 0 || (get && strcmp(path, "/api/state") == 0);
-    if (!open_path && !header_line(req, body, "\r\nX-Discord-Native: 1\r\n")) {
+    const int native = header_line(req, body, "\r\nX-Discord-Native: 1\r\n") != NULL;
+    const int keyed = key_header_ok(req, body);
+    if (!open_path && !native) {
         reply(c, "403 Forbidden", "text/plain", "native app only", 15);
         return;
     }
-    if (!open_path && !key_header_ok(req, body)) {
+    if (!open_path && !keyed) {
         reply(c, "403 Forbidden", "text/plain", "key", 3);
         return;
-    }
-    if (local && header_line(req, body, "\r\nX-Discord-Native: 1\r\n") && key_header_ok(req, body)) {
-        app_seen = time(NULL);
-        log_app_activity();
-        app_front = !header_line(req, body, "\r\nX-App-Front: 0\r\n");
     }
     // A development core (CORE_LAN) also takes the headset's calls and the settings from the
     // LAN, with the key, for tests from a PC.
@@ -871,13 +1073,34 @@ static void handle(int c, int local)
         reply(c, "403 Forbidden", "text/plain", "local only", 10);
         return;
     }
+    while ((size_t)(req + len - body) < want) {
+        ssize_t r = read_more(c, req + len, sizeof req - 1 - len, deadline);
+        if (r <= 0)
+            return;
+        if (memchr(req + len, 0, (size_t)r)) {
+            reply(c, "400 Bad Request", "text/plain", "bad request", 11);
+            return;
+        }
+        len += (size_t)r;
+        req[len] = 0;
+    }
+    if (!request_enter()) {
+        reply(c, "503 Service Unavailable", "application/json", "", 0);
+        return;
+    }
+    int entered = 1;
+    if (local && native && keyed) {
+        app_seen = time(NULL);
+        log_app_activity();
+        app_front = !header_line(req, body, "\r\nX-App-Front: 0\r\n");
+    }
 
     if (get && strcmp(path, "/api/state") == 0) {
         core_key_keep(); // the app polls this first; a reinstall may have taken its key file
-        const int keyed = key_header_ok(req, body);
         reply_json(c, status_json(keyed, keyed ? update_json() : NULL));
         char audio_ready[8];
-        if (local && query_get(query, "audio_ready", audio_ready, sizeof audio_ready) == 0 &&
+        if (local && keyed && native &&
+            query_get(query, "audio_ready", audio_ready, sizeof audio_ready) == 0 &&
             strcmp(audio_ready, "1") == 0)
             ga_tv_app_ready(); // ensure_core's earlier probe carries no readiness flag
     } else if (post && strcmp(path, "/api/browser-login") == 0) {
@@ -900,6 +1123,9 @@ static void handle(int c, int local)
         query_get(query, "since", since, sizeof since);
         query_get(query, "wait", wait, sizeof wait); // seconds, capped: a long poll
         int seconds = atoi(wait);
+        // Read-only long poll: do not hold the quit drain barrier for up to 20 s.
+        request_leave();
+        entered = 0;
         reply_json(c, chat_events_json(strtol(since, NULL, 10), (seconds > 20 ? 20 : seconds < 0 ? 0 : seconds) * 1000));
     } else if (get && strcmp(path, "/api/messages") == 0) {
         api_messages(c, query);
@@ -974,11 +1200,20 @@ static void handle(int c, int local)
         chat_token(token, sizeof token);
         if (!token[0]) { // nobody signed in (a second press): nothing to end, no restart
             reply(c, "200 OK", "application/json", "{\"ok\":true}", 11);
+        } else if (!web_begin_signout()) {
+            static const char marker[] = "{\"quitting\":true}";
+            reply_raw(c, "503 Service Unavailable", "application/json", marker, sizeof marker - 1);
         } else if (core_sign_out() != 0) {
+            web_finish_signout(0);
             refuse(c, "502 Bad Gateway", "Could not reach Discord to sign out. Try again.");
-        } else if (acknowledge_quit(c)) {
+        } else {
+            web_finish_signout(1);
+            reply_raw(c, "200 OK", "application/json", "{\"ok\":true}", 11);
             status_state("signing_out"); // not "ready" while the calls end: the app would go back
             close(c);
+            request_leave();
+            entered = 0;
+            web_drain_requests(5000);
             core_quit(1);
         }
     } else if (post && strcmp(path, "/api/edit") == 0) {
@@ -1012,11 +1247,16 @@ static void handle(int c, int local)
         if (acknowledge_quit(c)) {
             LOG("quit requested");
             close(c);
+            request_leave();
+            entered = 0;
+            web_drain_requests(5000);
             core_quit(0);
         }
     } else {
         reply(c, "404 Not Found", "text/plain", "not found", 9);
     }
+    if (entered)
+        request_leave();
 }
 
 // A thread per connection, MAX_CONNECTIONS at most (503 past that): an image fetch or a
