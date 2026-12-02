@@ -165,6 +165,8 @@ int pt_step_timeout(pid_t pid, unsigned timeout_ms) {
         g.pid_regs.r_rax = g.mmap_result;
     else if (g.active_sysno == SYS_munmap)
         g.pid_regs.r_rax = g.munmap_result;
+    else if (g.pid_regs.r_rip == static_cast<std::int64_t>(kEntry))
+        g.pid_regs.r_rax = g.trap_rax;
     else
         assert(!"unexpected syscall");
     return 0;
@@ -236,6 +238,7 @@ int pt_setregs(pid_t target, const struct reg* r) {
                 ++g.munmap_calls;
             } else {
                 assert(r->r_rip == kEntry); // pt_call regression
+                assert(r->r_rflags == (g.pid_orig_regs.r_rflags & ~(1LL << 10)));
             }
             g.pid_regs = *r;
             return 0;
@@ -313,6 +316,17 @@ int pt_wait_stop(pid_t pid, int* status, unsigned timeout_ms) {
 } // extern "C"
 
 int main() {
+    // pt_call clears only DF for execution and restores the complete saved flags.
+    for (bool df : {false, true}) for (bool abort : {false, true}) {
+        reset_fake();
+        g.pid_orig_regs.r_rflags = static_cast<std::int64_t>(0x202ULL | kDirtyFlags);
+        if (!df) g.pid_orig_regs.r_rflags &= ~(1LL << 10);
+        g.pid_regs = g.pid_orig_regs;
+        g.abort_step = abort;
+        assert(pt_call(kPid, kEntry, 0, 0, 0, 0, 0, 0) == (abort ? -1 : g.trap_rax));
+        assert(g.step_calls == 1 && !pt_regs_dirty());
+        assert(std::memcmp(&g.pid_regs, &g.pid_orig_regs, sizeof(reg)) == 0);
+    }
     // Both entry points share one deadline; waits shrink to remaining budget.
     for (bool syscall_call : {false, true}) {
         reset_fake();

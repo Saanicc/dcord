@@ -476,6 +476,7 @@ pt_call(pid_t pid, intptr_t addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
   memcpy(&jmp_reg, &bak_reg, sizeof(jmp_reg));
   jmp_reg.r_rip = addr;
 
+  jmp_reg.r_rflags &= ~(1ULL << 10); /* Clear DF for the called function. */
   jmp_reg.r_rdi = a0;
   jmp_reg.r_rsi = a1;
   jmp_reg.r_rdx = a2;

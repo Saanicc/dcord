@@ -43,6 +43,7 @@ static inline int elf_image_valid(const uint8_t *elf, size_t size, size_t page) 
         h.e_phnum == PN_XNUM || h.e_phentsize != sizeof(Elf64_Phdr) ||
         h.e_phoff % 8 || h.e_shoff % 8 ||
         !elf_range(h.e_phoff, (uint64_t)h.e_phnum * sizeof(Elf64_Phdr), size) ||
+        h.e_shnum >= SHN_LORESERVE ||
         (h.e_shnum && h.e_shentsize != sizeof(Elf64_Shdr)) ||
         (!h.e_shnum && h.e_shoff) ||
         !elf_range(h.e_shoff, (uint64_t)h.e_shnum * sizeof(Elf64_Shdr), size)) return 0;
@@ -58,13 +59,14 @@ static inline int elf_image_valid(const uint8_t *elf, size_t size, size_t page) 
             if ((p.p_flags & PF_X) && h.e_entry >= p.p_vaddr &&
                 h.e_entry - p.p_vaddr < p.p_memsz) entry = 1;
         } else {
-            if (p.p_offset % 8 || p.p_filesz % sizeof(Elf64_Dyn)) return 0;
-            for (uint64_t j = 0; j < p.p_filesz; j += sizeof(Elf64_Dyn)) {
+            int saw_null = 0;
+            for (uint64_t j = 0; p.p_filesz - j >= sizeof(Elf64_Dyn); j += sizeof(Elf64_Dyn)) {
                 Elf64_Dyn d;
                 memcpy(&d, elf + p.p_offset + j, sizeof d);
-                if (d.d_tag == DT_NULL) break;
+                if (d.d_tag == DT_NULL) { saw_null = 1; break; }
                 if (d.d_tag == DT_FLAGS_1 && (d.d_un.d_val & DF_1_PIE)) return 0;
             }
+            if (!saw_null) return 0;
         }
     }
     if (!entry) return 0;
@@ -105,7 +107,7 @@ static inline int elf_image_valid(const uint8_t *elf, size_t size, size_t page) 
             if (sym.st_name >= strings.sh_size ||
                 !memchr(elf + strings.sh_offset + sym.st_name, 0, strings.sh_size - sym.st_name)) return 0;
             if (sym.st_shndx != SHN_UNDEF && sym.st_shndx != SHN_ABS &&
-                (sym.st_shndx >= h.e_shnum || !elf_loaded_range(elf, &h, sym.st_value, 1))) return 0;
+                (sym.st_shndx >= h.e_shnum || !elf_loaded_range(elf, &h, sym.st_value, 0))) return 0;
         }
     }
     return 1;

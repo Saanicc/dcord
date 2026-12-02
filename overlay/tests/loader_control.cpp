@@ -39,4 +39,17 @@ int main() {
         const uint8_t narrow[] = {0x66, opcode, 0xc0, 1, 2};
         assert(home_bridge::decode_relocatable_instruction(narrow, sizeof narrow) == sizeof narrow);
     }
+    const uint8_t pushes[][7] = {
+        {0x68, 1, 2, 3, 4},
+        {0x66, 0x68, 1, 2},
+        {0x48, 0x68, 1, 2, 3, 4},
+        {0x66, 0x48, 0x68, 1, 2, 3, 4},
+        {0x66, 0x40, 0x68, 1, 2},
+    };
+    const size_t lengths[] = {5, 4, 6, 7, 5};
+    for (size_t i = 0; i < sizeof lengths / sizeof lengths[0]; ++i) {
+        assert(home_bridge::decode_relocatable_instruction(pushes[i], sizeof pushes[i]) == lengths[i]);
+        for (size_t n = 0; n < lengths[i]; ++n)
+            assert(!home_bridge::decode_relocatable_instruction(pushes[i], n));
+    }
 }
