@@ -464,16 +464,26 @@ static void voiceSafety()
     HfpVoice voice(true, 1);
     assert(voice.ready());
     voice.m_out.assign(36, 0x5a); // one 24-byte packet already sent from 60-byte frame
-    voice.m_nextUs = nowUs() - 5000000;
+    const auto deadline = nowUs() - 60000;
+    voice.m_nextUs = deadline;
     int packets = 0;
     std::vector<std::uint8_t> bytes;
     g_iso.write = [&](const std::uint8_t* p, int n) {
         ++packets; bytes.insert(bytes.end(), p + 3, p + n); return true;
     };
     voice.pump(false);
-    assert(packets <= 10 && packets > 0);
+    assert(packets >= 30); // Catch up the 60 ms stall plus the 30 ms lead.
+    assert(voice.m_nextUs == deadline + packets * 3000LL);
     assert(bytes.size() >= 36 && std::all_of(bytes.begin(), bytes.begin() + 36,
                                            [](auto b) { return b == 0x5a; }));
+    HfpVoice cvsd(false, 1);
+    cvsd.m_play.assign(720, 1200); // 90 ms at 8 kHz, including the 60 ms stall.
+    const auto cvsdDeadline = nowUs() - 60000;
+    cvsd.m_nextUs = cvsdDeadline;
+    packets = 0;
+    cvsd.pump(true);
+    assert(packets >= 30 && cvsd.m_play.empty());
+    assert(cvsd.m_nextUs == cvsdDeadline + packets * 3000LL);
     g_iso.write = {};
 }
 

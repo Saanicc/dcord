@@ -99,34 +99,85 @@ static void corePorts()
 
 struct EmptyGame : bluev::IAudioSource {
     int result = -1;
-    int read(float*, std::uint32_t) override { return result; }
+    int read(float* pcm, std::uint32_t) override
+    {
+        if (result > 0) std::fill_n(pcm, result / sizeof(float), 0.25f);
+        return result;
+    }
     bool restart() override { return false; }
     long overruns() override { return 0; }
 };
 static void independentCallClock()
 {
     BtAudioClock clock;
-    assert(clock.frames(1000000, 0, 480) == 0);
-    assert(clock.frames(1010000, 0, 480) == 480);
-    assert(clock.frames(1010000, 0, 480) == 0);
+    assert(clock.frames(1000000, -1, 480) == 0);
+    assert(clock.frames(1010000, -1, 480) == 480);
+    assert(clock.frames(1010000, -1, 480) == 0);
     assert(clock.frames(1010000, 480, 480) == 480);
-    assert(clock.frames(1015000, 0, 480) == 0);
-    assert(clock.frames(1025000, 0, 480) == 240);
+    assert(clock.frames(1015000, -1, 480) == 0);
+    assert(clock.frames(1025000, -1, 480) == 240);
+    // Multiple records drained together must all advance the deadline.
+    assert(clock.frames(1025000, 480, 480) == 480);
+    assert(clock.frames(1025000, 480, 480) == 480);
+    assert(clock.frames(1040000, -1, 480) == 0);
+    assert(clock.frames(1050000, 0, 480) == 0);
+    assert(clock.frames(1050000, -1, 480) == 0);
     EmptyGame game; MixSource source(game); source.call = true;
     float pcm[960]{};
-    for (int result : {-1, 0})
-    {
-        game.result = result;
-        source.m_audioClock.m_next = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count() - 10000;
-        playbackReads = 0;
-        assert(source.read(pcm, sizeof pcm) == sizeof pcm && playbackReads == 1);
-        assert(pcm[959] > 0);
-        assert(source.restart());
-    }
+    source.m_audioClock.m_next = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() - 10000;
+    playbackReads = 0;
+    assert(source.read(pcm, sizeof pcm) == sizeof pcm && playbackReads == 1);
+    assert(pcm[959] > 0); // Closed capture still plays call voice.
+    assert(source.restart());
+    game.result = sizeof pcm;
+    assert(source.read(pcm, sizeof pcm) == sizeof pcm && playbackReads == 2);
+    game.result = 0;
+    source.m_audioClock.m_next = 1; // Empty live capture, even well past deadline.
+    assert(source.read(pcm, sizeof pcm) == 0 && playbackReads == 2);
+    source.call = false; game.result = -1;
+    assert(source.read(pcm, sizeof pcm) == -1 && playbackReads == 2);
     selected = 0; playbackReads = 0;
     assert(source.read(pcm, sizeof pcm) == -1 && playbackReads == 0);
     selected = 1;
+}
+
+static void burstyCaptureClock()
+{
+    BtAudioClock clock;
+    int queued = 0, inserted = 0, trimmed = 0;
+    long captured = 0;
+    // 163 seconds of 40 ms capture bursts, drained as two records, with
+    // empty live reads every 2 ms. Consume at 48 kHz; mirror A2DP's 100 ms
+    // trim threshold to detect added audio accumulating in the queue.
+    for (int ms = 0; ms < 163000; ms += 2)
+    {
+        const std::int64_t now = 1000000 + ms * 1000LL;
+        if (ms % 40 == 0)
+        {
+            for (int frames : {1024, 896})
+            {
+                const int n = clock.frames(now, frames, 1024);
+                assert(n == frames);
+                captured += n;
+                queued += n;
+            }
+        }
+        const int silence = clock.frames(now, 0, 1024);
+        inserted += silence;
+        queued += silence;
+        if (queued > 4800) { trimmed += queued - 2400; queued = 2400; }
+        queued = std::max(0, queued - 96);
+    }
+    assert(captured == 163L * 48000 && inserted == 0 && trimmed == 0 && queued == 0);
+
+    BtAudioClock closed;
+    long callFrames = 0;
+    for (int ms = 0; ms <= 163000; ms += 2)
+        callFrames += closed.frames(1000000 + ms * 1000LL, -1, 1024);
+    assert(callFrames == 163L * 48000); // No capture: call PCM stays clocked.
+    assert(closed.frames(164000000, 480, 1024) == 480);
+    assert(closed.frames(164002000, 0, 1024) == 0); // Resume stops fallback.
 }
 static void orderedBoundedRequests()
 {
@@ -189,6 +240,6 @@ static void cancelledHfpRetry()
 }
 int main()
 {
-    corePorts(); independentCallClock(); orderedBoundedRequests(); cancelledHfpRetry();
-    puts("PASS: independent call clock, bounded ordered requests, cancelled HFP retry");
+    corePorts(); independentCallClock(); burstyCaptureClock(); orderedBoundedRequests(); cancelledHfpRetry();
+    puts("PASS: independent call clock, bursty capture without silence/trim, bounded ordered requests, cancelled HFP retry");
 }

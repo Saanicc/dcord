@@ -131,7 +131,7 @@ class MixSource final : public IAudioSource
         int n = m_game.read(buffer, maxBytes);
         const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-        const int frames = m_audioClock.frames(now, n > 0 ? n / 8 : 0, static_cast<int>(maxBytes / 8));
+        const int frames = m_audioClock.frames(now, n > 0 ? n / 8 : n, static_cast<int>(maxBytes / 8));
         if (call && n <= 0)
         {
             n = frames * 8;
@@ -774,7 +774,7 @@ class Radio
             const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
             const std::size_t frames = output ? static_cast<std::size_t>(audioClock.frames(
-                now, got > 0 ? got / 8 : 0, static_cast<int>(rec.size() / 2))) : 0;
+                now, got > 0 ? got / 8 : got, static_cast<int>(rec.size() / 2))) : 0;
             if (got <= 0) std::fill_n(rec.data(), frames * 2, 0.0f);
             if (frames > 0)
             {

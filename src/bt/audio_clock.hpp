@@ -3,8 +3,9 @@
 #include <algorithm>
 #include <cstdint>
 
-// A 48 kHz source clock. Real capture advances the same deadline as fallback
-// silence, so switching sources cannot consume call PCM twice.
+// A 48 kHz source clock. An empty live source (captured == 0) owns its
+// timeline: capture arrives in bursts, so silence would duplicate late PCM.
+// Only a closed source (captured < 0) permits clocked call-only output.
 class BtAudioClock
 {
   public:
@@ -12,8 +13,14 @@ class BtAudioClock
     {
         if (captured > 0)
         {
-            m_next = nowUs + static_cast<std::int64_t>(captured) * 1000000 / 48000;
+            m_next = std::max(m_next, nowUs) + static_cast<std::int64_t>(captured) * 1000000 / 48000;
             return captured;
+        }
+        if (captured == 0)
+        {
+            // Do not backfill live-source gaps if it subsequently closes.
+            m_next = std::max(m_next, nowUs);
+            return 0;
         }
         if (m_next == 0) m_next = nowUs;
         if (nowUs <= m_next) return 0;

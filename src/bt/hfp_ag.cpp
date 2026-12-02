@@ -941,9 +941,9 @@ void HfpVoice::pump(bool output)
     }
     m_output = output;
     // 24 bytes are 3 ms either way (8000 bytes a second)
-    const auto now = nowUs();
-    if (m_nextUs < now) m_nextUs = now;
-    for (int budget = 10; budget > 0 && now + 30000 > m_nextUs; --budget)
+    // Preserve the 3 ms timeline across poll stalls. Resetting it to now
+    // skips owed packets without consuming their PCM, growing playback delay.
+    while (nowUs() + 30000 > m_nextUs)
     {
         std::uint8_t pkt[3 + kPacket];
         pkt[0] = static_cast<std::uint8_t>(m_handle);
