@@ -68,6 +68,14 @@ int engine_overlay_reload(void) {
 }
 const char *engine_overlay_state(void) { return test_overlay_state; }
 
+static int fail_voice_thread_create, voice_thread_create_failures;
+int voice_test_thread_create(pthread_t *thread, const pthread_attr_t *attr,
+                             void *(*entry)(void *), void *context)
+{
+    if (fail_voice_thread_create) { ++voice_thread_create_failures; return EAGAIN; }
+    return pthread_create(thread, attr, entry, context);
+}
+
 static int failed_fd = -1;
 static int partial_fd = -1;
 static size_t partial_left;
@@ -361,10 +369,20 @@ static void speaking_wakeup(void)
     close(fds[1]);
 }
 
+static void peer_receive_timeout(int fd)
+{
+    const struct timeval timeout = {.tv_sec = 1};
+    assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) == 0);
+    struct timeval actual = {0};socklen_t size = sizeof actual;
+    assert(getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &actual, &size) == 0);
+    assert(actual.tv_sec == 1 && actual.tv_usec == 0);
+}
+
 static int accept_pair(int usb)
 {
     int fds[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    peer_receive_timeout(fds[1]);
     assert(pending_slots[0].fd == -1);
     pending_slots[0].fd = fds[0];
     pending_slots[0].at = now_ms(); // Framed hello needs a second read; start its deadline.
@@ -1574,6 +1592,7 @@ static void universal_mute(void)
 {
     int fds[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    peer_receive_timeout(fds[1]);
     relay_client.fd = fds[0];
     relay_control = -1;
     input_owner = output_owner = ROUTE_APP;
@@ -2415,7 +2434,7 @@ static void relay_call_notices(void)
     int relay = accept_pair(2);relay_test_call(1, start);before = call_audio_notices;
     relay_notice_tick(1, start, "running");
     close(relay);relay_read();
-    relay_notice_tick(1, start + 90000, "running");
+    relay_notice_tick(1, relay_call_deadline, "running");
     assert(call_audio_notices == before + 1);
     relay_test_call(0, start);close(app);read_mic();route_picks(0, 0);
 }
@@ -2445,8 +2464,8 @@ static void relay_output_fallbacks(void)
     route_status(1, "app", 0, 1, "app", 0);
     assert(output_fd == relay_client.fd);
     close(relay);relay_read();
-    // Relay died after the first notice: reselect BT, do not notify twice.
-    relay_notice_tick(1, start + 92000, "running");
+    // Relay died after the first notice: reselect BT after fresh grace, without another notice.
+    relay_notice_tick(1, relay_call_deadline, "running");
     route_status(1, "bluetooth", 1, 1, "bluetooth", 1);
     assert(call_audio_notices == before + 1);
 
@@ -2472,12 +2491,60 @@ static void relay_output_fallbacks(void)
     relay_test_call(0, start + 98000);
     route_status(1, "app", 0, 1, "usb_headset", 1);
 
+    route_picks(3, 3);before = call_audio_notices;
+    relay_test_call(5, start + 98500);relay_notice_tick(5, start + 98500, "off");
+    assert(!relay_output_fallback && call_audio_notices == before);
+    route_picks(1, 3);route_status(1, "app", 0, 3, "bluetooth", 0);
+    assert(!relay_output_fallback); // No inherited headset-only failure flag.
+    relay_test_call(0, start + 98500);
+
     int app = accept_pair(0);route_picks(3, 1);before = call_audio_notices;
     relay_test_call(4, start + 99000);relay_notice_tick(4, start + 99000, "off");
     assert(call_audio_notices == before + 1 && strstr(last_call_audio_notice, "console mic"));
+    assert(!relay_output_fallback); // Mic-only console route cannot arm output fallback.
     relay_test_call(0, start + 100000);close(app);read_mic();
     vau_ext_release(VAU_EXT_BT);vau_ext_release(VAU_EXT_USB);route_picks(0, 0);
     console_mic = (mic_owner){0};
+}
+
+static void relay_reconnect_grace(void)
+{
+    assert(!fake_level_clock);fake_level_clock = 1;
+    (void)vau_ext_acquire(VAU_EXT_BT);route_picks(1, 3);
+    const char *transient[] = {"reloading", "stopped", "running"};
+    for (unsigned i = 0; i < 3; ++i) {
+        fake_level_ms = 1000000 + i * 1000000;
+        relay_test_call(10 + i, fake_level_ms);
+        int relay = accept_pair(2);
+        // A long established call must receive a fresh full grace on actual drop.
+        fake_level_ms += 200000;
+        int before = call_audio_notices;
+        close(relay);relay_read();
+        int64_t deadline = relay_call_deadline;
+        assert(deadline == fake_level_ms + RELAY_GRACE_MS);
+        relay_notice_tick(10 + i, fake_level_ms, transient[i]);
+        relay_notice_tick(10 + i, deadline - 1000, transient[i]);
+        route_status(1, "app", 0, 3, "bluetooth", 0);
+        assert(!relay_output_fallback && call_audio_notices == before);
+        relay_notice_tick(10 + i, deadline, transient[i]);
+        assert(relay_output_fallback && call_audio_notices == before + 1);
+        route_status(1, "bluetooth", 1, 3, "bluetooth", 0);
+        relay_test_call(0, fake_level_ms);
+    }
+    const char *terminal[] = {"failed", "error", "off"};
+    for (unsigned i = 0; i < 3; ++i) {
+        fake_level_ms = 5000000 + i * 1000000;
+        relay_test_call(20 + i, fake_level_ms);
+        int relay = accept_pair(2);fake_level_ms += 200000;
+        close(relay);relay_read();int before = call_audio_notices;
+        relay_notice_tick(20 + i, fake_level_ms, "reloading");
+        assert(!relay_output_fallback && call_audio_notices == before);
+        // Terminal states bypass both fresh grace and the ordinary check throttle.
+        relay_notice_tick(20 + i, fake_level_ms, terminal[i]);
+        assert(relay_output_fallback && call_audio_notices == before + 1);
+        relay_test_call(0, fake_level_ms);
+    }
+    vau_ext_release(VAU_EXT_BT);route_picks(0, 0);fake_level_clock = 0;
 }
 
 static void relay_call_lifecycle(void)
@@ -2532,10 +2599,41 @@ static void relay_call_lifecycle(void)
     relay_notice_tick(second, now_ms() + 200000, "off");
     assert(call_audio_notices == before && !relay_output_fallback);
     relay_notice_tick(replacement, now_ms(), "off");assert(relay_output_fallback);
+    voice_set_self("r14-self");
+    cJSON *moved = cJSON_Parse("{\"user_id\":\"r14-self\",\"channel_id\":\"fallback-moved\",\"session_id\":\"move-session\"}");
+    assert(moved);voice_on_state(moved);cJSON_Delete(moved);
+    unsigned moved_call = voice_call_id();
+    assert(moved_call != replacement && relay_call_active == moved_call && !relay_output_fallback);
+    before = call_audio_notices;
+    relay_notice_tick(replacement, now_ms() + 200000, "off");
+    assert(call_audio_notices == before && !relay_output_fallback);
+    relay_notice_tick(moved_call, now_ms(), "off");assert(relay_output_fallback);
     voice_account_reset();assert(!relay_call_active && !relay_output_fallback);
     before = call_audio_notices;
     relay_notice_tick(replacement, now_ms() + 200000, "off");
     assert(call_audio_notices == before && !relay_output_fallback);
+    voice_join("guild", "thread-fail");
+    cJSON *joining = cJSON_Parse("{\"user_id\":\"r14-self\",\"guild_id\":\"guild\",\"channel_id\":\"thread-fail\",\"session_id\":\"fail-session\"}");
+    assert(joining);voice_on_state(joining);cJSON_Delete(joining);
+    unsigned failed_call = voice_call_id();assert(failed_call && relay_call_active == failed_call);
+    fail_voice_thread_create = 1;int failures = voice_thread_create_failures;
+    cJSON *server = cJSON_Parse("{\"token\":\"test\",\"endpoint\":\"never-connect.invalid\"}");
+    assert(server);voice_on_server(server);cJSON_Delete(server);
+    fail_voice_thread_create = 0;
+    assert(voice_thread_create_failures == failures + 1);
+    assert(!voice_wanted() && !relay_call_active && !relay_output_fallback);
+    char *json = voice_state_json();cJSON *state = cJSON_Parse(json);free(json);
+    assert(state && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(state, "state")), "error"));
+    cJSON_Delete(state);
+    // A late state event may fill desired IDs while V_ERROR stays terminal.
+    cJSON *late = cJSON_Parse("{\"user_id\":\"r14-self\",\"channel_id\":\"late-channel\",\"session_id\":\"late-session\"}");
+    assert(late);voice_on_state(late);cJSON_Delete(late);
+    assert(voice_call_id() && !relay_call_active);
+    json = voice_state_json();state = cJSON_Parse(json);free(json);
+    assert(state && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(state, "state")), "error"));
+    cJSON_Delete(state);before = call_audio_notices;
+    relay_notice_tick(failed_call, now_ms() + 200000, "off");
+    assert(!relay_output_fallback && call_audio_notices == before);
     // Keep the no-poll deferred-leave cases above, but finish this fixture with
     // a confirmed release before restoring its console hooks or changing users.
     voice_leave();
@@ -2557,8 +2655,7 @@ static void wave3_audio_lifetime(void)
     route_status(1, "app", 0, 1, "bluetooth", 1); // R6-3: input availability is unchanged.
     vau_ext_release(VAU_EXT_BT);
     int fds[2];assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
-    const struct timeval timeout = {.tv_sec = 1};
-    assert(setsockopt(fds[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) == 0);
+    peer_receive_timeout(fds[1]);
     relay_client.fd = fds[0];external_select();
     attached = 1;mute = 1;deaf = 0;
     int16_t pcm[2 * VAU_FRAME];memset(pcm, 0x11, sizeof pcm);
@@ -2656,6 +2753,7 @@ int main(void)
     parked_controller_routes();
     relay_call_notices();
     relay_output_fallbacks();
+    relay_reconnect_grace();
     relay_call_lifecycle();
     partial_playback();
     split_routes();

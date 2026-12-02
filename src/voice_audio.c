@@ -51,6 +51,7 @@ int sceUserServiceGetForegroundUser(int32_t *user);
 #define SPEAK_MS 300
 #define KEEPALIVE_MS 5000
 #define REQ_CAP 8
+#define RELAY_GRACE_MS 90000
 #define TICK_MS 20
 
 // ---- pure pieces ---------------------------------------------------------------
@@ -266,6 +267,11 @@ static pcm_clients audio_clients = PCM_CLIENTS_INIT;
 #endif
 // Framed transport stays outside raw PCM byte alignment.
 static pcm_client relay_client = PCM_CLIENT_INIT;
+// Engine mutex held. Call intent survives voice reconnects; reset only after leaving.
+static unsigned relay_call_active;
+static int relay_call_notified, relay_output_fallback;
+static int64_t relay_call_deadline, relay_next_check;
+
 static voice_relay_parser relay_parser, relay_sent_parser;
 static unsigned relay_status_flags;
 static mic_owner console_mic;
@@ -555,6 +561,10 @@ static void relay_drop(void)
     // No ACK/EOF path remains after any core-side disconnect.
     mic_owner_gone(&console_mic, MIC_RELAY);
     if (relay_client.fd >= 0) {
+        if (relay_call_active) {
+            relay_call_deadline = now_ms() + RELAY_GRACE_MS;
+            relay_next_check = 0;
+        }
         close(relay_client.fd);
         LOG("voice relay: disconnected");
     }
@@ -675,10 +685,6 @@ static void relay_read(void)
     }
 }
 
-// Engine mutex held. Call intent survives voice reconnects; reset only after leaving.
-static unsigned relay_call_active;
-static int relay_call_notified, relay_output_fallback;
-static int64_t relay_call_deadline, relay_next_check;
 static int relay_headset_owner(void)
 {
     unsigned playable = ext_available & ~ext_no_speaker;
@@ -695,7 +701,7 @@ void vau_call_intent(unsigned call)
         int was_fallback = relay_output_fallback;
         relay_call_active = call;
         relay_call_notified = relay_output_fallback = 0;
-        relay_call_deadline = call ? now_ms() + 90000 : 0;
+        relay_call_deadline = call ? now_ms() + RELAY_GRACE_MS : 0;
         relay_next_check = 0;
         if (was_fallback) external_select();
     }
@@ -713,14 +719,16 @@ static void relay_notice_tick(unsigned call, int64_t now, const char *state)
         }
         return;
     }
-    if (now < relay_next_check) return;
+    int terminal = !strcmp(state, "failed") || !strcmp(state, "error") || !strcmp(state, "off");
+    if (!terminal && now < relay_next_check) return;
     relay_next_check = now + 1000;
     // Re-evaluate missing playback even after a relay connected or a notice was
     // sent. Only notification delivery is suppressed for the rest of the call.
-    if (strcmp(state, "failed") && strcmp(state, "error") && strcmp(state, "off") &&
-        now < relay_call_deadline) return;
+    if (!terminal && now < relay_call_deadline) return;
     int console_route = output_owner == ROUTE_APP || input_owner == ROUTE_APP;
-    relay_output_fallback = 1;
+    if (output_owner == ROUTE_APP || speaker_choice == 1 ||
+        (!cv_usb_audio_enabled() && speaker_choice == 2))
+        relay_output_fallback = 1;
     external_select();
     int switched = speaker_fallback &&
                    (speaker_choice == 1 || (!cv_usb_audio_enabled() && speaker_choice == 2)) &&
