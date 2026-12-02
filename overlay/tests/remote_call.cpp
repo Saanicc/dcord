@@ -14,6 +14,7 @@
 #include <cstring>
 #include <ctime>
 #include <initializer_list>
+#include <type_traits>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 
@@ -38,7 +39,7 @@ static int fake_clock_gettime(clockid_t, struct timespec* ts) {
     ts->tv_nsec = static_cast<long>((fake_time_ms % 1000) * 1000000);
     return 0;
 }
-extern "C" { volatile sig_atomic_t overlay_abort_requested = 0; }
+extern "C" { int overlay_abort_requested = 0; }
 #define clock_gettime fake_clock_gettime
 #define kill fake_kill
 #define PT_HOST_TEST
@@ -46,6 +47,13 @@ extern "C" { volatile sig_atomic_t overlay_abort_requested = 0; }
 #undef PT_HOST_TEST
 #undef kill
 #undef clock_gettime
+
+// Fixed argument types reject the former variadic ABI at compile time.
+using Syscall = long (*)(pid_t, int, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+using Call = long (*)(pid_t, intptr_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static_assert(std::is_same_v<decltype(&pt_syscall), Syscall>);
+static_assert(std::is_same_v<decltype(&pt_cleanup_syscall), Syscall>);
+static_assert(std::is_same_v<decltype(&pt_call), Call>);
 
 namespace {
 
@@ -142,7 +150,7 @@ int pt_step_timeout(pid_t pid, unsigned timeout_ms) {
     assert(pid == kPid && g.pid_in_syscall);
     ++g.step_calls;
     g.last_step_timeout = timeout_ms;
-    if (g.abort_step) overlay_abort_requested = 1;
+    if (g.abort_step) overlay_cancel();
     if (g.slow_steps || g.abort_step) {
         fake_time_ms += timeout_ms < 2900 ? timeout_ms : 2900;
         return 0; // Successful stop, unchanged RSP: cumulative latency.
@@ -157,6 +165,8 @@ int pt_step_timeout(pid_t pid, unsigned timeout_ms) {
         g.pid_regs.r_rax = g.mmap_result;
     else if (g.active_sysno == SYS_munmap)
         g.pid_regs.r_rax = g.munmap_result;
+    else if (g.pid_regs.r_rip == static_cast<std::int64_t>(kEntry))
+        g.pid_regs.r_rax = g.trap_rax;
     else
         assert(!"unexpected syscall");
     return 0;
@@ -221,12 +231,14 @@ int pt_setregs(pid_t target, const struct reg* r) {
             g.active_sysno = static_cast<int>(r->r_rax);
             if (g.active_sysno == SYS_mmap) {
                 assert(r->r_rsi == 128 * 1024);
+                assert(r->r_r8 == -1 && r->r_r9 == 0);
                 ++g.mmap_calls;
             } else if (g.active_sysno == SYS_munmap) {
                 assert(r->r_rdi == kFakeStack && r->r_rsi == 128 * 1024);
                 ++g.munmap_calls;
             } else {
                 assert(r->r_rip == kEntry); // pt_call regression
+                assert(r->r_rflags == (g.pid_orig_regs.r_rflags & ~(1LL << 10)));
             }
             g.pid_regs = *r;
             return 0;
@@ -282,7 +294,7 @@ int pt_wait_stop(pid_t pid, int* status, unsigned timeout_ms) {
             return 0;
         }
         if (g.abort_wait_at_ms && fake_time_ms >= g.abort_wait_at_ms)
-            overlay_abort_requested = 1;
+            overlay_cancel();
         errno = ETIMEDOUT;
         return -1;
     }
@@ -304,6 +316,17 @@ int pt_wait_stop(pid_t pid, int* status, unsigned timeout_ms) {
 } // extern "C"
 
 int main() {
+    // pt_call clears only DF for execution and restores the complete saved flags.
+    for (bool df : {false, true}) for (bool abort : {false, true}) {
+        reset_fake();
+        g.pid_orig_regs.r_rflags = static_cast<std::int64_t>(0x202ULL | kDirtyFlags);
+        if (!df) g.pid_orig_regs.r_rflags &= ~(1LL << 10);
+        g.pid_regs = g.pid_orig_regs;
+        g.abort_step = abort;
+        assert(pt_call(kPid, kEntry, 0, 0, 0, 0, 0, 0) == (abort ? -1 : g.trap_rax));
+        assert(g.step_calls == 1 && !pt_regs_dirty());
+        assert(std::memcmp(&g.pid_regs, &g.pid_orig_regs, sizeof(reg)) == 0);
+    }
     // Both entry points share one deadline; waits shrink to remaining budget.
     for (bool syscall_call : {false, true}) {
         reset_fake();
@@ -331,6 +354,11 @@ int main() {
     g.step_delay_ms = 12000;
     assert(pt_mmap(kPid, 0, 128*1024, 0, 0, -1, 0) == kFakeStack);
     assert(fake_time_ms == 12000 && !pt_regs_dirty());
+
+    // Narrow signed arguments undergo the fixed uint64_t parameter conversion.
+    reset_fake();
+    assert(pt_syscall(kPid, SYS_mmap, 0, 128 * 1024, 0, 0, -1, 0) == kFakeStack);
+    assert(!pt_regs_dirty());
 
     // Real cancellable wait helper: deadline does not reset per polling slice.
     reset_fake();
@@ -549,7 +577,7 @@ int main() {
     //     syscall releases a known mapping and restores the target registers.
     {
         reset_fake();
-        overlay_abort_requested = 1;
+        overlay_cancel();
         assert(pt_mmap(kPid, 0, 128 * 1024, 0, 0, -1, 0) == -1);
         assert(g.mmap_calls == 0 && g.step_calls == 0);
         assert(pt_munmap_cleanup(kPid, kFakeStack, 128 * 1024) == 0);
@@ -561,7 +589,7 @@ int main() {
     // 15. Cleanup carries one short deadline of its own.
     {
         reset_fake();
-        overlay_abort_requested = 1;
+        overlay_cancel();
         g.cleanup_slow_steps = true;
         assert(pt_munmap_cleanup(kPid, kFakeStack, 128 * 1024) == -1);
         assert(fake_time_ms == PT_CLEANUP_TIMEOUT_MS && !pt_regs_dirty());
@@ -583,7 +611,7 @@ int main() {
     //     stops at abort + PT_CLEANUP_WINDOW_MS instead of 2 s per call.
     {
         reset_fake();
-        overlay_abort_requested = 1;
+        overlay_cancel();
         g.cleanup_slow_steps = true;
         for (int i = 0; i < 8; ++i)
             (void)pt_munmap_cleanup(kPid, kFakeStack, 128 * 1024);

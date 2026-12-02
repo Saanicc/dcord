@@ -25,7 +25,7 @@ int pt_detach(pid_t pid, int sig);
 int pt_step(pid_t pid);
 int pt_step_timeout(pid_t pid, unsigned timeout_ms);
 int pt_cleanup_step_timeout(pid_t pid, unsigned timeout_ms);
-long pt_call(pid_t pid, intptr_t addr, ...);
+long pt_call(pid_t pid, intptr_t addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 int pt_continue(pid_t pid, int sig);
 
 int pt_follow_fork(pid_t pid);
@@ -51,8 +51,8 @@ short pt_getshort(pid_t pid, intptr_t addr);
 int   pt_getint(pid_t pid, intptr_t addr);
 long  pt_getlong(pid_t pid, intptr_t addr);
 
-long pt_syscall(pid_t pid, int sysno, ...);
-long pt_cleanup_syscall(pid_t pid, int sysno, ...);
+long pt_syscall(pid_t pid, int sysno, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+long pt_cleanup_syscall(pid_t pid, int sysno, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 intptr_t pt_resolve(pid_t pid, const char* nid);
 int pt_backtrace(pid_t pid, char* addr2line, size_t size);
 

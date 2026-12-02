@@ -24,4 +24,5 @@ jobs:
           sudo apt-get install --no-install-recommends -y clang libclang-rt-dev zlib1g-dev
       - run: make -C overlay test
         env:
+          CC: clang
           CXX: clang++

@@ -234,6 +234,7 @@ long fake_syscall(long number, ...)
         assert(pid != 100007 || !t.a_in_kernel); // syscall return must not overwrite restored registers
         if (((struct reg *)addr)->r_rip == 0x600000) {
             struct journal j; journal_load(active_ctx, &j); assert(j.regs_dirty);
+            assert(!(((struct reg *)addr)->r_rflags & (1 << 10)));
         }
         if (t.running || !t.waited) { errno = EBUSY; return -1; }
         t.setregs_calls++;
@@ -358,6 +359,7 @@ static void setup(sl_inject *ctx)
     t.ymm_active = 1;
     memset(t.ymm, 0x6b, sizeof t.ymm);
     t.attached = 1;
+    t.regs.r_rflags = (1 << 10) | 0x202;
     t.regs.r_rip = original_rip;
     t.regs.r_rsp = (int64_t)(stack_mem + 0x800);
     t.regs.r_rax = 77, t.regs.r_rdi = 5, t.regs.r_rbx = 99;
@@ -377,6 +379,7 @@ static struct reg original_regs(void)
 {
     struct reg r;
     memset(&r, 0, sizeof r);
+    r.r_rflags = (1 << 10) | 0x202;
     r.r_rip = original_rip, r.r_rsp = (int64_t)(stack_mem + 0x800), r.r_rax = 77, r.r_rdi = 5, r.r_rbx = 99;
     return r;
 }

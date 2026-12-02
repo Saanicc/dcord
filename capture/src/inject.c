@@ -831,6 +831,7 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
     call.r_r8  = (int64_t)args[4];
     call.r_r9  = (int64_t)args[5];
     call.r_rax = 0;
+    call.r_rflags &= ~((uint64_t)1 << 10); /* SysV function entry requires DF clear. */
 
     ctx->stage = "set-regs";
     j->regs_dirty = 1;
