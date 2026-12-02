@@ -439,6 +439,17 @@ static void test_r1_4_golive_and_getters(void)
     n = drain_gw_ops(ops);
     assert(n == 0);
 
+    // A stopped old connection still owns running during a rejected restart.
+    pthread_mutex_lock(&lock);
+    running = 1;
+    pthread_mutex_unlock(&lock);
+    assert(stream_golive(1, &why) == -1);
+    assert(!want && running && !strcmp(stream_state(), "off"));
+    pthread_mutex_lock(&lock);
+    running = 0;
+    pthread_mutex_unlock(&lock);
+    drain_gw_ops(ops);
+
     // 5. Not in a call fails before starting broadcast.
     fake_bc_mode = BC_START_OK;
     fake_voice_in_call = 0;

@@ -176,8 +176,13 @@ static void mic_ownership(){
     // Real failed open reports unavailable; retry announces recovery on same link.
     mic_open_result=-1;r.wanted=2;sent.clear();
     assert(r.update_audio()&&r.unavailable&&r.in<0);
-    r.wanted=0;r.mic_retry_at=0;assert(r.update_audio()&&!r.unavailable&&r.in<0);
-    mic_open_result=23;r.wanted=2;assert(r.update_audio()&&r.in==23);
+    const unsigned failed_opens=mic_opens;
+    assert(!(r.wanted&2));
+    mic_open_result=23;r.mic_retry_at=0;
+    assert(r.update_audio()&&!r.unavailable&&r.in<0&&mic_opens==failed_opens);
+    assert(r.update_audio()&&r.in<0&&mic_opens==failed_opens);
+    assert(RelayWorker::frame(&r,'C',2,generation,4));
+    assert(r.update_audio()&&r.in==23&&mic_opens==failed_opens+1);
     r.wanted=0;assert(r.update_audio()&&r.in<0);
     r.fd=-1;
 }

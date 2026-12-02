@@ -1295,6 +1295,7 @@ int stream_golive(int on, const char **why)
     // after this lock is released. Serialize capture startup with stop and teardown.
     if (bc_start() != 0) {
         stream_stop_locked();
+        set_state_locked("off", "");
         pthread_mutex_unlock(&lock);
         if (why)
             *why = bc_error();

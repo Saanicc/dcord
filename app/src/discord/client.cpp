@@ -288,6 +288,8 @@ std::size_t upload_core_bytes(const char *data, std::size_t size, std::int64_t d
         }
         if (ready == 0 || (revents & (POLLERR | POLLHUP | POLLNVAL)))
             break;
+        if (ops.now_ms() >= deadline_ms)
+            break;
         err = 0;
         const ssize_t w = ops.send_nb(data + sent, size - sent, err);
         if (w > 0)

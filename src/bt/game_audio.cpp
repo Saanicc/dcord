@@ -23,6 +23,7 @@ void gaTestTvCall();
 void gaTestTvOffWait();
 void gaTestTvDeferred();
 void gaTestTvInitFailed();
+void gaTestTvIdleWait(bool);
 #define GA_LOG(...) gaTestLog(__VA_ARGS__)
 extern "C" {
 int sceAudioOutInit(void);
@@ -526,7 +527,11 @@ class GameAudio
                 m_nextTry = Clock::time_point();
                 m_closed.notify_all();
                 tvMute(lock); // nobody left: never stay muted
-                if (m_tvMuted || m_tvRecover) // the delayed unmute still has to happen while nobody holds a reader
+                const bool retryTv = m_tvMuted || m_tvMayMuted || m_tvRecover;
+#ifdef GA_TEST
+                gaTestTvIdleWait(retryTv);
+#endif
+                if (retryTv) // the delayed unmute still has to happen while nobody holds a reader
                 {
                     const auto pollAt = Clock::now() + std::chrono::milliseconds(250);
                     m_wake.wait_until(lock, m_tvRecover ? std::min(pollAt, m_tvRecoverAt) : pollAt, [this] {
@@ -541,7 +546,7 @@ class GameAudio
             {
                 if (Clock::now() < m_nextTry)
                 {
-                    if (m_tvMuted || m_tvRecover) // muted: keep checking the delayed unmute during the backoff
+                    if (m_tvMuted || m_tvMayMuted || m_tvRecover) // muted: keep checking the delayed unmute during the backoff
                     {
                         m_wake.wait_until(lock, std::min(m_nextTry, Clock::now() + std::chrono::milliseconds(250)));
                         continue;

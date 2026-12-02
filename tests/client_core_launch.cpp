@@ -160,6 +160,15 @@ void test_upload_deadline()
 {
     const std::string payload = "0123456789abcdef";
 
+    for (int deadline : {200, 201}) {
+        FakeUploadOps ops;
+        ops.poll_step_ms = 100;
+        const auto sent = discord::upload_core_bytes(payload.data(), 8, deadline, ops);
+        assert(sent == (deadline == 200 ? 4u : 8u));
+        assert(ops.send_calls == (deadline == 200 ? 1 : 2));
+        assert(ops.received == payload.substr(0, sent));
+    }
+
     // Nonblocking EINPROGRESS connect + EINTR + short writes + EAGAIN completes within deadline.
     {
         FakeUploadOps ops;

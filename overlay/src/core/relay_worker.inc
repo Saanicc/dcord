@@ -89,7 +89,7 @@ struct RelayWorker {
             int user=-1;int rc=fn<int(*)(int*)>(UserGetForegroundUser)(&user);
             in=rc==0?fn<Open>(AudioInOpen)(user,0,0,256,48000,1):-1;
             note("RELAY AudioIn open user=0x%x user_rc=0x%x rc=0x%x",unsigned(user),unsigned(rc),unsigned(in));
-            if(in<0){unavailable=true;mic_retry_at=now_ms()+2000;}
+            if(in<0){wanted&=~2u;unavailable=true;mic_retry_at=now_ms()+2000;}
             if(!report())return false;
         }
         return true;

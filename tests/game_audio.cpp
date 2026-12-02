@@ -18,8 +18,9 @@ struct TvFake
     std::atomic<int> markerAttempts{0}, markerFailureLogs{0}, mutedLogs{0}, audioErrorLogs{0};
     std::atomic<bool> headset{false}, failMarker{false}, blockInit{false}, initBlocked{false};
     std::atomic<bool> holdInitCleanup{false}, initCleanupBlocked{false};
-    std::atomic<int> admitted{0}, offWaiting{0}, deferred{0};
+    std::atomic<int> admitted{0}, offWaiting{0}, deferred{0}, idleWait{0};
 } tv;
+void gaTestTvIdleWait(bool retry) { tv.idleWait = retry ? 2 : 1; }
 void gaTestTvCall() { ++tv.admitted; }
 void gaTestTvOffWait() { ++tv.offWaiting; }
 void gaTestTvDeferred() { ++tv.deferred; }
@@ -215,6 +216,37 @@ bool increasing(const std::vector<unsigned>& v)
 namespace {
 struct GameAudioTest
 {
+    static void holderless_uncertain_mute()
+    {
+        Fake lib;
+        tv.idleWait = 0;
+        GameAudio game(lib, [] { return true; }, quick());
+        assert(until([] { return tv.idleWait != 0; }));
+        std::unique_lock<std::mutex> lock(game.m_mutex);
+        game.m_tvDirectory = "test-data";
+        game.m_tvAppReady = true;
+        game.m_slot[0].used = game.m_slot[0].headset = true;
+        game.m_slot[0].active = Clock::now();
+        tv.headset = true;tv.muteRc = -1;
+        game.tvMute(lock);
+        assert(game.m_tvMayMuted && !game.m_tvMuted);
+        game.m_tvInitRetryAt = Clock::time_point::max(); // Freeze retry until explicitly advanced.
+        game.m_slot[0].used = false;
+        assert(game.m_holders == 0);
+        tv.headset = false;tv.idleWait = 0;
+        // Wake the initial indefinite wait using its existing recovery predicate.
+        game.m_tvRecover = true;
+        game.m_wake.notify_all();
+        lock.unlock();
+        assert(until([] { return tv.idleWait != 0; }));
+        lock.lock();
+        assert(tv.idleWait == 2 && game.m_tvMayMuted && !game.m_tvRecover);
+        // Advance retry explicitly and run the same restoration operation, still holderless.
+        game.m_tvInitRetryAt = Clock::time_point();
+        game.tvMute(lock);
+        assert(!game.m_tvMayMuted && !game.m_tvMuted && tv.marker == 0);
+        tv.muteRc = 0;
+    }
     static void generation_and_verification()
     {
         Fake lib;GameAudio game(lib, [] { return true; }, quick());
@@ -241,6 +273,7 @@ struct GameAudioTest
 
 int main()
 {
+    GameAudioTest::holderless_uncertain_mute();
     GameAudioTest::generation_and_verification();
     int cases = 0;
     // R4-2: failed normal unmute retries without a new wanted-state transition.

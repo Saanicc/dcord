@@ -14,11 +14,16 @@
 #include <string>
 #include <thread>
 #include <vector>
+#define BT_RADIO_TEST 1
 #define private public
 #include "../src/bt/headset.cpp"
 #undef private
 #include <unistd.h>
 
+namespace {
+static bool shutdownOnAccept;
+void btTestRequestAccepted() { if (shutdownOnAccept) g_shutdown = true; }
+}
 static int playbackReads, selected = 1, coreLogLines;
 extern "C" {
 void log_printf(const char*, ...) { ++coreLogLines; }
@@ -157,6 +162,15 @@ static void orderedBoundedRequests()
     g_queue.push_back({Cmd::Disconnect}); g_queue.push_back({Cmd::Connect, other});
     requests = takeSessionRequests(&peer);
     assert(requests.disconnect && requests.stop && g_queue.front().cmd == Cmd::Connect);
+    g_queue.clear();
+    assert(hs_power(1) == 0);
+    g_queue.clear();
+    shutdownOnAccept = true;
+    assert(hs_power(0) == 0 && g_shutdown.load());
+    shutdownOnAccept = false;
+    assert(access(g_onFile.c_str(), F_OK) != 0); // Accepted user off persists despite shutdown.
+    g_shutdown = false;g_queue.clear();
+    assert(hs_power(1) == 0);
     g_shutdown = true;
     assert(hs_scan() == -1 && hs_power(1) == -1);
     // Shutdown must preserve the saved power preference.

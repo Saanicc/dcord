@@ -1694,6 +1694,20 @@ static void *engine_main(void *arg)
     return NULL;
 }
 
+// Bind slow overlay observations to the pick that existed before the read.
+static void relay_service_check(void)
+{
+    pthread_mutex_lock(&mu);
+    unsigned call = relay_call_active;
+    unsigned pick_seq = relay_pick.seq;
+    pthread_mutex_unlock(&mu);
+    const char *state = overlay_state();
+    pthread_mutex_lock(&mu);
+    if (relay_pick.pending && relay_pick.preference_token && relay_pick.seq == pick_seq && !strcmp(state, "off")) relay_pick_finish(0, "overlay off");
+    relay_notice_tick(call, now_ms(), state);
+    pthread_mutex_unlock(&mu);
+}
+
 // Disk, preferences and loader calls never run on the 20 ms audio clock.
 static void *relay_service_main(void *unused)
 {
@@ -1702,14 +1716,7 @@ static void *relay_service_main(void *unused)
     for (;;) {
         relay_pick_service();
         if (now_ms() >= next_check) {
-            pthread_mutex_lock(&mu);
-            unsigned call = relay_call_active;
-            pthread_mutex_unlock(&mu);
-            const char *state = overlay_state();
-            pthread_mutex_lock(&mu);
-            if (relay_pick.pending && !strcmp(state, "off")) relay_pick_finish(0, "overlay off");
-            relay_notice_tick(call, now_ms(), state);
-            pthread_mutex_unlock(&mu);
+            relay_service_check();
             next_check = now_ms() + 1000;
         }
         usleep(20000);
@@ -2294,6 +2301,7 @@ int vau_relay_pick(int input)
     relay_pick.seq++;
     relay_pick.input = !!input;
     relay_pick.pending = 1;
+    relay_pick.preference_token = 0;
     relay_pick.result = "pending";
     relay_pick.deadline = now_ms() + 90000;
     int connected = relay_client.fd >= 0;

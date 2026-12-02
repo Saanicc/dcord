@@ -19,7 +19,6 @@ struct HfpSdpReply
         const std::size_t length = pdu[7 + count];
         if (length > 16 || pdu.size() != 8 + count + length || (count == 0 && length != 0)) return false;
         std::vector<std::uint8_t> next(pdu.begin() + 8 + count, pdu.end());
-        if (!next.empty() && next == continuation) return false;
         attributes.insert(attributes.end(), pdu.begin() + 7, pdu.begin() + 7 + count);
         continuation = std::move(next);
         return true;

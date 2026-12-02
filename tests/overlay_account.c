@@ -690,6 +690,7 @@ int main(void)
         overlay_lifecycle_step(&lc, 6000, gen_c2, 1, 0, lc_up_state, 0, &lc_ops);
         overlay_lifecycle_step(&lc, 10000, gen_c2, 1, 0, lc_up_state, 0, &lc_ops);
         assert(lc_reload_calls == 0);
+        assert(lc_launch_calls == 1 && lc.launched && !lc.reload_at && !lc.reload_toggle_gen);
     }
 
     puts("overlay account reset, fetch merge/selection, cmd EOF, status freshness, bounded post queue and worker lifecycle passed");

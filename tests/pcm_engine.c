@@ -32,6 +32,7 @@ static ssize_t engine_recv(int fd, void *bytes, size_t count, int flags);
 static ssize_t engine_send(int fd, const void *bytes, size_t count, int flags);
 static int engine_encode(OpusEncoder *encoder, const opus_int16 *pcm, int frames,
                          unsigned char *data, opus_int32 max_bytes);
+#define prefs_overlay_preview engine_prefs_overlay_preview
 #define prefs_overlay_finish engine_prefs_overlay_finish
 #define notify_call_audio engine_notify_call_audio
 #define overlay_reload engine_overlay_reload
@@ -47,8 +48,20 @@ static int engine_encode(OpusEncoder *encoder, const opus_int16 *pcm, int frames
 #undef send
 #undef overlay_reload
 #undef overlay_state
+#undef prefs_overlay_preview
 #undef prefs_overlay_finish
 #undef notify_call_audio
+static int check_unarmed_preview, check_unarmed_reload;
+uint64_t prefs_overlay_preview(void);
+uint64_t engine_prefs_overlay_preview(void) {
+    if (check_unarmed_preview) {
+        assert(relay_pick.pending && relay_pick.preference_token == 0);
+        relay_service_check();
+        assert(relay_pick.pending && !strcmp(relay_pick.result, "pending"));
+        check_unarmed_preview = 0;
+    }
+    return prefs_overlay_preview();
+}
 int prefs_overlay_finish(uint64_t token, const char *route);
 int engine_prefs_overlay_finish(uint64_t token, const char *route) {
     assert(pthread_mutex_trylock(&mu) == 0);pthread_mutex_unlock(&mu);
@@ -64,9 +77,23 @@ void engine_notify_call_audio(const char *text)
 static const char *test_overlay_state = "reloading";
 int engine_overlay_reload(void) {
     assert(pthread_mutex_trylock(&mu) == 0);pthread_mutex_unlock(&mu);
+    if (check_unarmed_reload) {
+        assert(relay_pick.pending && relay_pick.preference_token == 0);
+        relay_service_check();
+        assert(relay_pick.pending && !strcmp(relay_pick.result, "pending"));
+        check_unarmed_reload = 0;
+    }
     ++reload_calls;return reload_result;
 }
-const char *engine_overlay_state(void) { return test_overlay_state; }
+static int pick_during_overlay_read;
+const char *engine_overlay_state(void) {
+    const char *observed = test_overlay_state;
+    if (pick_during_overlay_read) {
+        pick_during_overlay_read = 0;
+        assert(vau_relay_pick(1) == 0);
+    }
+    return observed;
+}
 
 static int fail_voice_thread_create, voice_thread_create_failures;
 int voice_test_thread_create(pthread_t *thread, const pthread_attr_t *attr,
@@ -1425,6 +1452,26 @@ static void relay_picks(void)
     assert(!strcmp(relay_pick.result, "pending") && prefs_get("overlay") == 1);
     relay_pick.deadline = now_ms() - 1; relay_tick(); relay_pick_service();
     assert(!strcmp(relay_pick.result, "failed") && prefs_get("overlay") == 0);
+    // The off observation predates the new pick created inside overlay_state().
+    test_overlay_state = "off";
+    pick_during_overlay_read = 1;
+    unsigned old_seq = relay_pick.seq;
+    relay_service_check();
+    assert(relay_pick.seq == old_seq + 1 && relay_pick.pending);
+    assert(!strcmp(relay_pick.result, "pending"));
+    relay_service_check(); // Same sequence: off must still cancel it.
+    assert(!relay_pick.pending && !strcmp(relay_pick.result, "failed"));
+    relay_pick_service();
+    // Reuse leaves an old token: both pre-preview and reload observations stay unarmed.
+    assert(relay_pick.preference_token != 0);
+    check_unarmed_preview = check_unarmed_reload = 1;
+    assert(vau_relay_pick(0) == 0);
+    assert(!check_unarmed_preview && !check_unarmed_reload && relay_pick.pending);
+    assert(relay_pick.preference_token != 0);
+    relay_service_check();
+    assert(!relay_pick.pending && !strcmp(relay_pick.result, "failed"));
+    relay_pick_service();
+    test_overlay_state = "reloading";
     route_picks(0, 0);
 }
 

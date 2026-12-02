@@ -57,9 +57,16 @@ static void continuedSdp()
     const std::vector<std::uint8_t> first{7, 0, 1, 0, 8, 0, 4, 0x35, 5, 0x19, 0, 1, 0xaa};
     const std::vector<std::uint8_t> second{7, 0, 2, 0, 6, 0, 3, 3, 8, 7, 0};
     assert(reply.append(first, 1) && reply.channel() == 0);
-    assert(!reply.append(first, 1)); // repeated continuation token
+    const std::vector<std::uint8_t> stalled{7, 0, 2, 0, 4, 0, 0, 1, 0xaa};
+    assert(!reply.append(stalled, 2)); // No attributes added, even with a valid token.
     assert(!reply.append(second, 3)); // mismatched transaction
     assert(reply.append(second, 2) && reply.channel() == 7);
+    // Split a valid descriptor over three replies carrying the same token.
+    HfpSdpReply repeated;
+    assert(repeated.append({7,0,1,0,6,0,2,0x35,5,1,0xaa}, 1));
+    assert(repeated.append({7,0,2,0,6,0,2,0x19,0,1,0xaa}, 2));
+    auto final = second;final[2] = 3;
+    assert(repeated.append(final, 3) && repeated.channel() == 7);
     HfpSdpReply oversized; oversized.attributes.resize(4096);
     assert(!oversized.append(second, 2));
     HfpSdpReply malformed; malformed.attributes = {0x35, 6, 0x19, 0, 3, 8, 7};

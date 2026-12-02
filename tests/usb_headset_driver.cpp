@@ -51,6 +51,9 @@ std::atomic<unsigned> empty_opendir_calls{0};
 std::atomic<unsigned> post_empty_scan_sleeps{0};
 std::atomic<unsigned> open_calls{0};
 std::atomic<unsigned> do_request_calls{0};
+std::atomic<unsigned> descriptor_calls{0}, plugtime_calls{0};
+std::atomic<bool> seed_active_pending{false}, active_pending_seeded{false}, active_pending_cleared{false};
+std::atomic<bool> watch_choice_reset{false}, choice_pending_cleared{false};
 std::atomic<unsigned> fs_stop_calls{0};
 std::atomic<unsigned> fs_close_calls{0};
 std::atomic<unsigned> fs_uninit_calls{0};
@@ -69,6 +72,7 @@ struct FakeDev {
     std::string node;
     uint16_t vid = 0x0b0e, pid = 0x0e37, bcd_usb = 0x0200;
     uint32_t plugtime = 100;
+    bool fail_plugtime = false;
     std::vector<uint8_t> config_desc;
     int busy_count = 0; // returns EBUSY this many times on open
     bool fail_open_permanently = false;
@@ -149,6 +153,9 @@ void reset()
     post_empty_scan_sleeps = 0;
     open_calls = 0;
     do_request_calls = 0;
+    descriptor_calls = plugtime_calls = 0;
+    seed_active_pending = active_pending_seeded = active_pending_cleared = false;
+    watch_choice_reset = choice_pending_cleared = false;
     fs_stop_calls = 0;
     fs_close_calls = 0;
     fs_uninit_calls = 0;
@@ -349,6 +356,7 @@ static int fake_ioctl(int fd, unsigned long req, ...)
     fake::FakeDev& dev = dit->second;
 
     if (req == USB_GET_DEVICE_DESC) {
+        fake::descriptor_calls.fetch_add(1);
         if (dev.on_probe_desc) dev.on_probe_desc(dev);
         if (dev.desc_delay_us) fake::now_us.fetch_add(dev.desc_delay_us);
         auto *id = static_cast<usb_device_descriptor *>(arg);
@@ -378,6 +386,8 @@ static int fake_ioctl(int fd, unsigned long req, ...)
         return 0;
     }
     if (req == USB_GET_PLUGTIME) {
+        fake::plugtime_calls.fetch_add(1);
+        if (dev.fail_plugtime) { errno = ENOTTY; return -1; }
         *static_cast<uint32_t *>(arg) = dev.plugtime;
         return 0;
     }
@@ -574,6 +584,29 @@ static int fake_ioctl(int fd, unsigned long req, ...)
 }
 
 #define __PROSPERO__ 1
+// Observe supervisor-owned retry state before its next virtual-time sleep.
+template<class Pending, class Devices, class Streams>
+static void usb_headset_test_supervisor(Pending& pending, const Devices& devices, const Streams& streams, std::mutex& mutex)
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    if (fake::watch_choice_reset.load()) {
+        for (const auto& d : devices) if (!d.exhausted && !d.handback_failed) {
+            assert(std::none_of(pending.begin(), pending.end(), [&](const auto& p) { return p.name == d.status.node; }));
+            fake::choice_pending_cleared = true;
+        }
+    }
+    for (const auto& stream : streams) if (stream && stream->ready) {
+        const std::string node = stream->device.node;
+        if (fake::seed_active_pending.exchange(false)) {
+            pending.push_back({node, 0u, 0u});
+            fake::active_pending_seeded = true;
+        } else if (fake::active_pending_seeded.load() &&
+            std::none_of(pending.begin(), pending.end(), [&](const auto& p) { return p.name == node; })) {
+            fake::active_pending_cleared = true;
+        }
+    }
+}
+#define USB_HEADSET_TEST 1
 #define private public
 #define ioctl fake_ioctl
 #define open fake_open
@@ -1303,6 +1336,66 @@ static void test_r2_24_stale_game_audio_reselection()
     }
 }
 
+template <typename Pred>
+static bool wait_for_fake(Pred pred, std::chrono::milliseconds timeout = std::chrono::seconds(5))
+{
+    std::unique_lock<std::mutex> lock(fake::mu);
+    return fake::cv.wait_for(lock, timeout, pred);
+}
+
+template <typename Pred>
+static bool wait_until_deadline(Pred pred, std::chrono::milliseconds timeout = std::chrono::seconds(5))
+{
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!pred()) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        std::unique_lock<std::mutex> lock(fake::mu);
+        fake::cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(1)));
+    }
+    return true;
+}
+
+static void test_exhausted_connection_check()
+{
+    fake::reset();reset_driver_globals();
+    const std::string node = "/dev/ugen1.3";
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        fake::FakeDev dev;dev.node = node;dev.config_desc = make_fu_playback_desc();
+        fake::devs[node] = dev;
+    }
+    Device known, fresh;bool busy = false;
+    assert(inspect(node, known, busy));
+    const unsigned descriptors = fake::descriptor_calls.load();
+    const unsigned controls = fake::do_request_calls.load();
+    const unsigned plugtimes = fake::plugtime_calls.load();
+    for(bool failed:{false,true}) {
+        known.exhausted = true;known.handback_failed = failed;
+        assert(inspect(node, fresh, busy, &known) && !busy);
+        assert(fresh.exhausted && fresh.handback_failed == failed);
+        assert(fake::descriptor_calls.load() == descriptors && fake::do_request_calls.load() == controls);
+        std::lock_guard<std::mutex> lock(fake::mu);assert(fake::fds.empty());
+    }
+    assert(fake::plugtime_calls.load() == plugtimes + 2);
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);++fake::devs[node].plugtime;
+    }
+    assert(inspect(node, fresh, busy, &known) && fresh.plugtime != known.plugtime);
+    assert(fake::descriptor_calls.load() == descriptors + 1);
+    // Unsupported plugtime queries and unknown identities require full inspection.
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);fake::devs[node].fail_plugtime = true;
+    }
+    assert(inspect(node, fresh, busy, &known) && fresh.plugtime == 0);
+    known.plugtime = 0;
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);fake::devs[node].fail_plugtime = false;
+    }
+    assert(inspect(node, fresh, busy, &known) && fresh.plugtime != 0);
+    assert(fake::descriptor_calls.load() == descriptors + 3);
+}
+
 static void test_r2_25_r2_8_worker_discovery()
 {
     // R2-25: 6 busy probes must back off (not permanently suppress) and succeed on 7th.
@@ -1347,45 +1440,92 @@ static void test_r2_25_r2_8_worker_discovery()
         fake::devs[dev.node] = dev;
     }
     assert(pthread_create(&th, nullptr, worker, nullptr) == 0);
-    // Wait until device becomes exhausted (reason contains "exhausted").
-    bool exhausted = false;
-    while (!exhausted && fake::now_us.load() < 60000000u) {
+    // Fake time decides progress; real time only bounds a stalled worker.
+    assert(wait_until_deadline([] {
         usb_headset_device snap[4]{};
-        if (usb_headset_devices(snap, 4) >= 1 && std::strstr(snap[0].reason, "exhausted"))
-            exhausted = true;
-        else
-            std::this_thread::yield();
-    }
-    assert(exhausted);
-    // Let one reconcile scan finish, then record opens and verify 6+ seconds cause ZERO extra opens.
+        return usb_headset_devices(snap, 4) >= 1 && std::strstr(snap[0].reason, "exhausted");
+    }));
     uint64_t settle = fake::now_us.load() + 2000000u;
-    while (fake::now_us.load() < settle) std::this_thread::yield();
+    fake::clock_ceiling_us = settle;
+    assert(wait_until_deadline([&] { return fake::now_us.load() >= settle; }));
     unsigned opens_after = fake::open_calls.load();
-    uint64_t quiet_until = fake::now_us.load() + 6000000u;
-    while (fake::now_us.load() < quiet_until) std::this_thread::yield();
+    uint64_t quiet_until = settle + 6000000u;
+    fake::clock_ceiling_us = quiet_until;
+    assert(wait_until_deadline([&] { return fake::now_us.load() >= quiet_until; }));
     assert(fake::open_calls.load() == opens_after);
+    // An unchanged exhausted node gets one plugtime query, no descriptors or controls.
+    const unsigned descriptors = fake::descriptor_calls.load();
+    const unsigned controls = fake::do_request_calls.load();
+    const unsigned plugtimes = fake::plugtime_calls.load();
+    quiet_until += 31000000u;
+    fake::clock_ceiling_us = quiet_until;
+    assert(wait_until_deadline([&] { return fake::now_us.load() >= quiet_until; }));
+    assert(fake::open_calls.load() == opens_after + 1);
+    assert(fake::plugtime_calls.load() == plugtimes + 1);
+    assert(fake::descriptor_calls.load() == descriptors && fake::do_request_calls.load() == controls);
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        assert(fake::fds.empty());
+    }
+    // Same node, same descriptors, new plugtime: the slow pending probe must recover.
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        auto& dev = fake::devs["/dev/ugen1.3"];
+        ++dev.plugtime;
+        dev.complete_idx = 0;
+        dev.complete_delays_us = {64000, 64000};
+        dev.freeze_clock_on_fs_init = true;
+    }
+    fake::clock_ceiling_us = quiet_until + 31000000u;
+    assert(wait_until_deadline([] {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (const auto& entry : g_nodes) {
+            auto* stream = static_cast<const Stream*>(entry.second);
+            // A probe reserves the node with a null owner; only streams count.
+            if (entry.first == "/dev/ugen1.3" && stream && stream->ready && stream->actual_play) return true;
+        }
+        return false;
+    }));
+    assert(fake::open_calls.load() > opens_after);
+    // A stale discovery retry for a live stream must be removed at the next scan.
+    fake::seed_active_pending = true;
+    assert(wait_until_deadline([] { return fake::active_pending_seeded.load(); }));
+    fake::clock_ceiling_us = fake::now_us.load() + 2000000u;
+    assert(wait_until_deadline([] { return fake::active_pending_cleared.load(); }));
     g_stop = true;
     pthread_join(th, nullptr);
-}
-
-template <typename Pred>
-static bool wait_for_fake(Pred pred, std::chrono::milliseconds timeout = std::chrono::seconds(5))
-{
-    std::unique_lock<std::mutex> lock(fake::mu);
-    return fake::cv.wait_for(lock, timeout, pred);
-}
-
-template <typename Pred>
-static bool wait_until_deadline(Pred pred, std::chrono::milliseconds timeout = std::chrono::seconds(5))
-{
-    auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (!pred()) {
-        auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) return false;
-        std::unique_lock<std::mutex> lock(fake::mu);
-        fake::cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(1)));
+    // R2-8: exhausted device must not cause repeated inspect/open every second when nodes are unchanged.
+    fake::reset();
+    reset_driver_globals();
+    fake::pace_usleep = true;
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        fake::prefs["usb_headset"] = USB_AUDIO_AUTOMATIC;
+        fake::FakeDev dev;
+        dev.node = "/dev/ugen1.3";
+        dev.bcd_usb = 0x0200;
+        dev.config_desc = make_fu_playback_desc();
+        // Make measure_speed fail every time (>1400 us/pkt regardless of extra worker
+        // clock ticks) so the device exhausts its 3 retries deterministically.
+        dev.complete_delays_us = {200000, 200000, 200000, 200000, 200000, 200000, 200000, 200000};
+        fake::devs[dev.node] = dev;
     }
-    return true;
+    assert(pthread_create(&th, nullptr, worker, nullptr) == 0);
+    // Fake time decides progress; real time only bounds a stalled worker.
+    assert(wait_until_deadline([] {
+        usb_headset_device snap[4]{};
+        return usb_headset_devices(snap, 4) >= 1 && std::strstr(snap[0].reason, "exhausted");
+    }));
+    // A settings choice clears the exhausted node's scheduled 30 s discovery retry.
+    fake::watch_choice_reset = true;
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        fake::prefs["usb_headset"] = USB_AUDIO_OFF;
+    }
+    fake::clock_ceiling_us = fake::now_us.load() + 2000000u;
+    assert(wait_until_deadline([] { return fake::choice_pending_cleared.load(); }));
+    g_stop = true;
+    pthread_join(th, nullptr);
 }
 
 static void test_measured_capture_only_selection()
@@ -1658,6 +1798,7 @@ int main()
     test_r2_22_clock_selector_fallback_and_restore();
     test_r2_23_measure_speed_stall();
     test_r2_24_stale_game_audio_reselection();
+    test_exhausted_connection_check();
     test_r2_25_r2_8_worker_discovery();
     test_measured_capture_only_selection();
     test_r14_10_unplug_during_close();

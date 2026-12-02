@@ -432,6 +432,14 @@ static void codecAndDlci(BtStack& bt)
     assert(ag.m_codec == 0);
     ag.onAt("AT+BCS=1");
     assert(ag.m_codec == 1);
+    const auto agreed_codecs = ag.m_codecs;
+    const auto agreed_offer = ag.m_offeredCodec;
+    for (const char* invalid : {"", "1,", "1,junk", "0", "1,,2"}) {
+        ag.onAt(std::string("AT+BAC=") + invalid);
+        assert(ag.m_codec == 1 && ag.m_offeredCodec == agreed_offer);
+        assert(ag.m_codecs == agreed_codecs && ag.m_wideAvailable);
+        assert(std::string(lastSend.begin(), lastSend.end()).find("ERROR") != std::string::npos);
+    }
     ag.onAt("AT+BAC=1");
     assert(ag.m_codec == 0 && ag.m_offeredCodec == 0);
     ag.m_line = "AT+BC";
@@ -472,6 +480,20 @@ static void voiceSafety()
 static std::vector<std::uint8_t> sdpPdu()
 {
     return {7, 0, 1, 0, 10, 0, 7, 0x35, 5, 0x19, 0, 3, 8, 7, 0};
+}
+static void repeatedSdpBound(BtStack& bt)
+{
+    HfpAg ag(bt);
+    int transactions = 0;
+    waitHook = [&] {
+        ++transactions;
+        assert(transactions <= 8);
+        assert(lastSend.size() >= 3 && lastSend[0] == 6);
+        // A progressing peer can reuse its continuation token indefinitely.
+        ag.m_sdpReply = {7, 0, lastSend[2], 0, 5, 0, 1, 0, 1, 0xaa};
+    };
+    assert(ag.findHandsFreeChannel() == 0 && transactions == 8);
+    waitHook = {};
 }
 static void outgoingCleanup(BtStack& bt)
 {
@@ -558,6 +580,7 @@ int main()
     BtStack bt(transport, bonds, usb, firmware, clock);
     codecAndDlci(bt);
     voiceSafety();
+    repeatedSdpBound(bt);
     outgoingCleanup(bt);
     codecFallback(bt);
     bt.m_connDone = bt.m_scoDone = false;

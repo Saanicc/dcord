@@ -202,13 +202,18 @@ bool read_device(int fd, const std::string& node, Device& d, uint64_t deadline_m
 }
 
 // busy: another opener (e.g. the Bluetooth/DualSense search) holds the node.
-bool inspect(const std::string& node, Device& d, bool& busy)
+bool inspect(const std::string& node, Device& d, bool& busy, const Device *known = nullptr)
 {
     bool reserved;
     int fd = probe_node(node, nullptr, reserved);
     busy = fd < 0;
     if (fd < 0) return false;
-    bool audio = read_device(fd, node, d);
+    // Exhausted same-name nodes need only a cheap connection check until replugged.
+    uint32_t plugtime = 0;
+    const bool unchanged = known && !ioctl(fd, USB_GET_PLUGTIME, &plugtime) &&
+        known->plugtime && plugtime == known->plugtime;
+    bool audio = unchanged || read_device(fd, node, d);
+    if (unchanged) d = *known;
     close(fd);
     if (reserved) unreserve_node(node, nullptr);
     return audio;
@@ -1483,8 +1488,7 @@ void *worker(void *)
         if (now >= next_scan) {
             next_scan = now + 1000;
             std::vector<std::string> names;
-            // Only when the node set changes (a handback clears `previous`), or when a
-            // settling/busy node is due: never reopen idle or exhausted devices every second.
+            // Scan changed nodes and due retries without reopening idle devices every second.
             if (ugen_names(names)) {
                 const bool nodes_changed = names != previous;
                 const bool retry_due = std::any_of(pending.begin(), pending.end(), [&](const Pending& p) {
@@ -1513,7 +1517,7 @@ void *worker(void *)
                         }), devices.end());
                     }
                     for (const std::string& name : names) {
-                        if (find_stream(name.c_str())) continue;
+                        if (find_stream(name.c_str())) { clear_pending(name); continue; }
                         auto existing = std::find_if(devices.begin(), devices.end(),
                             [&](const Device& d) { return name == d.status.node; });
                         auto pend = find_pending(name);
@@ -1535,7 +1539,9 @@ void *worker(void *)
                         }
                         Device d;
                         bool busy = false;
-                        if (inspect(name, d, busy)) {
+                        const Device *known = !nodes_changed && existing != devices.end() &&
+                            (existing->exhausted || existing->handback_failed) ? &*existing : nullptr;
+                        if (inspect(name, d, busy, known)) {
                             // A reset can expose a new node before its pump reserves it.
                             // Do not retake that device until handback results are joined.
                             // Use supervisor-owned identity, never the pump's mutable copy.
@@ -1594,9 +1600,12 @@ void *worker(void *)
                                     snprintf(d.status.reason, sizeof d.status.reason, "Replug to use again");
                                 }
                             }
+                            if (d.exhausted || d.handback_failed) schedule_pending(name, now + 30000, false);
                             if (existing == devices.end()) devices.push_back(d);
                             else *existing = d;
                             next_policy = 0;
+                        } else if (busy && existing != devices.end() && (existing->exhausted || existing->handback_failed)) {
+                            schedule_pending(name, now + 30000, false);
                         } else if (busy && existing == devices.end()) {
                             schedule_pending(name, now, true);
                         } else if (!busy) {
@@ -1630,7 +1639,9 @@ void *worker(void *)
                     retains_manual(find_stream(d.status.node)));
                 d.status.eligible = !*reason && !d.handback_failed;
                 // A new choice resets failures, but never bypasses the 10 s handback settle time.
-                if (changed && !d.handback_failed) { d.retries = 0; d.exhausted = false; }
+                if (changed && !d.handback_failed) {
+                    d.retries = 0; d.exhausted = false; clear_pending(d.status.node);
+                }
                 if (d.handback_failed) reason = "Replug to use again";
                 else if (d.exhausted) reason = "recovery exhausted; replug or choose again";
                 else if (d.status.active) reason = "In use";
@@ -1719,6 +1730,9 @@ void *worker(void *)
         }
         sync_owner();
         publish(devices);
+#ifdef USB_HEADSET_TEST
+        usb_headset_test_supervisor(pending, devices, streams, g_mutex);
+#endif
         usleep(10000);
     }
     // Stop every pump first so handbacks run concurrently within the 14 s bound.

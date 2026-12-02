@@ -506,7 +506,7 @@ void hold_game(){
     if(game_busy.test_and_set(std::memory_order_acquire))return;
     const auto now=now_ms();
     if(teardown.load(std::memory_order_acquire)||!enabled.load(std::memory_order_acquire)||
-       focus_held.load(std::memory_order_acquire)||now<next_hold_ms){
+       (request.shell_app>0?focus_held.load(std::memory_order_acquire):holding.load(std::memory_order_acquire))||now<next_hold_ms){
         game_busy.clear(std::memory_order_release);return;
     }
     next_hold_ms=now+200;
@@ -527,7 +527,6 @@ void hold_game(){
     impose_held.store(have_impose,std::memory_order_release);
     focus_held.store(have_focus,std::memory_order_release);
     release_attempts=0;next_release_ms=0;
-    last_input_ms.store(now_ms(),std::memory_order_release);
     holding.store(have_impose||have_focus,std::memory_order_release);
     // A callback may outlive the drain timeout. It must undo its own late acquisition.
     if(teardown.load(std::memory_order_acquire)||!enabled.load(std::memory_order_acquire)){
@@ -890,7 +889,8 @@ void update_hook(Object* instance){
     if((tick%text_period_ticks)==0)refresh_text();
     hook_diag::stage(hook_diag::upd,12); // feeds returned / idle watchdog
     oui::Builder builder=ui_builder();
-    if(capture.load(std::memory_order_acquire)&&!holding.load(std::memory_order_acquire)&&
+    if(capture.load(std::memory_order_acquire)&&
+       (request.shell_app>0?!focus_held.load(std::memory_order_acquire):!holding.load(std::memory_order_acquire))&&
        !teardown.load(std::memory_order_acquire))hold_game();
     if(!capture.load(std::memory_order_acquire)&&(focus_held.load(std::memory_order_acquire)||impose_held.load(std::memory_order_acquire)))
         (void)release_game("retry",true);

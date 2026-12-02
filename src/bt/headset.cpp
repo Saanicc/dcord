@@ -942,16 +942,21 @@ int queue(Cmd cmd, const char* addr = nullptr)
     {
         return -1;
     }
-    if (g_shutdown.load() && cmd != Cmd::PowerOff) return -1;
-    if (cmd == Cmd::PowerOff && g_shutdown.load()) g_queue.clear(); // shutdown cancels queued work
+    const bool shuttingDown = g_shutdown.load();
+    if (shuttingDown && cmd != Cmd::PowerOff) return -1;
+    if (cmd == Cmd::PowerOff && shuttingDown) g_queue.clear(); // shutdown cancels queued work
     if (!g_queue.empty() && g_queue.back().cmd == cmd && g_queue.back().addr == r.addr) return 0;
     if (g_queue.size() >= (cmd == Cmd::PowerOff ? 32u : 31u)) return -1;
     g_queue.push_back(r);
+#ifdef BT_RADIO_TEST
+    extern void btTestRequestAccepted();
+    btTestRequestAccepted();
+#endif
     if (cmd == Cmd::PowerOn)
     {
         if (FILE* f = std::fopen(g_onFile.c_str(), "w")) std::fclose(f);
     }
-    else if (cmd == Cmd::PowerOff && !g_shutdown.load()) std::remove(g_onFile.c_str());
+    else if (cmd == Cmd::PowerOff && !shuttingDown) std::remove(g_onFile.c_str());
     return 0;
 }
 

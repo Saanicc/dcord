@@ -204,7 +204,7 @@ static unsigned offset_none(void*){return 0;}
 // The system menu's hold (hold_game/release_game): who has focus, and the impose flag.
 static int focus_now=0x60000001,impose_now=0,big_app_result=0x60000001;
 static int focus_rc=0,impose_rc=0;
-static bool fail_impose_release=false,check_rollback_lock=false,cancel_hold=false,fail_focus_release=false;
+static bool fail_impose_release=false,check_rollback_lock=false,cancel_hold=false,fail_focus_release=false,reopen_on_release=false;
 static std::atomic<bool> stall_focus{false},focus_entered{false},resume_focus{false};
 static unsigned focus_calls=0,impose_calls=0;
 static int big_app_fake(){return big_app_result;}
@@ -220,6 +220,7 @@ static int focus_fake(int app){
     if(app!=request.shell_app&&check_rollback_lock)assert(game_busy.test_and_set());
     if(focus_rc<0||(app!=request.shell_app&&fail_focus_release))return -1;
     focus_now=app;
+    if(app!=request.shell_app&&reopen_on_release){reopen_on_release=false;engine_set_capture(nullptr,true);}
     if(app==request.shell_app&&cancel_hold){enabled=false;teardown=true;}
     return 0;}
 static int query_fake(void* at,void** lo,void** hi,int* prot){
@@ -306,7 +307,7 @@ static void reset_runtime(){
     holding.store(false);focus_held.store(false);impose_held.store(false);game_app.store(-1);
     update_active.store(0);pad_active.store(0);
     check_rollback_lock=false;cancel_hold=false;fail_focus_release=false;
-    fail_impose_release=false;stall_focus=false;focus_entered=false;resume_focus=false;
+    reopen_on_release=false;fail_impose_release=false;stall_focus=false;focus_entered=false;resume_focus=false;
     big_app_result=0x60000001;focus_rc=0;impose_rc=0;focus_calls=0;impose_calls=0;
     for(auto& slot:log_slots)slot.state.store(0);
     log_dropped.store(0);log_io_busy.clear();
@@ -738,6 +739,40 @@ int main(){
         assert(!release_game(background?"background retry":"retry",true,background));
         assert(capture.load()&&holding.load()&&focus_now==request.shell_app);
         assert(focus_calls==before&&release_attempts==0);
+    }
+    // Failed focus retries never count as user input; the idle watchdog must win.
+    {scenario=0;reset_runtime();bind();enabled=true;fake_time=true;
+        request.mode=Mode::Widget;root_found=1;widgets_created=1;
+        request.shell_app=0x60000002;focus_rc=-1;
+        engine_set_capture(nullptr,true);
+        const auto opened=last_input_ms.load();
+        for(unsigned i=1;i<=hold_idle_ms/200+1;++i){
+            test_ms=opened+200*i;update_hook(nullptr);
+            assert(last_input_ms.load()==opened);
+        }
+        assert(!capture.load());
+    }
+    // Impose-only holds must not retry or log after their first acquisition.
+    for(int shell:{0,-1}){scenario=0;reset_runtime();bind();enabled=true;fake_time=true;
+        request.mode=Mode::Widget;root_found=1;widgets_created=1;request.shell_app=shell;
+        engine_set_capture(nullptr,true);
+        assert(holding.load()&&impose_held.load()&&!focus_held.load());
+        unsigned before=0;for(const auto& slot:log_slots)if(slot.state.load()==2)++before;
+        const auto deadline=next_hold_ms;
+        for(unsigned i=1;i<=5;++i){test_ms+=200;update_hook(nullptr);hold_game();}
+        unsigned after=0;for(const auto& slot:log_slots)if(slot.state.load()==2)++after;
+        assert(next_hold_ms==deadline&&before==after&&impose_calls==1&&focus_calls==0);
+    }
+    // Release restored focus after capture reopened, while impose stayed acquired.
+    {scenario=0;reset_runtime();bind();enabled=true;fake_time=true;
+        request.mode=Mode::Widget;root_found=1;widgets_created=1;
+        request.shell_app=0x60000002;engine_set_capture(nullptr,true);
+        fail_impose_release=true;reopen_on_release=true;
+        engine_set_capture(nullptr,false); // Focus restoration reopens capture before returning.
+        assert(capture.load()&&holding.load()&&impose_held.load()&&!focus_held.load());
+        test_ms+=200;const unsigned before=focus_calls;
+        update_hook(nullptr);
+        assert(focus_held.load()&&focus_now==request.shell_app&&focus_calls==before+1);
     }
     // A contended opening must recover in Update; failed holds retry only every 200 ms.
     {scenario=0;reset_runtime();bind();enabled=true;fake_time=true;

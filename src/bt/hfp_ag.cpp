@@ -438,24 +438,28 @@ void HfpAg::onAt(const std::string& line)
     }
     else if (line.rfind("AT+BAC=", 0) == 0)
     {
-        m_codecs = line.substr(7);
-        m_codec = m_offeredCodec = 0;
-        m_wideAvailable = false;
-        bool valid = !m_codecs.empty();
+        const auto codecs = line.substr(7);
+        bool wideAvailable = false;
+        bool valid = !codecs.empty();
         std::size_t at = 0;
-        while (valid && at < m_codecs.size())
+        while (valid && at < codecs.size())
         {
-            const auto end = m_codecs.find(',', at);
-            const auto token = m_codecs.substr(at, end == std::string::npos ? end : end - at);
+            const auto end = codecs.find(',', at);
+            const auto token = codecs.substr(at, end == std::string::npos ? end : end - at);
             const int codec = codecNumber(token);
             valid = codec != 0;
-            if (codec == 2) m_wideAvailable = true;
+            if (codec == 2) wideAvailable = true;
             if (end == std::string::npos) break;
             at = end + 1;
-            if (at == m_codecs.size()) valid = false;
+            if (at == codecs.size()) valid = false;
         }
-        if (!valid) { m_wideAvailable = false; reply("ERROR"); }
-        else ok();
+        if (!valid) reply("ERROR");
+        else {
+            m_codecs = codecs;
+            m_codec = m_offeredCodec = 0;
+            m_wideAvailable = wideAvailable;
+            ok();
+        }
     }
     else if (line.rfind("AT+BCS=", 0) == 0)
     {

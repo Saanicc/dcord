@@ -1482,6 +1482,7 @@ static void overlay_lifecycle_step(overlay_lifecycle *lc, uint64_t now, uint64_t
     if (lc->stopped_gen && lc->stopped_gen != gen)
         lc->stopped_gen = 0;
     if (lc->reload_toggle_gen && lc->reload_toggle_gen != gen) {
+        lc->launched = 0;
         lc->reload_toggle_gen = 0;
         lc->reload_at = 0;
     }
