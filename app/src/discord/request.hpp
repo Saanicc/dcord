@@ -15,6 +15,7 @@ struct Request
     {
         browser_login, // open Discord and import its session on-console
         browser_cancel,
+        qr_restart,
         open_channel, // load history and subscribe to the guild
         load_older,   // the next page of history above what is loaded
         send,         // post content to channel_id, or a sticker (sticker_id) on its own

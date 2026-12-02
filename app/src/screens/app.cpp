@@ -428,13 +428,15 @@ class DiscordApp final : public app::Concept
             const auto &s = context_.snapshot;
             if (s.connection == discord::Connection::signing_in)
                 route_ = Route::home; // signed out: the next account starts at Home
-            // Cross starts browser login, or reopens the browser during one; Square cancels it.
+            // Cross opens browser login; Back restarts QR sign-in or cancels browser login.
             const bool open = input.is_pressed(Action::confirm) && !s.login_scanned;
-            const bool cancel = input.is_pressed(Action::west) && s.login_browser;
-            if (s.connection == discord::Connection::signing_in && (open || cancel) && browser_cooldown_ == 0.0f)
+            const bool restart = input.is_pressed(Action::back) && !s.login_browser;
+            const bool cancel = (input.is_pressed(Action::west) || input.is_pressed(Action::back)) && s.login_browser;
+            if (s.connection == discord::Connection::signing_in && (open || cancel || restart) && browser_cooldown_ == 0.0f)
             {
                 discord::Request request;
-                request.kind = cancel ? discord::Request::Kind::browser_cancel : discord::Request::Kind::browser_login;
+                request.kind = restart ? discord::Request::Kind::qr_restart :
+                               cancel ? discord::Request::Kind::browser_cancel : discord::Request::Kind::browser_login;
                 requests.push_back(request);
                 browser_cooldown_ = 3.0f;
                 feedback.play(hui::audio::Cue::select);

@@ -40,6 +40,7 @@
 #include "rp_pair.h"
 #include "stream.h"
 #include "browser_auth.h"
+#include "remote_auth.h"
 #include "notify.h"
 #include "playing.h"
 
@@ -1103,6 +1104,9 @@ static void handle(int c, int local)
             query_get(query, "audio_ready", audio_ready, sizeof audio_ready) == 0 &&
             strcmp(audio_ready, "1") == 0)
             ga_tv_app_ready(); // ensure_core's earlier probe carries no readiness flag
+    } else if (post && strcmp(path, "/api/qr-restart") == 0) {
+        remote_auth_restart();
+        reply(c, "202 Accepted", "application/json", "{\"ok\":true}", 11);
     } else if (post && strcmp(path, "/api/browser-login") == 0) {
         if (browser_auth_request() == 0)
             reply(c, "202 Accepted", "application/json", "{\"ok\":true}", 11);

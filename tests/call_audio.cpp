@@ -50,11 +50,13 @@ int main()
     assert(s.prefs.usb_in_vid == 1 && s.prefs.usb_in_pid == 2);
     requests.clear();
     assert(press(hui::Action::confirm)); // Reopen Output; device disappears while focused.
-    move(hui::Direction::down); move(hui::Direction::down);
     s.voice.controller_available = false;
     s.voice.usb_devices.clear();
     s.prefs.overlay = true;
-    assert(press(hui::Action::confirm)); // Clamped to TV, no stale USB identity.
+    assert(press(hui::Action::confirm)); // Removed DAC cannot save a stale USB identity.
+    assert(requests.empty());
+    move(hui::Direction::up); // Repair focus to TV after removal.
+    assert(press(hui::Action::confirm));
     assert(requests.size() == 1 && requests[0].content == "speaker" && requests[0].value == 1);
     assert(press(hui::Action::back)); // Close panel, keep call screen.
     assert(!press(hui::Action::back)); // Leave screen; call continues.
@@ -103,6 +105,13 @@ int main()
         assert(requests.size() == 1 && requests[0].kind == discord::Request::Kind::relay_pick);
         assert(requests[0].content == (input_device ? "input" : "output"));
         assert(s.prefs.speaker == 0 && s.prefs.microphone == 0);
+        requests.clear();
+        // Missing reply must release the local wait so the user can retry.
+        hui::InputFrame timeout_input;
+        room.update(s, timeout_input, 30.0f, feedback, requests);
+        open_list(); move(hui::Direction::down);
+        press(hui::Action::confirm); press(hui::Action::confirm);
+        assert(requests.size() == 1 && requests[0].kind == discord::Request::Kind::relay_pick);
         requests.clear();
         s.overlay_pick = {s.overlay_pick.seq + 1, input_device ? "input" : "output", "pending"};
         s.prefs.overlay = true;
