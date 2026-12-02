@@ -131,13 +131,6 @@ static void set_state_locked(const char *s, const char *why)
         copy(error, sizeof error, why);
 }
 
-static void set_state(const char *s, const char *why)
-{
-    pthread_mutex_lock(&lock);
-    set_state_locked(s, why);
-    pthread_mutex_unlock(&lock);
-}
-
 const char *stream_state(void)
 {
     // A literal, so that what the caller compares never changes under it.
@@ -181,21 +174,25 @@ int stream_viewers(void)
     return v;
 }
 
+// lock held. Return whether the unsent create was cancelled. If create was
+// already taken, a local stop must still send delete to Discord.
+static int gw_cancel_unsent_start_locked(void)
+{
+    if (gw_count && num(gw_queue[gw_count - 1], "op") == 22)
+        cJSON_Delete(gw_queue[--gw_count]);
+    if (gw_count && num(gw_queue[gw_count - 1], "op") == 18) {
+        cJSON_Delete(gw_queue[--gw_count]);
+        return 1;
+    }
+    return 0;
+}
+
 // lock held. Queues a gateway op for the gateway thread.
 static void gw_push(int op, cJSON *d)
 {
-    if (op == 19) {
-        // Only the current request can stop under lock. Its unsent create/paused
-        // ops are at the tail: cancel them instead of sending a stream that failed
-        // locally. If create was already taken, retain the delete for Discord.
-        if (gw_count && num(gw_queue[gw_count - 1], "op") == 22) {
-            cJSON_Delete(gw_queue[--gw_count]);
-        }
-        if (gw_count && num(gw_queue[gw_count - 1], "op") == 18) {
-            cJSON_Delete(gw_queue[--gw_count]);
-            cJSON_Delete(d);
-            return;
-        }
+    if (op == 19 && gw_cancel_unsent_start_locked()) {
+        cJSON_Delete(d);
+        return;
     }
     cJSON *m = cJSON_CreateObject();
     cJSON_AddNumberToObject(m, "op", op);
@@ -1175,24 +1172,18 @@ static void connect_locked(void)
         free(c);
 }
 
-static int stream_start_gen(unsigned *out_gen)
+// lock held. Copy the new key for logging after unlock.
+static int stream_start_locked(char *asked_key)
 {
     char g[IDS], ch[IDS], me[IDS], sess[64];
     if (!voice_current(g, ch, me, sess)) {
-        set_state("error", "Join a call first.");
+        set_state_locked("error", "Join a call first.");
         return -1;
     }
-    pthread_mutex_lock(&lock);
-    if (want) {
-        if (out_gen)
-            *out_gen = gen;
-        pthread_mutex_unlock(&lock);
+    if (want)
         return 0;
-    }
     want = 1;
     gen++;
-    if (out_gen)
-        *out_gen = gen;
     created = 0;
     viewers = 0;
     rtc_server[0] = endpoint[0] = token[0] = 0; // the last stream's, if its connection still ends
@@ -1215,14 +1206,19 @@ static int stream_start_gen(unsigned *out_gen)
     cJSON_AddFalseToObject(d, "paused");
     gw_push(22, d);
     set_state_locked("starting", "");
-    pthread_mutex_unlock(&lock);
-    LOG("stream: asked for %s", key_);
+    copy(asked_key, sizeof key_, key_);
     return 0;
 }
 
 int stream_start(void)
 {
-    return stream_start_gen(NULL);
+    char asked_key[sizeof key_] = "";
+    pthread_mutex_lock(&lock);
+    int rc = stream_start_locked(asked_key);
+    pthread_mutex_unlock(&lock);
+    if (asked_key[0])
+        LOG("stream: asked for %s", asked_key);
+    return rc;
 }
 
 // lock held.
@@ -1268,6 +1264,7 @@ void stream_on_dispatch(const char *type, cJSON *d)
         LOG("stream: the previous stream's end, ignored");
     } else if (strcmp(type, "STREAM_DELETE") == 0 && !cJSON_IsTrue(cJSON_GetObjectItem(d, "unavailable"))) {
         LOG("stream: Discord ended the stream (%s)", str(d, "reason") ? str(d, "reason") : "?");
+        gw_cancel_unsent_start_locked();
         want = 0;
         if (!running) { // no connection to end it: say so here, and stop the picture
             set_state_locked("off", "");
@@ -1286,18 +1283,13 @@ int stream_golive(int on, const char **why)
         pthread_mutex_unlock(&lock);
         return 0;
     }
-    unsigned started_gen = 0;
-    if (stream_start_gen(&started_gen) != 0) {
+    char asked_key[sizeof key_] = "";
+    pthread_mutex_lock(&lock);
+    if (stream_start_locked(asked_key) != 0) {
+        pthread_mutex_unlock(&lock);
         if (why)
             *why = stream_error();
         return -1;
-    }
-    pthread_mutex_lock(&lock);
-    // A concurrent stop or replacement already owns the lifecycle now. Do not revive its
-    // capture worker or stop the replacement's picture on behalf of this older start.
-    if (!want || gen != started_gen) {
-        pthread_mutex_unlock(&lock);
-        return 0;
     }
     // bc_start does not call stream APIs synchronously; its worker may call stream_stop
     // after this lock is released. Serialize capture startup with stop and teardown.
@@ -1309,5 +1301,7 @@ int stream_golive(int on, const char **why)
         return -1;
     }
     pthread_mutex_unlock(&lock);
+    if (asked_key[0])
+        LOG("stream: asked for %s", asked_key);
     return 0;
 }

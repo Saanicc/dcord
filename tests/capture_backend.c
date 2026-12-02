@@ -213,6 +213,16 @@ static pthread_mutex_t stop_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t stop_cv = PTHREAD_COND_INITIALIZER;
 static int gate_stop, stop_entered, release_stop;
 
+// Bound both sides of the STOP gate with one deadline per wait.
+static void wait_stop_flag(const int *flag)
+{
+    struct timespec deadline;
+    assert(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
+    deadline.tv_sec += 5;
+    while (!*flag)
+        assert(pthread_cond_timedwait(&stop_cv, &stop_mu, &deadline) == 0);
+}
+
 // Linked only by the backend test object; this is the production session writer's send().
 ssize_t capture_test_send(int fd, const void *buf, size_t n, int flags)
 {
@@ -221,8 +231,7 @@ ssize_t capture_test_send(int fd, const void *buf, size_t n, int flags)
         if (gate_stop) {
             stop_entered = 1;
             pthread_cond_broadcast(&stop_cv);
-            while (!release_stop)
-                pthread_cond_wait(&stop_cv, &stop_mu);
+            wait_stop_flag(&release_stop);
         }
         pthread_mutex_unlock(&stop_mu);
     }
@@ -998,8 +1007,7 @@ int main(void)
     WAIT(!strcmp(bc_state(), "live"), 5000);
     bc_stop();
     pthread_mutex_lock(&stop_mu);
-    while (!stop_entered)
-        pthread_cond_wait(&stop_cv, &stop_mu);
+    wait_stop_flag(&stop_entered);
     assert(bc_start() == -1);
     assert(!strcmp(bc_error(), "Go Live is stopping, try again."));
     assert(launches == 1 && stops_of_stream == 0 && alerts == 0);
