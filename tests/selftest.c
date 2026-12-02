@@ -535,6 +535,7 @@ static void test_bin_frame(void)
 
 // The voice state machine without a socket: a join, the server's confirmation (no server
 // details yet, so no thread starts), a leave. Runs before any thread exists.
+void voice_test_join_timeout(void);
 static void test_voice_state(void)
 {
     voice_op4 op;
@@ -585,6 +586,18 @@ static void test_voice_state(void)
     assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "state")), "idle") == 0);
     assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "channel")), "") == 0);
     cJSON_Delete(j);
+
+    // R6-2: timed-out unconfirmed intent must never rejoin on a later READY.
+    voice_join("9", "denied");assert(voice_take_request(&op));
+    voice_test_join_timeout();
+    assert(voice_take_request(&op) && !op.channel[0]);
+    j = parse_free(voice_state_json());
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "state")), "error"));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "channel")), ""));
+    cJSON_Delete(j);
+    cJSON *later_ready = cJSON_Parse("{\"session_id\":\"after-timeout\",\"guilds\":[]}");
+    voice_on_ready(later_ready);cJSON_Delete(later_ready);
+    assert(!voice_take_request(&op));voice_leave();(void)voice_take_request(&op);
 
     // A fresh gateway session leaves only the ghost our own previous run left, and
     // rejoins the wanted call. The same account in a call elsewhere is left alone.
