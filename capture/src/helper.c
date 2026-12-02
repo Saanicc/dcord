@@ -491,7 +491,8 @@ static void cleanup(struct capture *c)
         if (c->remote_frame && REMOTE(c, REMOTE_FREE, c->remote_frame) == SL_CALL_ERROR) c->failed = c->cleanup_failed = 1;
         if (c->output_mode && !c->ctx.quarantined) {
             uint32_t after = 0;
-            if (read_mode(c, &after)) c->failed = c->cleanup_failed = 1;
+            if (read_mode(c, &after))
+                log_line("HDMI mode before=0x%x after=unavailable", c->output_mode);
             else {
                 c->final_mode = after;
                 log_line("HDMI mode before=0x%x after=0x%x", c->output_mode, after);
@@ -528,16 +529,47 @@ enum session_end { SESS_STOPPED, SESS_RECOVERABLE, SESS_PAUSED, SESS_FAILED };
 // Retry empty reads until the picture guard, then use bounded recovery; from Booskazed's fork (44d3c28).
 static int recoverable_read_error(uint32_t e) { return e == 0x81950009u || e == 0x81950002u; }
 
+struct recovery_window {
+    uint64_t at[RECOVERY_MAX]; // monotonic ms when each recent recovery started, oldest replaced first
+    int used[RECOVERY_MAX];
+    unsigned next;
+};
+_Static_assert(RECOVERY_MAX > 0, "RECOVERY_MAX must be positive");
+
+static unsigned recovery_recent(const struct recovery_window *w, uint64_t now)
+{
+    unsigned recent = 0;
+    if (!w) return 0;
+    for (unsigned i = 0; i < RECOVERY_MAX; i++)
+        if (w->used[i] && (now < w->at[i] || now - w->at[i] < (uint64_t)RECOVERY_WINDOW_MS))
+            recent++;
+    return recent;
+}
+
+static int recovery_allowed(const struct recovery_window *w, uint64_t now)
+{
+    return recovery_recent(w, now) < (unsigned)RECOVERY_MAX;
+}
+
+static unsigned recovery_record(struct recovery_window *w, uint64_t now)
+{
+    w->at[w->next] = now;
+    w->used[w->next] = 1;
+    w->next = (w->next + 1u) % (unsigned)RECOVERY_MAX;
+    return recovery_recent(w, now);
+}
+
 // One capture session: attach, open the encoder, stream until the core stops it or something
-// fails, then tear everything down. `may_recover` bounds encoder retries in a stable mode
-// (RECOVERY.md); `paused` carries an active display pause across session re-entry so
-// transitional mode zero or changing modes cannot time out startup before resuming.
-static enum session_end capture_session(const struct start_req *req, int may_recover, int paused)
+// fails, then tear everything down. `reopens` bounds encoder retries in a stable mode at each
+// qualifying fault (RECOVERY.md); `paused` carries an active display pause across session
+// re-entry so transitional mode zero or changing modes cannot time out startup before resuming.
+static enum session_end capture_session(const struct start_req *req,
+                                        const struct recovery_window *reopens, int paused)
 {
     memset(&segment, 0, sizeof segment);
     struct capture c = {.startup_deadline = now_ms() + START_WAIT_MS};
     uint8_t *frame = NULL;
-    int first_idr = 0;
+    int first_idr = 0, may_recover = 0;
     int64_t window_gap = 0, last_read_us = 0;
     size_t window_max = 0, window_idr = 0;
     unsigned gaps[CAP_GAP_BUCKETS] = {0};
@@ -694,6 +726,7 @@ static enum session_end capture_session(const struct start_req *req, int may_rec
         if (now_ms() - last_picture >= NO_PICTURE_MS) {
             if (read_nothing && segment.frames && !c.ctx.quarantined) {
                 segment.api_error = 0x81950002u;
+                may_recover = recovery_allowed(reopens, now_ms());
                 if (may_recover) net_state(CAP_RECOVERING, "");
                 if (!wait_stable_mode(&c, &segment.stable_mode, MODE_WAIT_MS) && mode_paused(segment.stable_mode))
                     segment.paused_display = 1;
@@ -712,6 +745,7 @@ static enum session_end capture_session(const struct start_req *req, int may_rec
             // Only the observed API error is a recovery candidate. Oversize frames, unknown
             // errors and quarantined transport never are.
             if (segment.frames && recoverable_read_error(segment.api_error) && !c.ctx.quarantined) {
+                may_recover = recovery_allowed(reopens, now_ms());
                 if (may_recover) net_state(CAP_RECOVERING, "");
                 if (!wait_stable_mode(&c, &segment.stable_mode, MODE_WAIT_MS) && mode_paused(segment.stable_mode))
                     segment.paused_display = 1;
@@ -811,13 +845,9 @@ static int helper_run(void)
     // deliver frames before it may recover again (capture_session), and at most RECOVERY_MAX
     // reopens fall within any RECOVERY_WINDOW_MS, so a broken encoder still ends with an error.
     int rc = 1, paused = 0;
-    int64_t reopened[RECOVERY_MAX] = {0}; // when each recent recovery started, oldest replaced first
-    unsigned next_slot = 0;
+    struct recovery_window reopens = {0};
     for (;;) {
-        int recent = 0;
-        for (unsigned i = 0; i < RECOVERY_MAX; i++)
-            recent += reopened[i] && now_ms() - reopened[i] < RECOVERY_WINDOW_MS;
-        enum session_end e = capture_session(&req, recent < RECOVERY_MAX, paused);
+        enum session_end e = capture_session(&req, &reopens, paused);
         if (e == SESS_STOPPED) { rc = 0; break; }
         if (e == SESS_PAUSED && !net_dead && !quit && !stop_requested) {
             paused = 1;
@@ -826,8 +856,8 @@ static int helper_run(void)
         }
         paused = 0;
         if (e == SESS_RECOVERABLE && !net_dead && !quit && !stop_requested) {
-            reopened[next_slot] = now_ms(); next_slot = (next_slot + 1) % RECOVERY_MAX;
-            log_line("recovery %d of %d in a minute: fresh session (mode 0x%x)", recent + 1, RECOVERY_MAX,
+            unsigned recent = recovery_record(&reopens, now_ms());
+            log_line("recovery %u of %d in a minute: fresh session (mode 0x%x)", recent, RECOVERY_MAX,
                      segment.stable_mode);
             continue;
         }
