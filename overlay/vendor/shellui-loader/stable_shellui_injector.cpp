@@ -25,7 +25,7 @@ extern "C" {
 #include "pt.h"
 #include "payload_resources.h"
 
-intptr_t commonfps_stable_elfldr_load(pid_t pid, std::uint8_t* elf, intptr_t* base, std::size_t* size);
+intptr_t commonfps_stable_elfldr_load(pid_t pid, const std::uint8_t* elf, std::size_t elf_size, intptr_t* base, std::size_t* size);
 intptr_t commonfps_stable_elfldr_payload_args(pid_t pid, elfldr_payload_resources* owned);
 int commonfps_stable_trace_continue_seen(void);
 int commonfps_stable_trace_stop_seen(void);
@@ -64,7 +64,11 @@ static_assert(offsetof(RemoteBootstrapFunctions, pthread_create_rc) == 0x20);
 static_assert(offsetof(RemoteBootstrapFunctions, start_thread) == 0x24);
 static_assert(sizeof(RemoteBootstrapFunctions) == 0x40);
 
-extern "C" __attribute__((used, noinline, section(".commonfps_stager.1")))
+extern "C" const std::uint8_t commonfps_stable_stager_trap[];
+
+// The stager's bytes are copied into SceShellUI and run there: it must not reference
+// anything outside its own span (no stack protector GOT loads, 2026-12-02 thread=0).
+extern "C" __attribute__((used, noinline, no_stack_protector, section(".commonfps_stager.1")))
 int commonfps_stable_stager(RemoteBootstrapFunctions* functions) {
     if (functions->start_thread != 0) {
         std::uintptr_t thread = 0;
@@ -88,7 +92,9 @@ int commonfps_stable_stager(RemoteBootstrapFunctions* functions) {
         functions->pthread_create_rc = kPthreadCreateSkippedRc;
     }
 
-    asm volatile("int3");
+    asm volatile(".global commonfps_stable_stager_trap\n"
+                 "commonfps_stable_stager_trap:\n"
+                 "int3");
     return 0;
 }
 
@@ -151,7 +157,7 @@ StableInjectionResult inject_shellui_stable(
 
             const intptr_t entry = commonfps_stable_elfldr_load(
                 shellui_pid,
-                const_cast<std::uint8_t*>(renderer_elf), &elf_base, &elf_size);
+                renderer_elf, renderer_size, &elf_base, &elf_size);
 
             result.trace_continue_seen =
                 commonfps_stable_trace_continue_seen() != 0;
@@ -238,17 +244,20 @@ StableInjectionResult inject_shellui_stable(
             result.remote_functions_ready = true;
 
             /*
-             * Local PoC: validate the single bootstrap trap before using a
+             * Local PoC: validate the bootstrap trap before using a
              * separate remote stack. Original upstream contract follows:
              * Exact v1.0.0 pt_call2 parity: change RIP/arguments while
              * preserving the stopped ShellUI thread's original RSP/RBP.
              * The stager reaches INT3 before it can return.
              */
-            std::uintptr_t trap = 0;
-            unsigned traps = 0;
-            const auto* stager_bytes = reinterpret_cast<const std::uint8_t*>(&commonfps_stable_stager);
-            for(std::size_t i=0;i<code_size;i++) if(stager_bytes[i]==0xcc) { trap=remote_stager+i; ++traps; }
-            if(traps!=1) break;
+            // Identify the instruction, not every 0xcc byte in operands,
+            // sanitizer instrumentation, or padding between functions.
+            const auto stager_begin = reinterpret_cast<std::uintptr_t>(&commonfps_stable_stager);
+            const auto local_trap = reinterpret_cast<std::uintptr_t>(commonfps_stable_stager_trap);
+            if (local_trap < stager_begin || local_trap - stager_begin >= code_size ||
+                *commonfps_stable_stager_trap != 0xcc) break;
+            const std::uintptr_t trap = static_cast<std::uintptr_t>(remote_stager) +
+                (local_trap - stager_begin);
             result.target_stack_preserved = true;
             // bootstrap_attempted means target code really began; a helper
             // failure before pt_continue leaves the mappings safe to release.

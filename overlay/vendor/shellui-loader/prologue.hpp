@@ -51,7 +51,7 @@ std::size_t decode_relocatable_instruction(
         return cursor;
 
     if (opcode == 0x68) {
-        const std::size_t immediate = operand16 ? 2U : 4U;
+        const std::size_t immediate = operand16 && !rex_w ? 2U : 4U;
         return cursor + immediate <= available
             ? cursor + immediate
             : 0;
@@ -89,7 +89,7 @@ std::size_t decode_relocatable_instruction(
         break;
     case 0x81: case 0xc7:
         has_modrm = true;
-        immediate = operand16 ? 2U : 4U;
+        immediate = operand16 && !rex_w ? 2U : 4U;
         break;
     case 0x0f: {
         if (cursor >= available)

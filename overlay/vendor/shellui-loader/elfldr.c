@@ -194,7 +194,7 @@ elfldr_load(pid_t pid, uint8_t *elf, intptr_t *baseaddr) {
     }
 
     Elf64_Rela* rela = (Elf64_Rela*)(elf + shdr[i].sh_offset);
-    for(int j=0; j<shdr[i].sh_size/sizeof(Elf64_Rela); j++) {
+    for(size_t j=0; j<shdr[i].sh_size/sizeof(Elf64_Rela); j++) {
       switch(rela[j].r_info & 0xffffffffl) {
       case R_X86_64_RELATIVE:
 	error = r_relative(&ctx, &rela[j]);
@@ -393,7 +393,7 @@ elfldr_set_cwd(pid_t pid, const char* cwd) {
   }
 
   pt_copyin(pid, cwd, buf, strlen(cwd)+1);
-  pt_syscall(pid, SYS_chdir, buf);
+  pt_syscall(pid, SYS_chdir, buf, 0, 0, 0, 0, 0);
   pt_msync(pid, buf, PAGE_SIZE, MS_SYNC);
   pt_munmap(pid, buf, PAGE_SIZE);
 
@@ -412,7 +412,7 @@ elfldr_set_procname(pid_t pid, const char* name) {
   }
 
   pt_copyin(pid, name, buf, strlen(name)+1);
-  pt_syscall(pid, SYS_thr_set_name, -1, buf);
+  pt_syscall(pid, SYS_thr_set_name, -1, buf, 0, 0, 0, 0);
   pt_msync(pid, buf, PAGE_SIZE, MS_SYNC);
   pt_munmap(pid, buf, PAGE_SIZE);
 
@@ -631,7 +631,7 @@ elfldr_spawn(int stdin_fd, int stdout_fd, int stderr_fd,
   // The proc is now in the STOP state, with the instruction pointer pointing
   // at the libkernel entry. Let the kernel assign process parameters accessed
   // via sceKernelGetProcParam()
-  if(pt_syscall(pid, 599)) {
+  if(pt_syscall(pid, 599, 0, 0, 0, 0, 0, 0)) {
     puts("sys_dynlib_process_needed_and_relocate failed");
     pt_detach(pid, SIGKILL);
     return -1;

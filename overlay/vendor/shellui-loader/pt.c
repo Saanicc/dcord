@@ -18,7 +18,6 @@ along with this program; see the file COPYING. If not, see
 #include <errno.h>
 #include <signal.h>
 #include <time.h>
-#include <stdarg.h>
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -31,7 +30,6 @@ along with this program; see the file COPYING. If not, see
 
 #include <ps5/kernel.h>
 #else
-#include <stdarg.h>
 #include <string.h>
 #include <sys/syscall.h>
 #endif
@@ -43,7 +41,7 @@ along with this program; see the file COPYING. If not, see
 #include <time.h>
 #include <unistd.h>
 
-extern volatile sig_atomic_t overlay_abort_requested;
+#include "loader_control.h"
 
 static uint64_t
 pt_now_ms(void) {
@@ -60,7 +58,7 @@ pt_wait_call_stop(pid_t pid, int* status, unsigned timeout_ms) {
   const uint64_t deadline = pt_now_ms() + timeout_ms;
   for(;;) {
     const uint64_t now = pt_now_ms();
-    if(overlay_abort_requested) { errno = ECANCELED; return -1; }
+    if(overlay_cancelled()) { errno = ECANCELED; return -1; }
     if(now >= deadline) { errno = ETIMEDOUT; return -1; }
     unsigned remaining = (unsigned)(deadline - now);
     if(remaining > PT_CALL_POLL_MS) remaining = PT_CALL_POLL_MS;
@@ -273,7 +271,7 @@ pt_await_exec(pid_t pid) {
 
 int
 pt_step_timeout(int pid, unsigned timeout_ms) {
-  if(overlay_abort_requested) return -1;
+  if(overlay_cancelled()) return -1;
   if(sys_ptrace(PT_STEP, pid, (caddr_t)1, 0)) {
     return -1;
   }
@@ -431,7 +429,7 @@ pt_run_call(pid_t pid, struct reg* jmp_reg, const struct reg* bak_reg,
   int failed = 0;
   while(jmp_reg->r_rsp <= bak_reg->r_rsp) {
     const uint64_t now = pt_now_ms();
-    if((!cleanup && overlay_abort_requested) || now >= deadline ||
+    if((!cleanup && overlay_cancelled()) || now >= deadline ||
        ++steps > 256) {
       failed = 1;
       break; // Last successful step left the target stopped.
@@ -453,7 +451,7 @@ pt_run_call(pid_t pid, struct reg* jmp_reg, const struct reg* bak_reg,
       break;
     }
   }
-  if((!cleanup && overlay_abort_requested) || pt_now_ms() >= deadline)
+  if((!cleanup && overlay_cancelled()) || pt_now_ms() >= deadline)
     failed = 1;
   if(pt_setregs(pid, bak_reg)) {
     g_pt_regs_dirty = 1;
@@ -464,13 +462,12 @@ pt_run_call(pid_t pid, struct reg* jmp_reg, const struct reg* bak_reg,
 
 
 long
-pt_call(pid_t pid, intptr_t addr, ...) {
+pt_call(pid_t pid, intptr_t addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
   const uint64_t deadline = pt_now_ms() + PT_CALL_TIMEOUT_MS;
   struct reg jmp_reg;
   struct reg bak_reg;
-  va_list ap;
 
-  if(overlay_abort_requested || g_pt_regs_dirty) return -1;
+  if(overlay_cancelled() || g_pt_regs_dirty) return -1;
 
   if(pt_getregs(pid, &bak_reg)) {
     return -1;
@@ -479,14 +476,13 @@ pt_call(pid_t pid, intptr_t addr, ...) {
   memcpy(&jmp_reg, &bak_reg, sizeof(jmp_reg));
   jmp_reg.r_rip = addr;
 
-  va_start(ap, addr);
-  jmp_reg.r_rdi = va_arg(ap, uint64_t);
-  jmp_reg.r_rsi = va_arg(ap, uint64_t);
-  jmp_reg.r_rdx = va_arg(ap, uint64_t);
-  jmp_reg.r_rcx = va_arg(ap, uint64_t);
-  jmp_reg.r_r8  = va_arg(ap, uint64_t);
-  jmp_reg.r_r9  = va_arg(ap, uint64_t);
-  va_end(ap);
+  jmp_reg.r_rflags &= ~(1ULL << 10); /* Clear DF for the called function. */
+  jmp_reg.r_rdi = a0;
+  jmp_reg.r_rsi = a1;
+  jmp_reg.r_rdx = a2;
+  jmp_reg.r_rcx = a3;
+  jmp_reg.r_r8  = a4;
+  jmp_reg.r_r9  = a5;
 
   if(pt_setregs(pid, &jmp_reg)) {
     return -1;
@@ -495,10 +491,9 @@ pt_call(pid_t pid, intptr_t addr, ...) {
   return pt_run_call(pid, &jmp_reg, &bak_reg, deadline, 0);
 }
 
-
 static long
 pt_syscall_run(pid_t pid, int sysno, uint64_t deadline, int cleanup,
-               va_list ap) {
+               const uint64_t args[6]) {
   intptr_t addr = pt_resolve(pid, "HoLVWNanBBc");
   struct reg jmp_reg;
   struct reg bak_reg;
@@ -517,12 +512,12 @@ pt_syscall_run(pid_t pid, int sysno, uint64_t deadline, int cleanup,
   jmp_reg.r_rip = addr;
   jmp_reg.r_rax = sysno;
 
-  jmp_reg.r_rdi = va_arg(ap, uint64_t);
-  jmp_reg.r_rsi = va_arg(ap, uint64_t);
-  jmp_reg.r_rdx = va_arg(ap, uint64_t);
-  jmp_reg.r_r10 = va_arg(ap, uint64_t);
-  jmp_reg.r_r8  = va_arg(ap, uint64_t);
-  jmp_reg.r_r9  = va_arg(ap, uint64_t);
+  jmp_reg.r_rdi = args[0];
+  jmp_reg.r_rsi = args[1];
+  jmp_reg.r_rdx = args[2];
+  jmp_reg.r_r10 = args[3];
+  jmp_reg.r_r8  = args[4];
+  jmp_reg.r_r9  = args[5];
 
   if(pt_setregs(pid, &jmp_reg)) {
     return -1;
@@ -531,27 +526,24 @@ pt_syscall_run(pid_t pid, int sysno, uint64_t deadline, int cleanup,
   return pt_run_call(pid, &jmp_reg, &bak_reg, deadline, cleanup);
 }
 
-
 long
-pt_syscall(pid_t pid, int sysno, ...) {
-  va_list ap;
+pt_syscall(pid_t pid, int sysno, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+
   long rc;
 
-  if(overlay_abort_requested || g_pt_regs_dirty) return -1;
+  if(overlay_cancelled() || g_pt_regs_dirty) return -1;
 
-  va_start(ap, sysno);
-  rc = pt_syscall_run(pid, sysno, pt_now_ms() + PT_CALL_TIMEOUT_MS, 0, ap);
-  va_end(ap);
+  const uint64_t args[6] = {a0, a1, a2, a3, a4, a5};
+  rc = pt_syscall_run(pid, sysno, pt_now_ms() + PT_CALL_TIMEOUT_MS, 0, args);
 
   return rc;
 }
 
-
 /* Cleanup-only syscall: the watchdog abort refuses all new work, but the
  * target is stopped and known descriptors/mappings must still be released. */
 long
-pt_cleanup_syscall(pid_t pid, int sysno, ...) {
-  va_list ap;
+pt_cleanup_syscall(pid_t pid, int sysno, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+
   long rc;
 
   /* After the abort (80 s) every cleanup call shares one window, so the
@@ -559,7 +551,7 @@ pt_cleanup_syscall(pid_t pid, int sysno, ...) {
   static uint64_t window_end;
   const uint64_t now = pt_now_ms();
   uint64_t deadline = now + PT_CLEANUP_TIMEOUT_MS;
-  if(!overlay_abort_requested) {
+  if(!overlay_cancelled()) {
     window_end = 0;
   } else {
     if(!window_end) window_end = now + PT_CLEANUP_WINDOW_MS;
@@ -568,13 +560,11 @@ pt_cleanup_syscall(pid_t pid, int sysno, ...) {
   }
   if(g_pt_regs_dirty) return -1;
 
-  va_start(ap, sysno);
-  rc = pt_syscall_run(pid, sysno, deadline, 1, ap);
-  va_end(ap);
+  const uint64_t args[6] = {a0, a1, a2, a3, a4, a5};
+  rc = pt_syscall_run(pid, sysno, deadline, 1, args);
 
   return rc;
 }
-
 
 intptr_t
 pt_mmap(pid_t pid, intptr_t addr, size_t len, int prot, int flags,
@@ -584,13 +574,11 @@ pt_mmap(pid_t pid, intptr_t addr, size_t len, int prot, int flags,
                     (uint64_t)(int64_t)fd, (uint64_t)off);
 }
 
-
 int
 pt_msync(pid_t pid, intptr_t addr, size_t len, int flags) {
   return (int)pt_syscall(pid, SYS_msync, (uint64_t)addr, (uint64_t)len,
                          (uint64_t)flags, (uint64_t)0, (uint64_t)0, (uint64_t)0);
 }
-
 
 int
 pt_munmap(pid_t pid, intptr_t addr, size_t len) {
@@ -598,14 +586,12 @@ pt_munmap(pid_t pid, intptr_t addr, size_t len) {
                          (uint64_t)0, (uint64_t)0, (uint64_t)0, (uint64_t)0);
 }
 
-
 int
 pt_munmap_cleanup(pid_t pid, intptr_t addr, size_t len) {
   return (int)pt_cleanup_syscall(pid, SYS_munmap, (uint64_t)addr, (uint64_t)len,
                                  (uint64_t)0, (uint64_t)0, (uint64_t)0,
                                  (uint64_t)0);
 }
-
 
 int
 pt_mprotect(pid_t pid, intptr_t addr, size_t len, int prot) {
@@ -615,12 +601,10 @@ pt_mprotect(pid_t pid, intptr_t addr, size_t len, int prot) {
 
 #ifndef PT_HOST_TEST
 
-
 int
 pt_socket(pid_t pid, int domain, int type, int protocol) {
-  return (int)pt_syscall(pid, SYS_socket, domain, type, protocol);
+  return (int)pt_syscall(pid, SYS_socket, domain, type, protocol, 0, 0, 0);
 }
-
 
 int
 pt_setsockopt(pid_t pid, int fd, int level, int optname, intptr_t optval,
@@ -631,58 +615,50 @@ pt_setsockopt(pid_t pid, int fd, int level, int optname, intptr_t optval,
 
 int
 pt_bind(pid_t pid, int sockfd, intptr_t addr, socklen_t addrlen) {
-  return (int)pt_syscall(pid, SYS_bind, sockfd, addr, addrlen);
+  return (int)pt_syscall(pid, SYS_bind, sockfd, addr, addrlen, 0, 0, 0);
 }
-
 
 ssize_t
 pt_recvmsg(pid_t pid, int fd, intptr_t msg, int flags) {
-  return (int)pt_syscall(pid, SYS_recvmsg, fd, msg, flags);
+  return (int)pt_syscall(pid, SYS_recvmsg, fd, msg, flags, 0, 0, 0);
 }
-
 
 int
 pt_close(pid_t pid, int fd) {
-  return (int)pt_syscall(pid, SYS_close, fd);
+  return (int)pt_syscall(pid, SYS_close, fd, 0, 0, 0, 0, 0);
 }
-
 
 int
 pt_close_cleanup(pid_t pid, int fd) {
-  return (int)pt_cleanup_syscall(pid, SYS_close, fd);
+  return (int)pt_cleanup_syscall(pid, SYS_close, fd, 0, 0, 0, 0, 0);
 }
-
 
 int
 pt_dup2(pid_t pid, int oldfd, int newfd) {
-  return (int)pt_syscall(pid, SYS_dup2, oldfd, newfd);
+  return (int)pt_syscall(pid, SYS_dup2, oldfd, newfd, 0, 0, 0, 0);
 }
-
 
 int
 pt_rdup(pid_t pid, pid_t other_pid, int fd) {
-  return (int)pt_syscall(pid, 0x25b, other_pid, fd);
+  return (int)pt_syscall(pid, 0x25b, other_pid, fd, 0, 0, 0, 0);
 }
-
 
 int
 pt_pipe(pid_t pid, intptr_t pipefd) {
   intptr_t faddr = pt_resolve(pid, "-Jp7F+pXxNg");
-  return (int)pt_call(pid, faddr, pipefd);
+  return (int)pt_call(pid, faddr, pipefd, 0, 0, 0, 0, 0);
 }
-
 
 int
 pt_signal(pid_t pid, int signum, intptr_t handler) {
   intptr_t faddr = pt_resolve(pid, "VADc3MNQ3cM");
-  return (int)pt_call(pid, faddr, signum, handler);
+  return (int)pt_call(pid, faddr, signum, handler, 0, 0, 0, 0);
 }
-
 
 void
 pt_perror(pid_t pid, const char *s) {
   intptr_t faddr = pt_resolve(pid, "9BcDykPmo1I");
-  intptr_t addr = pt_call(pid, faddr);
+  intptr_t addr = pt_call(pid, faddr, 0, 0, 0, 0, 0, 0);
   int err = pt_getint(pid, addr);
   char buf[255];
 
@@ -692,18 +668,17 @@ pt_perror(pid_t pid, const char *s) {
   puts(buf);
 }
 
-
 intptr_t
 pt_sceKernelGetProcParam(pid_t pid) {
   intptr_t faddr = pt_resolve(pid, "959qrazPIrg");
 
-  return pt_call(pid, faddr);
+  return pt_call(pid, faddr, 0, 0, 0, 0, 0, 0);
 }
 
 intptr_t
 pt_getargv(pid_t pid) {
   intptr_t faddr = pt_resolve(pid, "FJmglmTMdr4");
 
-  return pt_call(pid, faddr);
+  return pt_call(pid, faddr, 0, 0, 0, 0, 0, 0);
 }
 #endif
