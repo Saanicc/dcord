@@ -154,19 +154,19 @@ installing is safe; it also drops the Roll back.
 
 | Logs to share | Where |
 |---|---|
-| Core, app, overlay and Go Live | Copy `/data/dcord/logs/` (including previous logs). |
+| Core, overlay and Go Live | Copy `/data/dcord/logs/` (including previous logs). |
+| App (while running) | `/mnt/sandbox/PPSA99072_000/download0/spt/app.log` and `app.prev.log`. |
 
-Never share files outside `/data/dcord/logs/`. The private directory
-`/data/dcord/` contains sign-in tokens, preferences, Bluetooth bonds and runtime
-files. Logs exclude sign-in tokens, login QR codes and message text, but can include
-names and IDs; review those before sharing.
+Never share files outside `/data/dcord/logs/` (or the app's own `app.log` / `app.prev.log`).
+The private directory `/data/dcord/` contains sign-in tokens, preferences, Bluetooth bonds
+and runtime files. Logs exclude sign-in tokens, login QR codes and message text, but can
+include names and IDs; review those before sharing.
 
-The core keeps `core.log` and `core.prev.log`, rotating at 1 MiB. It mirrors the app's
-sandbox `app.log` and `app.prev.log` at startup, on app connection/disconnection, and
-about every 60 seconds if changed; each copy contains at most the last 1 MiB.
-Overlay logs are `overlay-loader.log` and `overlay-worker.log`, with `.prev.log`
-backups; Go Live logs are `capture.log` and `capture.prev.log`. Kernel log lines
-still start with `[discord]`.
+The core keeps `core.log` and `core.prev.log`, rotating at 1 MiB. Overlay logs are
+`overlay-loader.log` and `overlay-worker.log`, with `.prev.log` backups; Go Live logs are
+`capture.log` and `capture.prev.log`. The app writes `app.log` and `app.prev.log` in its
+sandbox (`/mnt/sandbox/PPSA99072_000/download0/spt/`); sandbox log copying into
+`/data/dcord/logs/` is disabled. Kernel log lines still start with `[discord]`.
 
 Core file logging uses a bounded background queue. If it is busy or full, a file
 copy may be dropped so logging does not hold up calls; kernel logging continues.

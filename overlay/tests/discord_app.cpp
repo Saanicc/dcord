@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // The Discord overlay UI against a fake Builder: the core's line, the talking card, the
 // call panel, its tiles and focus.
 #include "../src/app/overlay_ui.hpp"

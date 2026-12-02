@@ -1,7 +1,8 @@
 # GPL loader sources
 
 These files preserve the upstream copyright notices and are covered by GPL-3.0-or-later.
-The new bridge sources in the parent directory use the same license.
+Dcord's own overlay sources under `overlay/src/` are AGPL-3.0-or-later (combined under
+GPLv3 section 13).
 
 - https://github.com/erickdavestech/ps5-dualsense-overlay (Common FPS/SimpleFPS derivatives)
 - https://github.com/ps5-payload-dev/shsrv (John Tornblom)
@@ -22,3 +23,10 @@ attempts both the FP and the general-register restore, and reports through
 `registers_restored` whether SceShellUI may be resumed; `pt.c`/`pt.h` track whether
 registers are still dirty; `stable_shellui_injector.cpp` and `stable_elfldr_bridge.c` keep
 the target stopped when restoration is not confirmed.
+
+Local changes for release review R8-4 / R8-5 (2026-12-01): `pt.c`/`pt.h` and
+`remote_call.cpp` enforce a single 20 s wall-clock budget per remote call/syscall, poll
+the watchdog abort flag, and reserve a bounded cleanup window (`pt_close_cleanup`,
+`pt_munmap_cleanup`) after abort; `payload_args.inc`, `payload_resources.h`,
+`stable_elfldr_bridge.c` and `stable_shellui_injector.cpp` unwind descriptors and mappings
+in reverse order on failure.

@@ -16,27 +16,32 @@ HASH_SOURCES := src/core/hook_diagnostics.hpp src/core/worker.cpp src/core/relay
 LAB_SOURCES := $(filter-out src/app/discord_app.inc,$(HASH_SOURCES)) src/app/pill_lab.inc src/app/pill_lab_model.hpp
 LAB_BUILD_ID := $(shell cat $(LAB_SOURCES) | sha256sum | cut -c1-16)
 BUILD_ID := $(shell cat $(HASH_SOURCES) | sha256sum | cut -c1-16)
-FLAGS := -O2 -g -march=znver2 -fPIC -std=c++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Werror -fno-omit-frame-pointer -DOVERLAY_BUILD=0x$(BUILD_ID)ULL -Isrc -Isrc/core -Isrc/app -Ivendor/shellui-loader
+HARDEN := -fstack-protector-strong -Wformat -Wformat-security
+FLAGS := -O2 -march=znver2 -fPIC -std=c++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Werror $(HARDEN) -fno-omit-frame-pointer -DOVERLAY_BUILD=0x$(BUILD_ID)ULL -Isrc -Isrc/core -Isrc/app -Ivendor/shellui-loader
 LAB_FLAGS := $(filter-out -DOVERLAY_BUILD=%,$(FLAGS)) -DOVERLAY_BUILD=0x$(LAB_BUILD_ID)ULL -DOVERLAY_APP_LAB
+# The worker runs inside SceShellUI and must not gain imports: no stack protector there
+# (it would import __stack_chk_fail/__stack_chk_guard, unverified in ShellUI).
+WORKER_FLAGS := $(filter-out -fstack-protector-strong,$(FLAGS))
+LAB_WORKER_FLAGS := $(filter-out -fstack-protector-strong,$(LAB_FLAGS))
 VENDOR := vendor/shellui-loader
 OBJECTS := build/pt.o build/loader.o build/injector.o build/remote-call.o build/blob.o
 .PHONY: all test inspect clean preview pill-lab lab-preview audioprobe
-all: build/dcord-overlay-resolve.elf build/dcord-overlay-observe.elf build/dcord-overlay-widget.elf build/dcord-overlay-input.elf build/dcord-overlay-restart.elf build/dcord-overlay-service.elf inspect
+all: build/dcord-overlay-resolve.elf build/dcord-overlay-observe.elf build/dcord-overlay-widget.elf build/dcord-overlay-input.elf build/dcord-overlay-restart.elf build/dcord-overlay-service.elf build/dcord-overlay.build inspect
 # The build id is baked into both halves (worker and loader): any change to it rebuilds both,
 # or the loader's request carries an id the embedded worker refuses.
 build/dcord-overlay-worker.elf: $(HASH_SOURCES) Makefile
 	@mkdir -p build
-	$(CXX_PS5) $(FLAGS) -nostdlib++ -shared -Wl,-e,elf_main -Wl,-Bsymbolic -Wl,--hash-style=sysv src/core/worker.cpp -lkernel_sys -lSceLibcInternal -o $@
+	$(CXX_PS5) $(WORKER_FLAGS) -nostdlib++ -shared -Wl,-e,elf_main -Wl,-Bsymbolic -Wl,--hash-style=sysv src/core/worker.cpp -lkernel_sys -lSceLibcInternal -o $@
 build/blob.c: build/dcord-overlay-worker.elf tools/embed.py
 	python3 tools/embed.py $< $@
 build/blob.o: build/blob.c
 	$(CC_PS5) -O2 -fPIC -c $< -o $@
 build/pt.o: $(VENDOR)/pt.c $(VENDOR)/pt.h
 	@mkdir -p build
-	$(CC_PS5) -O2 -g -fPIC -Wall -Wextra -Werror -I$(VENDOR) -c $< -o $@
+	$(CC_PS5) -O2 -fPIC -Wall -Wextra -Werror $(HARDEN) -I$(VENDOR) -c $< -o $@
 build/loader.o: $(VENDOR)/stable_elfldr_bridge.c $(VENDOR)/elfldr.c $(VENDOR)/payload_args.inc $(VENDOR)/payload_resources.h
 	@mkdir -p build
-	$(CC_PS5) -O2 -g -fPIC -I$(VENDOR) -c $< -o $@
+	$(CC_PS5) -O2 -fPIC $(HARDEN) -I$(VENDOR) -c $< -o $@
 build/injector.o: $(VENDOR)/stable_shellui_injector.cpp $(VENDOR)/payload_resources.h
 	@mkdir -p build
 	$(CXX_PS5) $(FLAGS) -c $< -o $@
@@ -73,7 +78,10 @@ build/parent-service.o: src/core/parent.cpp src/core/protocol.hpp $(HASH_SOURCES
 	$(CXX_PS5) $(FLAGS) -DOVERLAY_MODE=5 -c $< -o $@
 build/dcord-overlay-service.elf: build/parent-service.o $(OBJECTS)
 	$(CXX_PS5) $(FLAGS) $^ -o $@
-	printf '%s' $(BUILD_ID) > build/dcord-overlay.build # the core compares it with the running one's
+# The core compares build/dcord-overlay.build with the running overlay's baked build id.
+build/dcord-overlay.build: build/dcord-overlay-service.elf $(HASH_SOURCES) Makefile
+	@mkdir -p $(@D)
+	printf '%s' $(BUILD_ID) > $@.tmp && mv $@.tmp $@
 # Lab-only audio probe: opt-in; app/tools/build.sh copies only service/restart ELFs.
 audioprobe: build/dcord-overlay-audioprobe.elf
 build/parent-audioprobe.o: src/core/parent.cpp src/core/protocol.hpp $(HASH_SOURCES) Makefile
@@ -86,7 +94,7 @@ pill-lab: build/pill-lab.elf
 	python3 tools/check_elf.py build/pill-lab-worker.elf
 build/pill-lab-worker.elf: $(LAB_SOURCES) Makefile
 	@mkdir -p build
-	$(CXX_PS5) $(LAB_FLAGS) -nostdlib++ -shared -Wl,-e,elf_main -Wl,-Bsymbolic -Wl,--hash-style=sysv src/core/worker.cpp -lkernel_sys -lSceLibcInternal -o $@
+	$(CXX_PS5) $(LAB_WORKER_FLAGS) -nostdlib++ -shared -Wl,-e,elf_main -Wl,-Bsymbolic -Wl,--hash-style=sysv src/core/worker.cpp -lkernel_sys -lSceLibcInternal -o $@
 build/pill-lab-blob.c: build/pill-lab-worker.elf tools/embed.py
 	python3 tools/embed.py $< $@
 build/pill-lab-blob.o: build/pill-lab-blob.c

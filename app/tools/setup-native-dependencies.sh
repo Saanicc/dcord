@@ -47,13 +47,22 @@ ranlib=$(command -v llvm-ranlib-18 || command -v llvm-ranlib || command -v ranli
 }
 
 mkdir -p "$cache"
-if ! $skip_sdk && [[ ! -x "$sdk/bin/prospero-lld" ]]; then
+sdk_stamp="$sdk/.sha256"
+if ! $skip_sdk && [[ ! -x "$sdk/bin/prospero-lld" || ! -f "$sdk_stamp" || $(<"$sdk_stamp") != "$sdk_hash" ]]; then
     archive="$cache/ps5-payload-sdk.zip"
-    temporary="$archive.download"
-    wget -q "$sdk_url" -O "$temporary"
-    printf '%s  %s\n' "$sdk_hash" "$temporary" | sha256sum --check --strict
-    mv "$temporary" "$archive"
+    if [[ ! -f "$archive" ]] || ! printf '%s  %s\n' "$sdk_hash" "$archive" | sha256sum --check --strict >/dev/null 2>&1; then
+        temporary="$archive.download"
+        rm -f -- "$temporary"
+        wget -q "$sdk_url" -O "$temporary"
+        if ! printf '%s  %s\n' "$sdk_hash" "$temporary" | sha256sum --check --strict; then
+            rm -f -- "$temporary"
+            exit 2
+        fi
+        mv "$temporary" "$archive"
+    fi
+    rm -rf -- "$sdk"
     unzip -q -o "$archive" -d "$cache"
+    printf '%s\n' "$sdk_hash" > "$sdk_stamp"
 fi
 if ! $skip_sdk && [[ ! -x "$sdk/bin/prospero-lld" || ! -d "$sdk/target/include" ]]; then
     echo "the pinned PS5 payload SDK is incomplete" >&2

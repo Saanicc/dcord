@@ -53,7 +53,7 @@ Our code on top of it is in `src/bt/` and `src/headset.h`.
 | Folder | Upstream | Commit | License |
 | --- | --- | --- | --- |
 | `bluev/` | [0xZ3n0x/BlueV](https://github.com/0xZ3n0x/BlueV) `src/core`, `src/platform` | `10916873` (0.4.0) | GPL-3.0-or-later (`bluev/LICENSE`) |
-| `bluev/third_party/sbc/` | [libsbc](https://git.kernel.org/pub/scm/bluetooth/sbc.git) (`sbc/` only) | as BlueV pins it | LGPL-2.1-or-later (`COPYING.LIB`) |
+| `bluev/third_party/sbc/` | [libsbc](https://git.kernel.org/pub/scm/bluetooth/sbc.git) (`sbc/` only, vendored from BlueV `10916873`) | BlueV `10916873` (ABI `SBC_1.3`; `sbc.c` SHA-256 `42d16642f3eebf51f7f9e84a03f62a1d722c03414ed3265ba183bdaa0d9dccc4`, `sbc.h` SHA-256 `ab2e351d97ee25d7836902465ef1e5589c7bc07988e5c2bdc484ac1ffee754ab`; unmodified locally) | LGPL-2.1-or-later (`bluev/third_party/sbc/COPYING.LIB`) |
 
 GPL-3.0-or-later code may be combined with AGPL-3.0 code (GPLv3 section 13); the parts
 keep their own license. BlueV's README says its Bluetooth and A2DP logic follows what an
@@ -88,9 +88,55 @@ Left out: `service/`, `app/`, the web page, the home screen entry, the settings 
   isochronous endpoints (interface 1, alternate setting 1, chosen before the transfer
   table exists) for the voice link.
 
+- `core/bluetooth/bt_stack.cpp`, `bt_stack_events.cpp`, `bt_stack_l2cap.cpp`,
+  `bt_stack_link.cpp`, `usb_hci_transport.cpp`: avoid recursive polling from event
+  handlers, bound USB pump passes, require encrypted links for channels, and close
+  the USB device when adapter bring-up fails (R5-5, R5-6, R12-4).
+
 FFmpeg's AAC decoder (the AirPods' AAC-ELD microphone, LGPL-2.1-or-later) is not
 vendored: `make ffmpeg` builds FFmpeg 7.1.1 from its release tarball
 (`tools/ffmpeg/build.sh`). AAC-ELD is covered by patents; the decoder is FFmpeg's own.
+
+## ShellUI loader (`overlay/vendor/shellui-loader/`)
+
+Injects the overlay worker into `SceShellUI` over ptrace. Combined with AGPL-3.0-or-later
+code in `overlay/src/` under GPLv3 section 13; the loader files keep their upstream
+GPL-3.0-or-later licence. Full patch log: `overlay/vendor/shellui-loader/SOURCES.md`.
+
+| Folder | Upstream | Commit | License |
+| --- | --- | --- | --- |
+| `overlay/vendor/shellui-loader/` | [erickdavestech/ps5-dualsense-overlay](https://github.com/erickdavestech/ps5-dualsense-overlay) | `e1de419707860a8da01d3604b0b5632771159756` | GPL-3.0-or-later (`overlay/vendor/shellui-loader/COPYING`) |
+| `overlay/vendor/shellui-loader/` | [ps5-payload-dev/shsrv](https://github.com/ps5-payload-dev/shsrv) | `6f320637d56d344a0e7797753099e33238bbf146` | GPL-3.0-or-later (`overlay/vendor/shellui-loader/COPYING`) |
+
+Local changes:
+- `pt.c`/`pt.h`: attempt both credential restores with readback; track dirty register state;
+  bound remote syscalls (20 s budget, abort-flag polling) and provide bounded cleanup calls
+  (`pt_close_cleanup`, `pt_munmap_cleanup`).
+- `remote_call.cpp`: target the stopped thread's LWP id, clear TF/DF/NT/RF/AC in RFLAGS,
+  restore both FP and general registers, and report `registers_restored`.
+- `payload_args.inc`, `payload_resources.h`, `stable_elfldr_bridge.c`,
+  `stable_shellui_injector.cpp`: keep `SceShellUI` stopped if register restoration is not
+  confirmed, and unwind descriptors/mappings in reverse order on failure.
+
+## stb (`app/src/third_party/stb/`, `app/third_party/stb/`)
+
+Single-header image, font and OGG Vorbis decoders (and host-only tools), vendored from
+[nothings/stb](https://github.com/nothings/stb). See `app/src/third_party/stb/UPSTREAM`
+and `app/third_party/stb/UPSTREAM`.
+
+| File | Upstream | Revision / SHA-256 | License |
+| --- | --- | --- | --- |
+| `app/src/third_party/stb/stb_image.h` | [nothings/stb](https://github.com/nothings/stb) (`master`) | v2.30, SHA-256 `594c2fe35d49488b4382dbfaec8f98366defca819d916ac95becf3e75f4200b3` (fetched 2026-10-13) | Public Domain / MIT (`app/src/third_party/stb/LICENSE`) |
+| `app/src/third_party/stb/stb_truetype.h` | [nothings/stb](https://github.com/nothings/stb) | `2c980bb59875b0d32144a71867fbdebb2f77cd20` (v1.26, SHA-256 `ecd30b05e0dd4fea3a13c26810dd9e1992dc379049482c393d5a19e6b5090aab`) | Public Domain / MIT (`app/src/third_party/stb/LICENSE`) |
+| `app/src/third_party/stb/stb_vorbis.inc` | [nothings/stb](https://github.com/nothings/stb) | `2c980bb59875b0d32144a71867fbdebb2f77cd20` | Public Domain / MIT (`app/src/third_party/stb/LICENSE`) |
+| `app/third_party/stb/stb_{truetype,image_write}.h` (host-only) | [nothings/stb](https://github.com/nothings/stb) | `2c980bb59875b0d32144a71867fbdebb2f77cd20` | Public Domain / MIT (inline header notice) |
+
+Local wrapper configuration (headers themselves are unmodified):
+- `app/src/third_party/stb/image.c`: enables `STBI_ONLY_JPEG`, `STBI_ONLY_PNG`,
+  `STBI_ONLY_GIF`, `STBI_NO_STDIO`, `STBI_NO_LINEAR`, `STBI_NO_HDR`, and caps dimensions at
+  `STBI_MAX_DIMENSIONS 4096`.
+- `app/src/third_party/stb/vorbis.c`: enables `STB_VORBIS_NO_STDIO` and
+  `STB_VORBIS_NO_PUSHDATA_API`.
 
 ## Twemoji 15.1.0 (graphics)
 
@@ -101,14 +147,19 @@ emoji-test.txt 15.1; `app/src/discord/emoji_table.inc` lists them. Both come fro
 licensed under CC-BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Other emoji
 (skin tones) load from the same Twemoji release on the CDN at run time.
 
-## ThorVG 1.1.3
+## ThorVG 1.1.3 and RapidJSON
 
-`app/src/third_party/thorvg` holds the part of ThorVG (https://github.com/thorvg/thorvg, tag
-v1.1.3, MIT, see its LICENSE there) the app needs to draw Lottie stickers: the CPU renderer,
-the Lottie and raw loaders, rapidjson, and `config.h` as meson writes it for
+| Folder | Upstream | Commit / Version | License |
+| --- | --- | --- | --- |
+| `app/src/third_party/thorvg/` | [thorvg/thorvg](https://github.com/thorvg/thorvg) | tag `v1.1.3` | MIT (`app/src/third_party/thorvg/LICENSE`) |
+| `app/src/third_party/thorvg/rapidjson/` | [Tencent/rapidjson](https://github.com/Tencent/rapidjson) (bundled by ThorVG) | `1.1.0` (as shipped in ThorVG `v1.1.3`) | MIT (`app/src/third_party/thorvg/rapidjson/LICENSE`) |
+
+`app/src/third_party/thorvg` holds the part of ThorVG the app needs to draw Lottie stickers:
+the CPU renderer, the Lottie and raw loaders, RapidJSON, and `config.h` as meson writes it for
 `-Dengines=cpu -Dloaders=lottie -Dthreads=false -Dsimd=false -Dextra=`. The files sit in
 one folder. Patches, each marked `ps5-discord` in the code:
-- `rapidjson/rapidjson.h` includes `../tvgCommon.h` (the files sit one folder up).
-- `tvgInitializer.cpp` leaves out its global `operator new`/`delete`; the app's runtime has them.
-- `tvgRender.cpp` keeps its scratch paths `static`, not `thread_local` (the SDK lacks
+- `rapidjson/rapidjson.h:39` includes `../tvgCommon.h` (the files sit one folder up);
+  `RAPIDJSON_ASSERT` is a no-op as in ThorVG's copy (`rapidjson/rapidjson.h:437`).
+- `tvgInitializer.cpp:141` leaves out its global `operator new`/`delete`; the app's runtime has them.
+- `tvgRender.cpp:99` keeps its scratch paths `static`, not `thread_local` (the SDK lacks
   `__cxa_thread_atexit`); stickers render on one thread.

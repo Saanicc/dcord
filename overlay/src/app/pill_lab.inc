@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Standalone synthetic Go Live pill. No commands, feeds, core, or session state.
 #include "live_pill.hpp"
 #include <ctime>

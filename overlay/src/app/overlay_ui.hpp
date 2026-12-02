@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // The overlay UI API. This header and src/app/overlay_app.cpp are the only
 // files UI work should touch: everything here is plain UI code (rectangles,
 // colours, labels, gestures). All console, threading and runtime plumbing

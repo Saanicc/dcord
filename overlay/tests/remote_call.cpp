@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Host regression tests for vendor/shellui-loader/remote_call.cpp + pt.c (R8-1):
 // both FP and GPR restores are always attempted, failures report unrestored state
 // (including real pt_mmap/pt_munmap -> pt_syscall GPR restore failures), register ops

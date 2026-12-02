@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Included inside the worker namespace. No Mono, no strong socket/pthread imports.
 struct RelayWorker {
     std::atomic<bool> stop{false},done{false};

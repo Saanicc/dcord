@@ -19,8 +19,13 @@ SHA256=733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1
 
 mkdir -p "$OUT"/{dl,src,build,install/ps5}
 tarball=$OUT/dl/ffmpeg-$VER.tar.xz
-if [[ ! -f $tarball ]]; then
+if [[ ! -f $tarball ]] || ! echo "$SHA256  $tarball" | sha256sum -c --quiet >/dev/null 2>&1; then
+    rm -f "$tarball.part"
     curl -fsSL -o "$tarball.part" "$URL"
+    if ! echo "$SHA256  $tarball.part" | sha256sum -c --quiet; then
+        rm -f "$tarball.part"
+        exit 1
+    fi
     mv "$tarball.part" "$tarball"
 fi
 echo "$SHA256  $tarball" | sha256sum -c --quiet

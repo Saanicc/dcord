@@ -329,6 +329,8 @@ else
     [[ -z ${RELEASE:-} ]] || { echo "release: firmware or license missing or empty" >&2; exit 1; }
     echo "warning: ../.deps/firmware missing (run make deps at the repo root); Realtek adapters will not start" >&2
 fi
+# Root project licence and third-party notice bundle for all linked/shipped components.
+bash "$root/../tools/bundle-licenses.sh" "$root/.." "$app"
 # Directory listing returns nothing under /app0 on the console, so each
 # audio folder carries an index of its files (read by save::list_files).
 for dir in "$app/assets/audio/music" "$app"/assets/audio/sfx/*/; do
