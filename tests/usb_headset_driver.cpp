@@ -85,10 +85,12 @@ struct FakeDev {
     bool fail_fu_set_once = false;
     unsigned fu_set_attempts[3]{};
     unsigned fu_mute_attempts = 0;
+    bool fail_fu_mute_once = false;
     // UAC2 clock state
     std::map<uint8_t, uint8_t> selector_pin; // selector_id -> current pin
     std::map<uint8_t, uint32_t> clock_rate_hz; // clock_source_id -> single supported rate
     // Streaming / transfer state
+    unsigned fs_init_calls = 0, timing_transfers = 0;
     bool freeze_clock_on_fs_init = false;
     usb_fs_endpoint *endpoints = nullptr;
     uint8_t ep_max = 0;
@@ -408,6 +410,7 @@ static int fake_ioctl(int fd, unsigned long req, ...)
         return 0;
     }
     if (req == USB_FS_INIT) {
+        dev.fs_init_calls++;
         if (dev.freeze_clock_on_fs_init) fake::clock_ceiling_us = fake::now_us.load();
         auto *init = static_cast<usb_fs_init *>(arg);
         dev.endpoints = init->pEndpoints;
@@ -442,6 +445,7 @@ static int fake_ioctl(int fd, unsigned long req, ...)
     }
     if (req == USB_FS_START) {
         auto *st = static_cast<usb_fs_start *>(arg);
+        if (dev.endpoints && dev.endpoints[st->ep_index].nFrames == 64) dev.timing_transfers++;
         dev.started_eps.push_back(st->ep_index);
         return 0;
     }
@@ -486,6 +490,11 @@ static int fake_ioctl(int fd, unsigned long req, ...)
             }
             if (type == 0x21 && cs == 1 && breq == 1 && wlen == 1) {
                 dev.fu_mute_attempts++;
+                if (dev.fail_fu_mute_once) {
+                    dev.fail_fu_mute_once = false;
+                    errno = EPIPE;
+                    return -1;
+                }
                 dev.fu_mute = data[0];
                 c->ucr_actlen = 1;
                 return 0;
@@ -977,7 +986,7 @@ static void test_r2_19_state_restoration()
     reset_driver_globals();
     {
         std::lock_guard<std::mutex> lock(fake::mu);
-        fake::prefs["headset_volume"] = 8;
+        fake::prefs["headset_volume"] = 0;
         fake::FakeDev dev;
         dev.node = "/dev/ugen1.1";
         dev.config_desc = make_fu_playback_desc();
@@ -1000,10 +1009,9 @@ static void test_r2_19_state_restoration()
     assert(s.hardware_volume);
     {
         std::lock_guard<std::mutex> lock(fake::mu);
-        assert(fake::devs["/dev/ugen1.1"].fu_mute == 0);
+        assert(fake::devs["/dev/ugen1.1"].fu_mute == 1);
         fake::prefs["headset_volume"] = 5;
-        fake::devs["/dev/ugen1.1"].fail_fu_set_ch = 2; // fail ch 2 mid-write
-        fake::devs["/dev/ugen1.1"].fail_fu_set_once = true;
+        fake::devs["/dev/ugen1.1"].fail_fu_mute_once = true; // Failed unmute leaves DAC muted.
     }
     s.apply_volume();
     assert(!s.hardware_volume);
@@ -1032,6 +1040,43 @@ static void test_r2_19_state_restoration()
             double audible = dev.fu_mute ? 0 : sample * pow(10.0, dev.fu_vol[ch] / (256.0 * 20));
             assert(audible > 0);
         }
+    }
+    // Mid-stream failure: queued unity buffers must drain before hardware rises.
+    s.hardware_volume = true;
+    s.hardware_known = true;
+    s.hardware_settled = false;
+    s.output_active = true;
+    s.hardware_muted = false;
+    s.volume = {1.0f, 1};
+    unsigned streaming_mute_attempts;
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        auto& dev = fake::devs["/dev/ugen1.1"];
+        dev.fu_mute = 0;
+        streaming_mute_attempts = dev.fu_mute_attempts;
+        dev.fu_vol[1] = dev.fu_vol[2] = -12 * 256;
+        s.hardware_current[1] = s.hardware_current[2] = -12 * 256;
+        dev.fail_fu_set_ch = 2;
+        dev.fail_fu_set_once = true;
+    }
+    s.apply_volume();
+    assert(!s.hardware_volume);
+    for (unsigned n = 0; n < USB_AUDIO_TRANSFERS; n++) {
+        {
+            std::lock_guard<std::mutex> lock(fake::mu);
+            const auto& dev = fake::devs["/dev/ugen1.1"];
+            assert(dev.fu_mute_attempts == streaming_mute_attempts && dev.fu_vol[1] < 0 && dev.fu_vol[2] < 0);
+            fake::ga_queued = 3000;
+        }
+        assert(s.submit(0, false));
+        const int16_t first = (int16_t)uac_le16(slot.buffer[0]);
+        assert(first > 0 && first <= (int16_t)(0.25f * headset_volume_gain(5) * 32768) + 1);
+    }
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        const auto& dev = fake::devs["/dev/ugen1.1"];
+        assert(dev.fu_mute == 0 && dev.fu_vol[1] == 0 && dev.fu_vol[2] == 0);
+        assert(dev.fu_mute_attempts == streaming_mute_attempts + 1);
     }
     s.close_device();
     {
@@ -1366,6 +1411,7 @@ static void test_measured_capture_only_selection()
         fake::FakeDev out;
         out.node = "/dev/ugen1.2";
         out.pid = 0x0e38;
+        out.bcd_usb = 0x0110; // Known FS: no timing measurement race.
         out.config_desc = make_fu_playback_desc();
         out.complete_delays_us = {64000, 64000};
         fake::devs[out.node] = out;
@@ -1398,6 +1444,52 @@ static void test_measured_capture_only_selection()
                 return stream->ready && stream->actual_play && stream->requested_out;
         }
         return false;
+    }));
+    // Stop retaining this measured capture-only device for capture. Reaping
+    // forces rediscovery; its descriptor must not resurrect HS-only playback.
+    unsigned mic_inits, out_inits;
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        fake::prefs["usb_in_pid"] = 0xffff; // Explicit input with no matching device.
+        mic_inits = fake::devs["/dev/ugen1.1"].fs_init_calls;
+        out_inits = fake::devs["/dev/ugen1.2"].fs_init_calls;
+        assert(fake::devs["/dev/ugen1.2"].timing_transfers == 0);
+    }
+    // Advance virtual time in small steps; no wall-clock delay decides success.
+    for (uint64_t t = 8700000; t <= 12500000; t += 100000) {
+        fake::clock_ceiling_us = t;
+        assert(wait_until_deadline([&] {
+            std::lock_guard<std::mutex> lock(fake::mu);
+            return fake::now_us.load() >= t || fake::devs["/dev/ugen1.1"].fs_init_calls > mic_inits;
+        }));
+        std::lock_guard<std::mutex> lock(fake::mu);
+        assert(fake::devs["/dev/ugen1.1"].fs_init_calls == mic_inits);
+        assert(fake::devs["/dev/ugen1.2"].fs_init_calls == out_inits);
+    }
+    assert(wait_until_deadline([] {
+        usb_headset_device snap[2]{};
+        if (usb_headset_devices(snap, 2) != 2) return false;
+        std::lock_guard<std::mutex> lock(g_mutex);
+        return !snap[0].can_play && snap[0].can_record && !snap[0].active && snap[1].active_out &&
+            g_nodes.size() == 1 && g_nodes[0].first == "/dev/ugen1.2";
+    }));
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        assert(fake::devs["/dev/ugen1.1"].fs_init_calls == mic_inits);
+        assert(fake::devs["/dev/ugen1.2"].fs_init_calls == out_inits);
+        // Same-node replug with identical descriptors must clear measurement.
+        fake::devs["/dev/ugen1.1"].plugtime++;
+        fake::devs["/dev/ugen1.1"].complete_idx = 0;
+        fake::devs["/dev/ugen1.1"].complete_delays_us = {8000, 0, 8000, 0};
+        fake::FakeDev trigger;
+        trigger.node = "/dev/ugen1.3"; // Node-set change forces idle-node refresh.
+        fake::devs[trigger.node] = trigger;
+    }
+    fake::clock_ceiling_us = 13700000;
+    assert(wait_until_deadline([] {
+        usb_headset_device snap[3]{};
+        unsigned count = usb_headset_devices(snap, 3);
+        return count >= 2 && snap[0].can_play;
     }));
     g_stop = true;
     pthread_join(th, nullptr);

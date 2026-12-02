@@ -100,6 +100,7 @@ struct Device {
     char serial[128]{};
     usb_device_port_path port{};
     bool port_known = false;
+    bool measured = false; // status.can_play/can_record reflect the measured stream geometry.
     std::vector<uint8_t> descriptors;
 };
 
@@ -683,6 +684,7 @@ class Stream {
     uint8_t saved_mute = 0;
     int applied_volume = -1, hardware_current[3]{}, saved_volume[3]{};
     bool output_active = false;
+    unsigned volume_fallback_pending = 0;
     struct SavedSelector { uint16_t index; uint8_t pin; };
     std::vector<SavedSelector> saved_selectors;
 
@@ -864,28 +866,41 @@ class Stream {
             }
         }
         if (!ok) {
-            // Digital attenuation needs full-scale, audible hardware. Preserve the
-            // original values for close_device(), including controls that failed.
-            for (unsigned ch = 0; ch < 3 && !gone && !stopping() && now_ms() < deadline; ch++) {
-                if (!(feature.volume_mask & (1u << ch))) continue;
-                uint8_t bytes[2];
-                put_le(bytes, (uint16_t)hardware_value(ch, 10), 2);
-                volume_dirty[ch] = true;
-                if (control(fd, 0x21, 1, (uint16_t)(0x0200u | ch), index, bytes, 2, deadline) && usb_audio_device_gone(errno))
-                    gone = true;
-            }
-            if (feature.mute && !gone && !stopping() && now_ms() < deadline) {
-                uint8_t muted = 0;
-                mute_dirty = true;
-                if (control(fd, 0x21, 1, 0x0100, index, &muted, 1, deadline) && usb_audio_device_gone(errno)) gone = true;
-            }
             hardware_volume = false;
+            if (output_active) {
+                // No ramp from unity: every replacement buffer must be attenuated
+                // before full-scale hardware can expose it.
+                volume = {headset_volume_gain(step), 1};
+                volume_fallback_pending = USB_AUDIO_TRANSFERS;
+            } else {
+                finish_volume_fallback();
+            }
             LOG("USB audio %s: FU volume failed; using digital volume", device.name);
             return;
         }
         if (settled) LOG("USB audio %s: FU %u volume step %d applied master/L/R %.2f/%.2f/%.2f dB mask %u mute %d",
             device.name, feature.id, step, applied[0] / 256.0, applied[1] / 256.0, applied[2] / 256.0,
             feature.volume_mask, !step && feature.mute);
+    }
+
+    void finish_volume_fallback()
+    {
+        // Preserve original controls for close_device(), including failed writes.
+        const uint16_t index = (uint16_t)(feature.id << 8) | formats.playback.control_interface;
+        const uint64_t deadline = now_ms() + 1000;
+        for (unsigned ch = 0; ch < 3 && !gone && !stopping() && now_ms() < deadline; ch++) {
+            if (!(feature.volume_mask & (1u << ch))) continue;
+            uint8_t bytes[2];
+            put_le(bytes, (uint16_t)hardware_value(ch, 10), 2);
+            volume_dirty[ch] = true;
+            if (control(fd, 0x21, 1, (uint16_t)(0x0200u | ch), index, bytes, 2, deadline) && usb_audio_device_gone(errno))
+                gone = true;
+        }
+        if (feature.mute && !gone && !stopping() && now_ms() < deadline) {
+            uint8_t muted = 0;
+            mute_dirty = true;
+            if (control(fd, 0x21, 1, 0x0100, index, &muted, 1, deadline) && usb_audio_device_gone(errno)) gone = true;
+        }
     }
 
     bool takeover()
@@ -1100,6 +1115,9 @@ class Stream {
         uint64_t due = slots[i].refill_due;
         prepare(i, silence);
         if (!start(i)) return false;
+        // Count freshly prepared OUT buffers only, after successful queueing.
+        if (i < USB_AUDIO_TRANSFERS && volume_fallback_pending && !--volume_fallback_pending)
+            finish_volume_fallback();
         uint64_t now = now_us();
         if (i < USB_AUDIO_TRANSFERS && now > due)
             counts.refill_us = std::max(counts.refill_us, now - due);
@@ -1364,6 +1382,7 @@ void *worker(void *)
             if (Stream *stream = find_stream(d.status.node)) {
                 std::lock_guard<std::mutex> lock(g_mutex);
                 if (stream->ready) {
+                    d.measured = true;
                     d.status.can_play = stream->actual_play;
                     d.status.can_record = stream->actual_record;
                 }
@@ -1414,8 +1433,13 @@ void *worker(void *)
                 if (stream.failed) d.exhausted = !usb_audio_retry(&d.retries);
                 unsigned retries = d.retries;
                 bool exhausted = d.exhausted;
+                bool measured = d.measured && same_identity(d, stream.identity) &&
+                    d.plugtime == stream.identity.plugtime && d.descriptors == stream.identity.descriptors;
+                int can_play = d.status.can_play, can_record = d.status.can_record;
                 if (stream.leased) {
                     d = stream.identity;
+                    d.measured = measured;
+                    if (measured) { d.status.can_play = can_play; d.status.can_record = can_record; }
                     d.retries = retries;
                     d.exhausted |= exhausted;
                     d.retry_at = stream.closed_at + USB_AUDIO_SETTLE_MS;
@@ -1528,6 +1552,12 @@ void *worker(void *)
                             // Refresh idle audio nodes too: same-name replug otherwise goes unseen.
                             if (existing != devices.end() && same_identity(*existing, d) &&
                                 (!existing->plugtime || !d.plugtime || existing->plugtime == d.plugtime)) {
+                                if (existing->measured && existing->plugtime == d.plugtime &&
+                                    existing->descriptors == d.descriptors) {
+                                    d.measured = true;
+                                    d.status.can_play = existing->status.can_play;
+                                    d.status.can_record = existing->status.can_record;
+                                }
                                 d.retries = existing->retries;
                                 d.retry_at = existing->retry_at;
                                 d.exhausted = existing->exhausted;
