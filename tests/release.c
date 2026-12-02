@@ -32,6 +32,20 @@ static void put(const char *path, const char *text)
     assert(f && fputs(text, f) >= 0 && fclose(f) == 0);
 }
 
+static void put_fixture(const char *root, const char *rel, const char *text)
+{
+    char path[1024];
+    int n = snprintf(path, sizeof path, "%s/%s", root, rel);
+    assert(n > 0 && (size_t)n < sizeof path);
+    for (char *p = path + strlen(root) + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (access(path, F_OK) != 0) assert(mkdir(path, 0700) == 0);
+        *p = '/';
+    }
+    put(path, text);
+}
+
 static void put_exec(const char *path, const char *text)
 {
     put(path, text);
@@ -169,7 +183,7 @@ static void required_release_files(const char *directory)
     assert(package(runner, directory) == 0);
 }
 
-static void license_bundle_packaging(const char *directory, const char *cwd)
+static void license_bundle_packaging(const char *directory)
 {
     char *source = read_file("app/tools/build.sh");
     char *lic = strstr(source, "# Root project licence");
@@ -177,13 +191,60 @@ static void license_bundle_packaging(const char *directory, const char *cwd)
     assert(lic && lic_end);
     *lic_end = 0;
 
-    char runner[512], pkg[512], path[768];
+    char runner[512], pkg[512], path[768], repo[512];
+    join_path(repo, sizeof repo, directory, "license-repo");
+    assert(mkdir(repo, 0700) == 0);
+    const char *tracked[] = {
+        "tools/bundle-licenses.sh", "LICENSE", "third_party/README.md", "app/THIRD_PARTY_NOTICES.md",
+        "overlay/vendor/shellui-loader/SOURCES.md", "app/LICENSE.GPL-3.0",
+        "third_party/chiaki-ng/LICENSE", "third_party/nanopb/LICENSE.txt",
+        "third_party/jerasure/COPYING", "third_party/jerasure/License.txt",
+        "third_party/gf-complete/COPYING", "third_party/gf-complete/License.txt",
+        "third_party/bluev/LICENSE", "third_party/bluev/third_party/sbc/COPYING.LIB",
+        "overlay/vendor/shellui-loader/COPYING", "app/src/third_party/stb/LICENSE",
+        "app/src/third_party/thorvg/LICENSE", "app/src/third_party/thorvg/rapidjson/LICENSE",
+    };
+    for (size_t i = 0; i < sizeof tracked / sizeof *tracked; i++) {
+        char *text = read_file(tracked[i]);
+        put_fixture(repo, tracked[i], text);
+        free(text);
+    }
+    const char *cached[] = {
+        ".deps/src/mbedtls-3.6.4/LICENSE", ".deps/src/zlib-1.3.2/LICENSE",
+        ".deps/src/opus-1.6.1/COPYING", ".deps/src/cJSON-1.7.18/LICENSE",
+        ".deps/dave/src/libdave/LICENSE", ".deps/dave/src/mlspp/LICENSE",
+        ".deps/dave/src/openssl-3.6.5/LICENSE.txt", ".deps/dave/src/json/LICENSE.MIT",
+        ".deps/ffmpeg/src/ffmpeg-7.1.1/COPYING.LGPLv2.1",
+        ".deps/src/QR-Code-generator-1.8.0/c/qrcodegen.h",
+        "app/.deps/src/libwebp-1.4.0/COPYING", "app/.deps/src/harfbuzz-11.2.1/COPYING",
+        "app/.deps/ps5-opengl/ps5-opengl-sdk-1.0.0/LICENSE",
+        "app/.deps/ps5-opengl/ps5-opengl-sdk-1.0.0/THIRD_PARTY_NOTICES.md",
+    };
+    const char *sdk_texts[] = {
+        "Dear-ImGui.txt", "NanoVG.txt", "OpenGNM-PSBC.txt", "OpenGNM.txt", "SDL2.txt",
+        "SPIRV-Headers.txt", "Sokol-Samples.txt", "Sokol.txt", "VK-GL-CTS.txt",
+        "Vulkan-Headers.txt", "vecmath.txt", "Mesa/Apache-2.0", "Mesa/BSL-1.0",
+        "Mesa/GPL-1.0-or-later", "Mesa/GPL-2.0-only", "Mesa/MIT", "Mesa/SGI-B-2.0",
+        "Mesa/exceptions/Linux-Syscall-Note",
+    };
+    const char *sdk_dir = "app/.deps/ps5-opengl/ps5-opengl-sdk-1.0.0/LICENSES";
+    for (size_t i = 0; i < sizeof cached / sizeof *cached; i++)
+        put_fixture(repo, cached[i], cached[i]);
+    for (size_t i = 0; i < sizeof sdk_texts / sizeof *sdk_texts; i++) {
+        char rel[256];
+        join_path(rel, sizeof rel, sdk_dir, sdk_texts[i]);
+        char text[320];
+        int n = snprintf(text, sizeof text, "SDK license body: %s\n", sdk_texts[i]);
+        assert(n > 0 && (size_t)n < sizeof text);
+        put_fixture(repo, rel, text);
+    }
+
     join_path(runner, sizeof runner, directory, "bundle-frag.sh");
     join_path(pkg, sizeof pkg, directory, "bundle-pkg");
     assert(mkdir(pkg, 0700) == 0);
     FILE *f = fopen(runner, "w");
     assert(f);
-    assert(fprintf(f, "set -eu\nroot='%s/app'\napp='%s'\n", cwd, pkg) > 0);
+    assert(fprintf(f, "set -eu\nroot='%s/app'\napp='%s'\n", repo, pkg) > 0);
     assert(fputs(lic, f) >= 0 && fclose(f) == 0);
     free(source);
 
@@ -200,18 +261,39 @@ static void license_bundle_packaging(const char *directory, const char *cwd)
                                "shellui-loader", "ThorVG", "RapidJSON", "stb", "mbedTLS"};
     for (size_t i = 0; i < sizeof must_have / sizeof *must_have; i++)
         assert(strstr(notices, must_have[i]));
+    for (size_t i = 0; i < sizeof cached / sizeof *cached; i++)
+        assert(strstr(notices, cached[i]));
+    for (size_t i = 0; i < sizeof sdk_texts / sizeof *sdk_texts; i++) {
+        char text[320];
+        int n = snprintf(text, sizeof text, "SDK license body: %s\n", sdk_texts[i]);
+        assert(n > 0 && (size_t)n < sizeof text);
+        assert(strstr(notices, text));
+    }
     free(notices);
 
-    // Bundle helper must fail closed if a required tracked licence is absent.
-    char bad_repo[512], bad_out[512], cmd[1200];
-    join_path(bad_repo, sizeof bad_repo, directory, "bad-repo");
-    join_path(bad_out, sizeof bad_out, directory, "bad-out");
-    assert(mkdir(bad_repo, 0700) == 0);
-    join_path(path, sizeof path, bad_repo, "LICENSE");
-    put(path, "GNU AFFERO GENERAL PUBLIC LICENSE\n");
-    int n = snprintf(cmd, sizeof cmd, "bash tools/bundle-licenses.sh '%s' '%s'", bad_repo, bad_out);
-    assert(n > 0 && (size_t)n < sizeof cmd);
-    assert(run_sh_capture(cmd, NULL) != 0);
+    // Every cached text, including nested SDK texts, must fail closed when missing or empty.
+    for (size_t i = 0; i < sizeof cached / sizeof *cached + sizeof sdk_texts / sizeof *sdk_texts; i++) {
+        if (i < sizeof cached / sizeof *cached) {
+            join_path(path, sizeof path, repo, cached[i]);
+        } else {
+            char rel[256];
+            join_path(rel, sizeof rel, sdk_dir, sdk_texts[i - sizeof cached / sizeof *cached]);
+            join_path(path, sizeof path, repo, rel);
+        }
+        char *text = read_file(path);
+        assert(unlink(path) == 0);
+        assert(package(runner, directory) != 0);
+        put(path, "");
+        assert(package(runner, directory) != 0);
+        put(path, text);
+        free(text);
+    }
+    assert(package(runner, directory) == 0);
+
+    // Tracked licences must also fail closed in an otherwise complete fixture.
+    join_path(path, sizeof path, repo, "third_party/chiaki-ng/LICENSE");
+    assert(unlink(path) == 0 && package(runner, directory) != 0);
+
 }
 
 static void signing_validation(const char *directory)
@@ -325,7 +407,7 @@ static const char *find_line_prefix(const char *haystack, const char *prefix)
     return NULL;
 }
 
-static void assert_every_ps5_compile_hardened(const char *out)
+static void assert_ps5_compile_flags(const char *out, int stack_protector, int expected)
 {
     int seen = 0;
     const char *line = out;
@@ -336,7 +418,7 @@ static void assert_every_ps5_compile_hardened(const char *out)
         assert(copy);
         if (strstr(copy, "prospero-clang")) {
             seen++;
-            assert(strstr(copy, "-fstack-protector-strong"));
+            assert((strstr(copy, "-fstack-protector-strong") != NULL) == stack_protector);
             assert(strstr(copy, "-Wformat"));
             assert(strstr(copy, "-Wformat-security"));
             assert(!has_debug_flag(copy));
@@ -344,7 +426,7 @@ static void assert_every_ps5_compile_hardened(const char *out)
         free(copy);
         line = nl ? nl + 1 : NULL;
     }
-    assert(seen > 0);
+    assert(seen == expected);
 }
 
 static void makefile_hardening_and_ffmpeg(const char *directory, const char *cwd)
@@ -365,16 +447,22 @@ static void makefile_hardening_and_ffmpeg(const char *directory, const char *cwd
 
     // R0-10: capture, overlay, and controller-audio PS5 targets use hardening and omit -g.
     assert(run_sh_capture("make --no-print-directory -C capture -B -n PS5_PAYLOAD_SDK=/fake/sdk build/dcord-capture.elf", &out) == 0);
-    assert_every_ps5_compile_hardened(out);
+    assert_ps5_compile_flags(out, 1, 1);
     free(out);
 
     assert(run_sh_capture("make --no-print-directory -C overlay -B -n PS5_PAYLOAD_SDK=/fake/sdk "
-                          "build/dcord-overlay-worker.elf build/pt.o build/loader.o build/parent-service.o", &out) == 0);
-    assert_every_ps5_compile_hardened(out);
+                          "build/pt.o build/loader.o build/parent-service.o build/parent-lab.o", &out) == 0);
+    assert_ps5_compile_flags(out, 1, 4);
+    free(out);
+
+    // ShellUI workers must never import __stack_chk_* through stack protection.
+    assert(run_sh_capture("make --no-print-directory -C overlay -B -n PS5_PAYLOAD_SDK=/fake/sdk "
+                          "build/dcord-overlay-worker.elf build/pill-lab-worker.elf", &out) == 0);
+    assert_ps5_compile_flags(out, 0, 2);
     free(out);
 
     assert(run_sh_capture("make --no-print-directory -C tools/vpad-probe -B -n PS5_PAYLOAD_SDK=/fake/sdk controller-audio.elf", &out) == 0);
-    assert_every_ps5_compile_hardened(out);
+    assert_ps5_compile_flags(out, 1, 1);
     free(out);
 
     // R0-17: FFmpeg config header and archive prerequisites on objects and link target.
@@ -448,6 +536,61 @@ static void makefile_hardening_and_ffmpeg(const char *directory, const char *cwd
     assert(run_sh_capture(cmd, NULL) == 0);
     struct stat st;
     assert(stat(cfg_path, &st) == 0 && st.st_mtime == 1700000000);
+
+    // Exercise the real release guards without entering any build recipe.
+    char preflight[512];
+    join_path(preflight, sizeof preflight, directory, "release-preflight.mk");
+    char *makefile = read_file("Makefile");
+    char *guards = strstr(makefile, "\nrelease:\n");
+    assert(guards);
+    guards += strlen("\nrelease:\n");
+    char *guards_end = strstr(guards, "\t@test -f .deps/firmware/");
+    assert(guards_end);
+    *guards_end = 0;
+    FILE *f = fopen(preflight, "w");
+    assert(f && fputs("release-preflight:\n", f) >= 0);
+    assert(fputs(guards, f) >= 0 && fclose(f) == 0);
+    free(makefile);
+    join_path(ff_a, sizeof ff_a, ff_lib, "libdave.a");
+    put(ff_a, "archive");
+    for (int mask = 0; mask < 4; mask++) {
+        const char *archives[] = {"libavcodec.a", "libavutil.a"};
+        for (int i = 0; i < 2; i++) {
+            join_path(ff_a, sizeof ff_a, ff_lib, archives[i]);
+            if (mask & (1 << i)) put(ff_a, "archive");
+            else if (access(ff_a, F_OK) == 0) assert(unlink(ff_a) == 0);
+        }
+        n = snprintf(cmd, sizeof cmd,
+                     "make --no-print-directory -f Makefile -f '%s' DAVE_PS5='%s' FFMPEG_PS5='%s' release-preflight",
+                     preflight, ff_dir, ff_dir);
+        assert(n > 0 && (size_t)n < sizeof cmd);
+        assert((run_sh_capture(cmd, &out) == 0) == (mask == 3));
+        if (mask != 3) assert(strstr(out, "release: FFmpeg is missing"));
+        free(out);
+
+        // Overriding detection must not bypass either archive check.
+        n = snprintf(cmd, sizeof cmd,
+                     "make --no-print-directory -f Makefile -f '%s' DAVE_PS5='%s' FFMPEG_PS5='%s' FFMPEG_ENABLED=1 release-preflight",
+                     preflight, ff_dir, ff_dir);
+        assert(n > 0 && (size_t)n < sizeof cmd);
+        assert((run_sh_capture(cmd, NULL) == 0) == (mask == 3));
+
+        n = snprintf(cmd, sizeof cmd,
+                     "make --no-print-directory -C '%s' -f '%s/Makefile' FFMPEG_PS5='%s' build/ffmpeg_config.h",
+                     work, cwd, ff_dir);
+        assert(n > 0 && (size_t)n < sizeof cmd);
+        assert(run_sh_capture(cmd, NULL) == 0);
+        cfg = read_file(cfg_path);
+        assert(strstr(cfg, mask == 3 ? "BUILD_HAVE_FFMPEG 1" : "BUILD_HAVE_FFMPEG 0"));
+        free(cfg);
+    }
+    n = snprintf(cmd, sizeof cmd,
+                 "make --no-print-directory -f Makefile -f '%s' DAVE_PS5='%s' FFMPEG_PS5='%s' FFMPEG_ENABLED=0 release-preflight",
+                 preflight, ff_dir, ff_dir);
+    assert(n > 0 && (size_t)n < sizeof cmd);
+    assert(run_sh_capture(cmd, &out) != 0);
+    assert(strstr(out, "release: FFmpeg is missing"));
+    free(out);
 }
 
 static void overlay_build_id_regeneration(const char *directory, const char *cwd)
@@ -713,7 +856,7 @@ int main(void)
     free(invocations);
 
     required_release_files(directory);
-    license_bundle_packaging(directory, cwd);
+    license_bundle_packaging(directory);
     signing_validation(directory);
     signing_tag_check(directory);
     makefile_hardening_and_ffmpeg(directory, cwd);

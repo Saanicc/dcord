@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Generates the release licence bundle (LICENSE and THIRD_PARTY_NOTICES.txt) inside an
 # output directory (such as app/dist/PPSA99072) from the repository's tracked licence
-# texts and any build-cache upstream licence files that are present.
+# texts and required build-cache upstream licence files.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # usage: tools/bundle-licenses.sh <repo-root> <output-dir>
@@ -39,7 +39,30 @@ required_texts=(
     "app/src/third_party/stb/LICENSE|stb (Public Domain / MIT)"
     "app/src/third_party/thorvg/LICENSE|ThorVG (MIT)"
     "app/src/third_party/thorvg/rapidjson/LICENSE|RapidJSON (MIT)"
+
+    ".deps/src/mbedtls-3.6.4/LICENSE|mbedTLS 3.6.4 (LICENSE)"
+    ".deps/src/zlib-1.3.2/LICENSE|zlib 1.3.2 (LICENSE)"
+    ".deps/src/opus-1.6.1/COPYING|Opus 1.6.1 (COPYING)"
+    ".deps/src/cJSON-1.7.18/LICENSE|cJSON 1.7.18 (LICENSE)"
+    ".deps/dave/src/libdave/LICENSE|libdave (LICENSE)"
+    ".deps/dave/src/mlspp/LICENSE|mlspp (LICENSE)"
+    ".deps/dave/src/openssl-3.6.5/LICENSE.txt|OpenSSL 3.6.5 (LICENSE.txt)"
+    ".deps/dave/src/json/LICENSE.MIT|nlohmann/json 3.11.3 (LICENSE.MIT)"
+    ".deps/ffmpeg/src/ffmpeg-7.1.1/COPYING.LGPLv2.1|FFmpeg 7.1.1 (COPYING.LGPLv2.1)"
+    "app/.deps/src/libwebp-1.4.0/COPYING|libwebp 1.4.0 (COPYING)"
+    "app/.deps/src/harfbuzz-11.2.1/COPYING|HarfBuzz 11.2.1 (COPYING)"
+    "app/.deps/ps5-opengl/ps5-opengl-sdk-1.0.0/LICENSE|ps5-opengl SDK (LICENSE)"
+    "app/.deps/ps5-opengl/ps5-opengl-sdk-1.0.0/THIRD_PARTY_NOTICES.md|ps5-opengl SDK (THIRD_PARTY_NOTICES.md)"
 )
+
+# These texts are part of the pinned ps5-opengl SDK 1.0.0 archive.
+for name in Dear-ImGui.txt NanoVG.txt OpenGNM-PSBC.txt OpenGNM.txt SDL2.txt \
+    SPIRV-Headers.txt Sokol-Samples.txt Sokol.txt VK-GL-CTS.txt Vulkan-Headers.txt \
+    vecmath.txt Mesa/Apache-2.0 Mesa/BSL-1.0 Mesa/GPL-1.0-or-later \
+    Mesa/GPL-2.0-only Mesa/MIT Mesa/SGI-B-2.0 Mesa/exceptions/Linux-Syscall-Note; do
+    required_texts+=("app/.deps/ps5-opengl/ps5-opengl-sdk-1.0.0/LICENSES/$name|ps5-opengl SDK (LICENSES/$name)")
+done
+require_file "$repo/.deps/src/QR-Code-generator-1.8.0/c/qrcodegen.h"
 
 for item in "${required_texts[@]}"; do
     rel=${item%%|*}
@@ -114,41 +137,11 @@ HEADER
         printf '\n'
     done
 
-    optional_texts=(
-        ".deps/src/mbedtls-3.6.4/LICENSE|mbedTLS 3.6.4 (LICENSE)"
-        ".deps/src/zlib-1.3.2/LICENSE|zlib 1.3.2 (LICENSE)"
-        ".deps/src/opus-1.6.1/COPYING|Opus 1.6.1 (COPYING)"
-        ".deps/src/cJSON-1.7.18/LICENSE|cJSON 1.7.18 (LICENSE)"
-        ".deps/dave/src/libdave/LICENSE|libdave (LICENSE)"
-        ".deps/dave/src/mlspp/LICENSE|mlspp (LICENSE)"
-        ".deps/dave/src/openssl-3.6.5/LICENSE.txt|OpenSSL 3.6.5 (LICENSE.txt)"
-        ".deps/dave/src/json/LICENSE.MIT|nlohmann/json 3.11.3 (LICENSE.MIT)"
-        ".deps/ffmpeg/src/ffmpeg-7.1.1/COPYING.LGPLv2.1|FFmpeg 7.1.1 (COPYING.LGPLv2.1)"
-        "app/.deps/src/libwebp-1.4.0/COPYING|libwebp 1.4.0 (COPYING)"
-        "app/.deps/src/harfbuzz-11.2.1/COPYING|HarfBuzz 11.2.1 (COPYING)"
-        "app/.deps/ps5-opengl/ps5-opengl-sdk-1.0.0/LICENSE|ps5-opengl SDK (LICENSE)"
-        "app/.deps/ps5-opengl/ps5-opengl-sdk-1.0.0/THIRD_PARTY_NOTICES.md|ps5-opengl SDK (THIRD_PARTY_NOTICES.md)"
-    )
-
-    for item in "${optional_texts[@]}"; do
-        rel=${item%%|*}
-        title=${item#*|}
-        if [[ -s $repo/$rel ]]; then
-            printf '\n========================================================================\n'
-            printf '%s\n' "$title"
-            printf '========================================================================\n\n'
-            cat "$repo/$rel"
-            printf '\n'
-        fi
-    done
-
-    if [[ -s $repo/.deps/src/QR-Code-generator-1.8.0/c/qrcodegen.h ]]; then
-        printf '\n========================================================================\n'
-        printf 'QR-Code-generator 1.8.0 (MIT header notice)\n'
-        printf '========================================================================\n\n'
-        sed -n '1,23p' "$repo/.deps/src/QR-Code-generator-1.8.0/c/qrcodegen.h"
-        printf '\n'
-    fi
+    printf '\n========================================================================\n'
+    printf 'QR-Code-generator 1.8.0 (MIT header notice)\n'
+    printf '========================================================================\n\n'
+    sed -n '1,23p' "$repo/.deps/src/QR-Code-generator-1.8.0/c/qrcodegen.h"
+    printf '\n'
 } > "$tmp"
 
 mv "$tmp" "$out/THIRD_PARTY_NOTICES.txt"
