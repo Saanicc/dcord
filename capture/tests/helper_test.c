@@ -59,6 +59,8 @@ static uint64_t pause_zero_since;
 static unsigned pause_trans_samples;
 static int saw_video_start, saw_bitrate, error_fired, arbitrator_running;
 static unsigned arbitrator_starts, arbitrator_stops;
+static unsigned stop_write_failures, stop_writes;
+static int64_t stop_result;
 static const uint8_t real_sps[] = {
     0x67,0x4d,0x40,0x28,0x91,0x8a,0x01,0x40,0x16,0xec,0x05,0xa8,0x08,0x08,
     0x0a,0x00,0x00,0x1f,0x48,0x00,0x07,0x53,0x01,0x13,0x43,0xc7,0xc5,0x40
@@ -117,6 +119,10 @@ int sl_inject_write_at(sl_inject *ctx, intptr_t address, const void *input, size
 {
     assert(ctx->attached && !ctx->running);
     assert((uintptr_t)address >= (uintptr_t)scratch && (uintptr_t)address + n <= (uintptr_t)scratch + sizeof scratch);
+    if (n == 5 && !memcmp(input, "STOP", 5)) {
+        ++stop_writes;
+        if (stop_write_failures) { --stop_write_failures; return -1; }
+    }
     size_t begin = (size_t)((uintptr_t)address - (uintptr_t)scratch);
     for (size_t i = begin; i < begin + n; i++) ctx->scratch_owned[i / 8] |= (uint8_t)(1u << (i % 8));
     memcpy((void *)address, input, n); return 0;
@@ -198,6 +204,7 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t a[6], int save
             assert(!calls[OPEN_VIDEO] || vclose == calls[OPEN_VIDEO] || scenario == VIDEO_OPEN_FAIL ||
                    scenario == HANDLE_READ_FAIL || scenario == RECOVER_REOPEN_FAIL);
             arbitrator_running = 0; arbitrator_stops++;
+            return stop_result;
         }
         break;
     case CLEAR_CALLBACK: assert(!arbitrator_running); break;
@@ -581,6 +588,22 @@ int main(void)
         assert(!recovery_allowed(&w, 200 + RECOVERY_WINDOW_MS - 1u));
         assert(recovery_allowed(&w, 200 + RECOVERY_WINDOW_MS));
     }
+    // R7-5: one retry, retain pending STOP on unsent cleanup; API result stays log-only.
+    for (unsigned failures = 0; failures <= 2; failures++) {
+        struct capture c = {0};
+        assert(!sl_inject_begin("SceRemotePlay", &c.ctx));
+        for (unsigned i = 0; i < FUNCTION_COUNT; i++) c.fn[i] = i + 1;
+        c.arbitrator_running = arbitrator_running = 1;
+        stop_write_failures = failures; stop_writes = 0; stop_result = -1;
+        unsigned before = arbitrator_stops;
+        cleanup(&c);
+        assert(stop_writes == (failures ? 2u : 1u));
+        assert(c.arbitrator_running == (failures == 2));
+        assert(c.cleanup_failed == (failures == 2));
+        assert(arbitrator_stops == before + (failures < 2));
+        arbitrator_running = 0;
+    }
+    stop_result = 0;
     int cases = 0;
 
     // Every profile: the selector/fps flag/bitrate/size/rate budget reach the encoder, the bitrate

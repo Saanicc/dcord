@@ -16,6 +16,13 @@ enum class StableInjectionMode : std::uint8_t {
     ExerciseStagerWithoutThread,
 };
 
+// The first six words retain the elfldr payload ABI; the overlay identity follows.
+struct PayloadStartupContext {
+    std::uint64_t payload_args[6];
+    std::uint64_t expected_epoch;
+};
+static_assert(offsetof(PayloadStartupContext, expected_epoch) == 0x30);
+
 inline constexpr int kPthreadCreateSkippedRc = -778;
 
 struct StableInjectionResult {
@@ -54,6 +61,7 @@ struct StableInjectionResult {
     const std::uint8_t* renderer_elf,
     std::size_t renderer_size,
     StableInjectionMode mode =
-        StableInjectionMode::StartRendererThread) noexcept;
+        StableInjectionMode::StartRendererThread,
+    std::uint64_t expected_epoch = 0) noexcept;
 
 } // namespace common_fps::ps5

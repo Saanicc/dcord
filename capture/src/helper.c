@@ -513,13 +513,20 @@ static void cleanup(struct capture *c)
         // Release the encoder budget on every firmware; from Booskazed's fork (94fada3).
         if (c->arbitrator_running) {
             static const char stop[] = "STOP";
-            c->arbitrator_running = 0;
             // ponytail: log-only until a 13.00 console shows STOP returning 0; then a failure may fail cleanup.
-            if (sl_inject_write_at(&c->ctx, c->ctx.scratch + 0x600, stop, sizeof stop))
-                log_line("arbitrator STOP not sent");
-            else
-                log_line("arbitrator STOP returned 0x%llx",
-                         (unsigned long long)REMOTE(c, CHANGE_STATE, FEATURE, c->ctx.scratch + 0x600));
+            if (sl_inject_write_at(&c->ctx, c->ctx.scratch + 0x600, stop, sizeof stop) &&
+                sl_inject_write_at(&c->ctx, c->ctx.scratch + 0x600, stop, sizeof stop)) {
+                c->failed = c->cleanup_failed = 1;
+                log_line("arbitrator STOP not sent; cleanup incomplete");
+            } else {
+                int64_t result = REMOTE(c, CHANGE_STATE, FEATURE, c->ctx.scratch + 0x600);
+                if (result == SL_CALL_ERROR) {
+                    c->failed = c->cleanup_failed = 1;
+                    log_line("arbitrator STOP transport failed; cleanup incomplete");
+                } else
+                    c->arbitrator_running = 0;
+                log_line("arbitrator STOP returned 0x%llx", (unsigned long long)result);
+            }
         }
         if (c->callback && !good(REMOTE(c, CLEAR_CALLBACK, FEATURE))) c->failed = c->cleanup_failed = 1;
         if (c->initialized && !good(REMOTE(c, TERMINATE))) c->failed = c->cleanup_failed = 1;

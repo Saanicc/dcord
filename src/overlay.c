@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __PROSPERO__
@@ -20,6 +21,7 @@
 #include <sys/socket.h>
 #endif
 
+#include "data_path_errors.h"
 #include "broadcast.h"
 #include "controller_voice.h"
 #include "chat.h"
@@ -533,6 +535,25 @@ static uint64_t status_last_ok;
 static int overlay_status_fresh(uint64_t at_ms, uint64_t now)
 {
     return at_ms >= now ? (at_ms - now <= 1000) : (now - at_ms < 3000);
+}
+
+// Match the loader's legacy-lock admission probe. Old engines cannot read our stop.bin.
+static int legacy_running_at(const char *parent, const char *worker)
+{
+    const char *paths[] = {parent, worker};
+    for (size_t i = 0; i < sizeof paths / sizeof *paths; i++) {
+        int fd = open(paths[i], O_RDWR);
+        if (fd < 0) {
+            if (data_path_absent_error(errno))
+                continue;
+            return 1; // Unavailable locks must not admit a new service either.
+        }
+        const int busy = flock(fd, LOCK_EX | LOCK_NB) != 0;
+        close(fd);
+        if (busy)
+            return 1;
+    }
+    return 0;
 }
 
 // The service reports in status.bin (overlay/src/core/protocol.hpp Status: signature,
@@ -1750,6 +1771,12 @@ static void run_command(const char *what)
     LOG("overlay: %s -> %d %s", what, r, why);
 }
 
+static int legacy_running(void)
+{
+    return legacy_running_at("/data/discord-overlay-poc/parent.lock",
+                             "/data/discord-overlay-poc/worker.lock");
+}
+
 static int running(void)
 {
     return running_at(OVERLAY_DIR "/status.bin", mono_ms());
@@ -1799,6 +1826,8 @@ static void stop_service(void)
 // (request.bin, after the signature) against assets/dcord-overlay.build (the overlay Makefile's).
 static int outdated(void)
 {
+    if (legacy_running())
+        return 1;
     uint64_t running_build = 0;
     char want[24] = "";
     uint64_t head[2];
@@ -1823,6 +1852,8 @@ const char *overlay_state(void)
     uint64_t at;
     if (launch_state(&at))
         return "reloading";
+    if (legacy_running())
+        return "outdated";
     if (running())
         return outdated() ? "outdated" : "running";
     const uint64_t now = mono_ms();

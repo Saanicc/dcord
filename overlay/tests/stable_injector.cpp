@@ -26,6 +26,7 @@ static std::vector<int> fds, closed;
 static intptr_t next_map;
 static int fail_write, writes, fail_socket, sockets, fail_option, options;
 static bool fail_stager_copy, rwx_seen, dirty;
+static std::uint64_t startup_epoch;
 static bool helper_called, helper_runs_target;
 static constexpr size_t image_size = sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr) + 1;
 
@@ -113,8 +114,12 @@ int pt_munmap_cleanup(pid_t pid, intptr_t addr, size_t len)
 {
     return pt_munmap(pid, addr, len);
 }
-int pt_copyin(pid_t, const void*, intptr_t, size_t)
+int pt_copyin(pid_t, const void* bytes, intptr_t at, size_t size)
 {
+    if(size==sizeof startup_epoch){
+        assert(maps.count(at - offsetof(common_fps::ps5::PayloadStartupContext, expected_epoch)));
+        memcpy(&startup_epoch,bytes,size);return 0;
+    }
     if (fail_stager_copy) { assert(rwx_seen); return -1; }
     return 0;
 }
@@ -190,7 +195,9 @@ int main()
     fail_stager_copy = true;
     uint8_t elf[image_size]{};
     make_elf(elf);
-    const auto result = common_fps::ps5::inject_shellui_stable(42, elf, sizeof elf);
+    const auto result = common_fps::ps5::inject_shellui_stable(42, elf, sizeof elf,
+        common_fps::ps5::StableInjectionMode::StartRendererThread,123456);
+    assert(startup_epoch==123456);
     assert(rwx_seen && !result.remote_stager_ready && !result.bootstrap_started);
     assert(maps.empty() && fds.empty());
     assert((closed == std::vector<int>{13, 12, 11, 10}));

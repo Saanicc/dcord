@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "protocol.hpp"
+#include "../../vendor/shellui-loader/stable_shellui_injector.hpp"
 #include "log_rotation.hpp"
 #include "hook.hpp"
 #include "hook_diagnostics.hpp"
@@ -1287,6 +1288,10 @@ State run(){
     if(share_hook_store.installed)removed&=remove_hook(share_hook_store,query);
     if(pad_hook_store.installed)removed&=remove_hook(pad_hook_store,query);
     if(update_hook_store.installed)removed&=remove_hook(update_hook_store,query);
+    Hook* hooks[]={&share_hook_store,&pad_hook_store,&update_hook_store};
+    for(auto* hook:hooks)if(!restore_hook_protection(*hook)){
+        note("HOOK protection restore unresolved page=%p size=%zu prot=%x",
+            hook->page,hook->page_size,hook->original_prot);removed=false;}
     if(!removed)result=State::RemoveFailed;
     // A pending callback may still use Mono and our trampolines. The module and
     // trampolines stay mapped; widget handles were freed after tree removal.
@@ -1299,14 +1304,16 @@ State run(){
     return result;
 }
 }
-extern "C" __attribute__((visibility("default"))) void* elf_main(void*){
+extern "C" __attribute__((visibility("default"))) void* elf_main(void* context){
+    if(!context)return nullptr;
+    const auto epoch=static_cast<const common_fps::ps5::PayloadStartupContext*>(context)->expected_epoch;
     char p[256];if(!path(p,sizeof p,worker_dir,"worker.lock"))return nullptr;
     int lock=open(p,O_CREAT|O_RDWR,0600);if(lock<0)return nullptr;
     if(flock(lock,LOCK_EX|LOCK_NB)){
         Request pending;if(read_file(worker_dir,"request.bin",pending)&&pending.mode==Mode::AudioProbe)
             note("AUDIOPROBE refused: worker.lock busy; turn visual overlay off");
         close(lock);return nullptr;}
-    if(!read_file(worker_dir,"request.bin",request)||!valid(request,getpid(),OVERLAY_BUILD,request.epoch,now_ms())){
+    if(!read_file(worker_dir,"request.bin",request)||!valid(request,getpid(),OVERLAY_BUILD,epoch,now_ms())){
         close(lock);return nullptr;}
     note("START build=%016llx mode=%u",(unsigned long long)request.build,unsigned(request.mode));
     State result=run();

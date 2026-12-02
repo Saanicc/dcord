@@ -5,6 +5,7 @@
 #include <cstdlib>
 using namespace overlay;
 static void* mapped=nullptr;static std::size_t mapped_size=0;static int reported_prot=PROT_READ|PROT_EXEC;
+static bool deny_restore=false;static int restore_prot=0;
 static int mapped_prot=0;static bool deny_write=false,deny_trampoline=false;
 static int query(void* at,void** lo,void** hi,int* prot){
     if(at!=mapped)return -1;*lo=mapped;*hi=static_cast<char*>(mapped)+mapped_size;*prot=reported_prot;return 0;
@@ -14,6 +15,7 @@ static void replacement(int* n){reinterpret_cast<void(*)(int*)>(active.trampolin
 static void* host_mmap(void* at,std::size_t n,int p,int f,int fd,long off){return mmap(at,n,p,f,fd,off);}
 static int host_munmap(void* at,std::size_t n){return munmap(at,n);}
 static int host_mprotect(void* at,std::size_t n,int prot){
+    if(deny_restore&&at==mapped&&prot==restore_prot)return -1;
     if((deny_write&&at==mapped&&(prot&PROT_WRITE))||
        (deny_trampoline&&at!=mapped&&(prot&PROT_EXEC)))return -1;
     int rc=mprotect(at,n,prot);if(!rc&&at==mapped)mapped_prot=prot;return rc;
@@ -28,6 +30,7 @@ int main(){
     Request r;r.pid=123;r.epoch=456;r.build=789;r.token=1;r.deadline_ms=15000;
     for(auto& f:r.functions)f=0x100000;
     assert(valid(r,123,789,456,10000));
+    assert(!valid(r,123,789,457,10000)); // independent startup epoch rejects the unchanged request
     auto bad=r;bad.pid=124;assert(!valid(bad,123,789,456,10000));
     bad=r;bad.build++;assert(!valid(bad,123,789,456,10000));
     bad=r;bad.epoch++;assert(!valid(bad,123,789,456,10000));
@@ -80,6 +83,15 @@ int main(){
         // NOPs; increment caller's integer; pop rbp; ret.
         code[0]=0x55;code[1]=0x48;code[2]=0x89;code[3]=0xe5;code[16]=0xff;code[17]=0x07;code[18]=0x5d;code[19]=0xc3;
         assert(!host_mprotect(mapped,mapped_size,original_prot));
+        if(original_prot==PROT_EXEC){
+            Hook pending;restore_prot=original_prot;deny_restore=true;
+            assert(!prepare_hook(pending,mapped,reinterpret_cast<void*>(&replacement),query,host_mprotect,host_mmap,host_munmap));
+            assert(!pending.installed&&!pending.target&&pending.restore_pending);
+            assert(pending.page==mapped&&pending.page_size==mapped_size&&pending.original_prot==original_prot);
+            assert(!restore_hook_protection(pending)&&pending.restore_pending);
+            deny_restore=false;assert(restore_hook_protection(pending)&&!pending.restore_pending);
+            assert(mapped_prot==original_prot);
+        }
         Hook refused;reported_prot=PROT_READ|PROT_WRITE;assert(!prepare_hook(refused,mapped,reinterpret_cast<void*>(&replacement),query,host_mprotect,host_mmap,host_munmap));
         reported_prot=PROT_READ|PROT_EXEC;assert(!prepare_hook(refused,code+1,reinterpret_cast<void*>(&replacement),query,host_mprotect,host_mmap,host_munmap));
         reported_prot=original_prot;deny_trampoline=true;
@@ -109,6 +121,18 @@ int main(){
         assert(!host_mprotect(mapped,mapped_size,PROT_READ|PROT_WRITE));
         code[15]^=1;assert(!host_mprotect(mapped,mapped_size,original_prot));
         assert(!install_hook(active,query));assert(mapped_prot==original_prot&&!active.installed);
+        restore_prot=original_prot;deny_restore=true;
+        assert(!install_hook(active,query)); // CAS fails on foreign bytes, restore still pending
+        assert(!active.installed&&active.restore_pending);
+        assert(!remove_hook(active,query)&&active.restore_pending);
+        deny_restore=false;assert(remove_hook(active,query)&&!active.restore_pending);
+        assert(!host_mprotect(mapped,mapped_size,PROT_READ|PROT_WRITE));std::memcpy(mapped,active.before,16);
+        assert(!host_mprotect(mapped,mapped_size,original_prot));
+        deny_restore=true;assert(!install_hook(active,query));
+        assert(active.installed&&active.restore_pending);
+        assert(!remove_hook(active,query)&&!active.installed&&active.restore_pending);
+        deny_restore=false;assert(restore_hook_protection(active)&&!active.restore_pending);
+        assert(mapped_prot==original_prot);
         munmap(active.trampoline,active.page_size);munmap(mapped,mapped_size);
     }
     std::puts("PASS: protocol identity/deadline guards, exact files, atomic ownership, instruction rejection, 12..16-byte register jumps, RX/exec-only hook/trampoline/restore and refusal cleanup; no console calls");

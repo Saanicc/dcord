@@ -21,6 +21,7 @@ struct Hook {
     MprotectCall mprotect=nullptr;
     int original_prot=0;
     alignas(16) std::uint8_t before[16]{},after[16]{};
+    bool restore_pending=false;
     bool installed=false;
     bool was_installed=false; // sticky: distinguishes "prepared" from "really patched"
 };
@@ -56,18 +57,25 @@ inline bool page_bounds(void* target,std::size_t page,ProtectionQuery query,void
        reinterpret_cast<std::uintptr_t>(hi)<reinterpret_cast<std::uintptr_t>(page_at)+page)return false;
     *page_out=page_at;*lo_out=lo;*hi_out=hi;*prot_out=prot;return true;
 }
+inline bool restore_hook_protection(Hook& h){
+    if(!h.restore_pending)return true;
+    if(h.mprotect(h.page,h.page_size,h.original_prot))return false;
+    h.restore_pending=false;return true;
+}
 inline bool prepare_hook(Hook& h,void* target,void* replacement,ProtectionQuery query,MprotectCall mprotect,
                          MmapCall do_mmap,MunmapCall do_munmap,void(*step)(const char*)=nullptr){
-    if(h.target||!replacement||!mprotect||!do_mmap||!do_munmap)return false;long size=sysconf(_SC_PAGESIZE);if(size<=0)return false;
+    if(h.target||h.restore_pending||!replacement||!mprotect||!do_mmap||!do_munmap)return false;long size=sysconf(_SC_PAGESIZE);if(size<=0)return false;
     void* page=nullptr,*lo=nullptr,*hi=nullptr;int prot=0;
     if(!page_bounds(target,std::size_t(size),query,&page,&lo,&hi,&prot))return false;
+    h.page=page;h.page_size=std::size_t(size);h.mprotect=mprotect;h.original_prot=prot;
     if(step)step("mprotect+r begin");
     // Exec-only JIT pages need read permission only while copying the prologue.
     if(prot==PROT_EXEC&&mprotect(page,std::size_t(size),PROT_READ|PROT_EXEC))return false;
+    if(prot==PROT_EXEC)h.restore_pending=true;
     if(step)step("copy begin");
     std::memcpy(h.before,target,16);
     if(step)step("restore begin");
-    if(prot==PROT_EXEC&&mprotect(page,std::size_t(size),prot))return false;
+    if(!restore_hook_protection(h))return false;
     if(step)step("decode begin");
     auto length=native_patch_length(h.before);if(length<12||length>16)return false;
     if(step)step("decode done");
@@ -82,24 +90,26 @@ inline bool prepare_hook(Hook& h,void* target,void* replacement,ProtectionQuery 
     h.mprotect=mprotect;h.original_prot=prot;return true;
 }
 inline bool install_hook(Hook& h,ProtectionQuery query){
-    if(!h.trampoline||h.installed||!h.mprotect)return false;
+    if(!h.trampoline||h.installed||!h.mprotect||!restore_hook_protection(h))return false;
     void* page=nullptr,*lo=nullptr,*hi=nullptr;int prot=0;
     if(!page_bounds(h.target,h.page_size,query,&page,&lo,&hi,&prot))return false;
     if(prot!=(PROT_READ|PROT_WRITE|PROT_EXEC)&&h.mprotect(page,h.page_size,PROT_READ|PROT_WRITE|PROT_EXEC))return false;
+    h.restore_pending=true;
     h.installed=replace16(h.target,h.before,h.after);
     // A protection restoration failure is visible to the caller even if CAS worked.
-    bool protected_ok=h.mprotect(page,h.page_size,h.original_prot)==0;
+    bool protected_ok=restore_hook_protection(h);
     if(h.installed)h.was_installed=true;
     return h.installed&&protected_ok;
 }
 inline bool remove_hook(Hook& h,ProtectionQuery query){
-    if(!h.installed)return true;
+    if(!h.installed)return restore_hook_protection(h);
     void* page=nullptr,*lo=nullptr,*hi=nullptr;int prot=0;
     // Permit our page left RWX by a failed restore, but never change foreign code.
     if(!page_bounds(h.target,h.page_size,query,&page,&lo,&hi,&prot))return false;
     if(prot!=(PROT_READ|PROT_WRITE|PROT_EXEC)&&h.mprotect(page,h.page_size,PROT_READ|PROT_WRITE|PROT_EXEC))return false;
+    h.restore_pending=true;
     bool removed=replace16(h.target,h.after,h.before);
-    bool protected_ok=h.mprotect(page,h.page_size,h.original_prot)==0;
+    bool protected_ok=restore_hook_protection(h);
     if(removed)h.installed=false;
     return removed&&protected_ok;
 }

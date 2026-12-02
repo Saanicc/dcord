@@ -147,11 +147,15 @@ static int run(){
     {alignas(16) unsigned char info[256]{};
      if(sceKernelGetAppInfo(r.pid,info)==0)std::memcpy(&r.shell_app,info,sizeof r.shell_app);
      note("ShellUI app id 0x%08x",unsigned(r.shell_app));}
+    Request current;
+    if(!target(current)||current.pid!=r.pid||current.epoch!=r.epoch){
+        note("REFUSED: ShellUI identity changed before injection");return 1;}
     r.token=(now_ms()<<17)^std::uint64_t(getpid());r.deadline_ms=now_ms()+(probe?150000:75000);
     if(!write_file(parent_dir,"request.bin",r)){note("request write failed");return 1;}
     Attempt a;a.pid=r.pid;a.epoch=r.epoch;a.token=r.token;
     if(!probe&&!write_file(parent_dir,"attempt.bin",a))return 1;
-    auto result=common_fps::ps5::inject_shellui_stable(r.pid,overlay_worker_blob,overlay_worker_blob_size);
+    auto result=common_fps::ps5::inject_shellui_stable(r.pid,overlay_worker_blob,overlay_worker_blob_size,
+        common_fps::ps5::StableInjectionMode::StartRendererThread,r.epoch);
     note("LOADER target=%d epoch=%llu mapped=%u thread=%u detached=%u restored=%u stopped=%u auth_restored=%u unresolved=%u first=%s",r.pid,
         (unsigned long long)r.epoch,result.elf_loaded,result.pthread_create_ok,result.detached,
         result.registers_restored,result.target_left_stopped,result.auth_restored,result.imports_unresolved,

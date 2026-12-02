@@ -124,7 +124,8 @@ StableInjectionResult inject_shellui_stable(
     pid_t shellui_pid,
     const std::uint8_t* renderer_elf,
     std::size_t renderer_size,
-    StableInjectionMode mode) noexcept {
+    StableInjectionMode mode,
+    std::uint64_t expected_epoch) noexcept {
 
     StableInjectionResult result{};
     result.thread_start_requested =
@@ -177,6 +178,10 @@ StableInjectionResult inject_shellui_stable(
             const intptr_t payload_args =
                 commonfps_stable_elfldr_payload_args(shellui_pid, &payload);
             if (payload_args <= 0)
+                break;
+            if (pt_copyin(shellui_pid, &expected_epoch,
+                    payload_args + offsetof(PayloadStartupContext, expected_epoch),
+                    sizeof expected_epoch) != 0)
                 break;
             result.payload_args_ready = true;
 
