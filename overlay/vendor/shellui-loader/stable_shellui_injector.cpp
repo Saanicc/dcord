@@ -25,7 +25,7 @@ extern "C" {
 #include "pt.h"
 #include "payload_resources.h"
 
-intptr_t commonfps_stable_elfldr_load(pid_t pid, std::uint8_t* elf, intptr_t* base, std::size_t* size);
+intptr_t commonfps_stable_elfldr_load(pid_t pid, const std::uint8_t* elf, std::size_t elf_size, intptr_t* base, std::size_t* size);
 intptr_t commonfps_stable_elfldr_payload_args(pid_t pid, elfldr_payload_resources* owned);
 int commonfps_stable_trace_continue_seen(void);
 int commonfps_stable_trace_stop_seen(void);
@@ -151,7 +151,7 @@ StableInjectionResult inject_shellui_stable(
 
             const intptr_t entry = commonfps_stable_elfldr_load(
                 shellui_pid,
-                const_cast<std::uint8_t*>(renderer_elf), &elf_base, &elf_size);
+                renderer_elf, renderer_size, &elf_base, &elf_size);
 
             result.trace_continue_seen =
                 commonfps_stable_trace_continue_seen() != 0;

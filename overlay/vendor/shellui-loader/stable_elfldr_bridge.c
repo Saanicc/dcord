@@ -17,6 +17,7 @@
  */
 
 #include <elf.h>
+#include "elf_bounds.h"
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -171,16 +172,15 @@ static int commonfps_apply_relocations(
             const uint32_t type = (uint32_t)ELF64_R_TYPE(rela[j].r_info);
             const uint32_t sym_index =
                 (uint32_t)ELF64_R_SYM(rela[j].r_info);
-            intptr_t* location =
-                (intptr_t*)((uint8_t*)ctx->base_mirror + rela[j].r_offset);
+            if (type == R_X86_64_NONE) continue;
+            uint8_t* location = (uint8_t*)ctx->base_mirror + rela[j].r_offset;
+            uint64_t value;
 
             if (type == R_X86_64_RELATIVE) {
-                *location = ctx->base_addr + rela[j].r_addend;
+                value = (uint64_t)ctx->base_addr + (uint64_t)rela[j].r_addend;
+                memcpy(location, &value, sizeof value);
                 continue;
             }
-
-            if (type == R_X86_64_NONE)
-                continue;
 
             if (type != R_X86_64_64 && type != R_X86_64_GLOB_DAT)
                 return -1;
@@ -198,14 +198,15 @@ static int commonfps_apply_relocations(
             if (symbol->st_shndx == SHN_ABS) {
                 resolved = symbol->st_value;
             } else if (symbol->st_shndx != SHN_UNDEF) {
-                resolved = ctx->base_addr + symbol->st_value;
+                resolved = (uint64_t)ctx->base_addr + symbol->st_value;
             } else {
                 resolved = commonfps_resolve_external(ctx->pid, name);
                 if (resolved == 0) {
                     if (ELF64_ST_BIND(symbol->st_info) == STB_WEAK) {
                         // A weak undefined symbol may stay null per ELF rules
                         // (SDK libc leftovers the worker never calls).
-                        *location = rela[j].r_addend;
+                        value = (uint64_t)rela[j].r_addend;
+                        memcpy(location, &value, sizeof value);
                         continue;
                     }
                     ++g_import_unresolved;
@@ -222,62 +223,15 @@ static int commonfps_apply_relocations(
                 ++g_import_resolved;
             }
 
-            *location = resolved + rela[j].r_addend;
+            value = (uint64_t)resolved + (uint64_t)rela[j].r_addend;
+            memcpy(location, &value, sizeof value);
         }
     }
 
     return 0;
 }
 
-static int commonfps_validate_shared_renderer(
-    const uint8_t* elf,
-    const Elf64_Ehdr* ehdr,
-    const Elf64_Phdr* phdr) {
-
-    if (ehdr->e_type != ET_DYN || ehdr->e_machine != EM_X86_64 ||
-        ehdr->e_phentsize != sizeof(Elf64_Phdr) || ehdr->e_phnum == 0) {
-        return -1;
-    }
-
-    bool entry_is_executable = false;
-    bool have_load = false;
-
-    for (int i = 0; i < ehdr->e_phnum; ++i) {
-        const Elf64_Phdr* segment = &phdr[i];
-
-        if (segment->p_type == PT_INTERP)
-            return -1;
-
-        if (segment->p_type == PT_LOAD) {
-            have_load = true;
-            if ((segment->p_flags & PF_X) != 0 &&
-                ehdr->e_entry >= segment->p_vaddr &&
-                ehdr->e_entry - segment->p_vaddr < segment->p_memsz) {
-                entry_is_executable = true;
-            }
-            continue;
-        }
-
-        if (segment->p_type != PT_DYNAMIC)
-            continue;
-
-        const Elf64_Dyn* dynamic =
-            (const Elf64_Dyn*)(elf + segment->p_offset);
-        const size_t count = segment->p_filesz / sizeof(Elf64_Dyn);
-        for (size_t j = 0; j < count; ++j) {
-            if (dynamic[j].d_tag == DT_NULL)
-                break;
-            if (dynamic[j].d_tag == DT_FLAGS_1 &&
-                (dynamic[j].d_un.d_val & DF_1_PIE) != 0) {
-                return -1;
-            }
-        }
-    }
-
-    return have_load && entry_is_executable ? 0 : -1;
-}
-
-intptr_t commonfps_stable_elfldr_load(pid_t pid, uint8_t* elf, intptr_t* base, size_t* size) {
+static intptr_t commonfps_stable_elfldr_load_validated(pid_t pid, uint8_t* elf, intptr_t* base, size_t* size) {
     Elf64_Ehdr* ehdr = (Elf64_Ehdr*)elf;
     Elf64_Phdr* phdr = (Elf64_Phdr*)(elf + ehdr->e_phoff);
     Elf64_Shdr* shdr = (Elf64_Shdr*)(elf + ehdr->e_shoff);
@@ -289,30 +243,18 @@ intptr_t commonfps_stable_elfldr_load(pid_t pid, uint8_t* elf, intptr_t* base, s
     g_import_unresolved = 0;
     memset(g_first_unresolved, 0, sizeof(g_first_unresolved));
 
-    if (ehdr->e_ident[0] != 0x7f || ehdr->e_ident[1] != 'E' ||
-        ehdr->e_ident[2] != 'L' || ehdr->e_ident[3] != 'F' ||
-        ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
-        ehdr->e_ident[EI_DATA] != ELFDATA2LSB ||
-        commonfps_validate_shared_renderer(elf, ehdr, phdr) != 0) {
-        return 0;
-    }
-
-    size_t min_vaddr = (size_t)-1;
     size_t max_vaddr = 0;
     int error = 0;
 
     for (int i = 0; i < ehdr->e_phnum; ++i) {
         if (phdr[i].p_type != PT_LOAD)
             continue;
-        if (phdr[i].p_vaddr < min_vaddr)
-            min_vaddr = phdr[i].p_vaddr;
         if (max_vaddr < phdr[i].p_vaddr + phdr[i].p_memsz)
             max_vaddr = phdr[i].p_vaddr + phdr[i].p_memsz;
     }
 
-    min_vaddr = TRUNC_PG(min_vaddr);
     max_vaddr = ROUND_PG(max_vaddr);
-    ctx.base_size = max_vaddr - min_vaddr;
+    ctx.base_size = max_vaddr;
 
     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
     const int prot = PROT_READ | PROT_WRITE;
@@ -362,8 +304,8 @@ intptr_t commonfps_stable_elfldr_load(pid_t pid, uint8_t* elf, intptr_t* base, s
         if (phdr[i].p_type != PT_LOAD || phdr[i].p_memsz == 0)
             continue;
 
-        const intptr_t address = ctx.base_addr + phdr[i].p_vaddr;
-        const size_t size = ROUND_PG(phdr[i].p_memsz);
+        const intptr_t address = ctx.base_addr + TRUNC_PG(phdr[i].p_vaddr);
+        const size_t size = elf_protection_size(phdr[i].p_vaddr, phdr[i].p_memsz, PAGE_SIZE);
         const int segment_prot = PFLAGS(phdr[i].p_flags);
 
         if (phdr[i].p_flags & PF_X) {
@@ -419,4 +361,19 @@ unsigned commonfps_stable_import_unresolved_count(void) {
 
 const char* commonfps_stable_first_unresolved(void) {
     return g_first_unresolved;
+}
+
+intptr_t commonfps_stable_elfldr_load(pid_t pid, const uint8_t* elf, size_t elf_size,
+                                    intptr_t* base, size_t* size) {
+    g_trace_continued = g_trace_stopped = false;
+    g_import_resolved = g_import_unresolved = 0;
+    g_first_unresolved[0] = '\0';
+    if (!base || !size || !elf_image_valid(elf, elf_size, PAGE_SIZE)) return 0;
+    /* Table offsets are aligned; malloc also aligns a possibly unaligned input blob. */
+    uint8_t* aligned = malloc(elf_size);
+    if (!aligned) return 0;
+    memcpy(aligned, elf, elf_size);
+    intptr_t result = commonfps_stable_elfldr_load_validated(pid, aligned, base, size);
+    free(aligned);
+    return result;
 }

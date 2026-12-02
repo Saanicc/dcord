@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "loader_control.h"
 #include "protocol.hpp"
 #include "log_rotation.hpp"
 #include "legacy_locks.hpp"
@@ -28,7 +29,7 @@
 #error "OVERLAY_MODE must be 0 resolve, 1 observe, 2 widget, 3 input, 4 restart, 5 service, 6 audioprobe"
 #endif
 extern "C" {extern const unsigned char overlay_worker_blob[];extern const unsigned int overlay_worker_blob_size;
-volatile sig_atomic_t overlay_abort_requested=0;
+int overlay_abort_requested=0;
 int sceKernelGetAppInfo(pid_t,void*);}
 using namespace overlay;
 // elfldr deploys every payload as payload.elf, so each mode keeps its own USB
@@ -163,7 +164,7 @@ static int run(){
     std::uint64_t last_status=now_ms(),stop_at=0;
     for(;;){
         const std::uint64_t now=now_ms();
-        if(!stop_at&&!overlay_abort_requested){Keepalive k;k.token=r.token;k.at_ms=now;(void)write_file(parent_dir,"keepalive.bin",k);}
+        if(!stop_at&&!overlay_cancelled()){Keepalive k;k.token=r.token;k.at_ms=now;(void)write_file(parent_dir,"keepalive.bin",k);}
         Status s;
         if(read_file(parent_dir,"status.bin",s)&&s.signature==magic&&s.token==r.token&&s.at_ms<=now+1000&&now<=s.at_ms+2000){
             last_status=now;
@@ -172,14 +173,14 @@ static int run(){
                 (unsigned long long)s.pad_polls,s.chords,s.hook_removed,s.hook_installed);previous=int(s.state);}
             if(s.state==State::Passed&&s.hook_installed&&s.hook_removed==s.hook_installed)return 0;
             if(int(s.state)<0)return 1;}
-        if(!stop_at&&(overlay_abort_requested||now-last_status>15000)){
-            note(overlay_abort_requested?"SERVICE stop requested":"SERVICE worker stopped reporting");
+        if(!stop_at&&(overlay_cancelled()||now-last_status>15000)){
+            note(overlay_cancelled()?"SERVICE stop requested":"SERVICE worker stopped reporting");
             (void)write_file(parent_dir,"stop.bin",r.token);stop_at=now;}
         if(stop_at&&now-stop_at>10000){note("SERVICE teardown not confirmed; inspect overlay-worker.log");return 1;}
         usleep(250000);
     }
 #endif
-    while(now_ms()<r.deadline_ms+(probe?2000:0)&&!overlay_abort_requested){
+    while(now_ms()<r.deadline_ms+(probe?2000:0)&&!overlay_cancelled()){
         Status s;if(read_file(parent_dir,"status.bin",s)&&s.signature==magic&&s.token==r.token&&s.at_ms<=now_ms()+1000&&now_ms()<=s.at_ms+2000){
             if(int(s.state)!=previous){note("STATE=%d updates=%llu game=%d root=%d widgets=%d/%d text=%u pad=%llu share=%u chords=%u doubles=%u hooks=%d/%d",
                 int(s.state),(unsigned long long)s.updates,s.game_found,s.root_found,s.widgets_created,s.widget_removed,
@@ -194,7 +195,7 @@ static int run(){
     if(probe){note("AUDIOPROBE deadline/stop; worker has independent deadline; inspect overlay-worker.log");return 1;}
     (void)write_file(parent_dir,"stop.bin",r.token);note("deadline/stop; worker has independent deadline; inspect overlay-worker.log");return 1;
 }
-static void stop(int){overlay_abort_requested=1;}
+static void stop(int){overlay_cancel();}
 #if OVERLAY_MODE!=5 // the service runs its loader in its own process (main)
 static void* thread_main(void*){return reinterpret_cast<void*>(std::intptr_t(run()));}
 #endif
@@ -243,10 +244,10 @@ int main(){
         for(bool asked=false;!loader_done.load();usleep(50000)){
             // The watchdog only counts while the worker is not reporting.
             {Status s;if(read_file(parent_dir,"status.bin",s)&&s.signature==magic&&s.state==State::Observing&&
-                 s.at_ms<=now_ms()+1000&&now_ms()<=s.at_ms+2000&&!overlay_abort_requested)began=now_ms();}
+                 s.at_ms<=now_ms()+1000&&now_ms()<=s.at_ms+2000&&!overlay_cancelled())began=now_ms();}
             auto elapsed=now_ms()-began;
-            if(!asked&&elapsed>=80000){overlay_abort_requested=1;asked=true;} // the loader stops beating, asks the worker to stop
-            if(elapsed>=90000){note("WATCHDOG: loader stuck; ending the service process");std::_Exit(1);}}
+            if(!asked&&elapsed>=80000){overlay_cancel();asked=true;} // the loader stops beating, asks the worker to stop
+            if(elapsed>=90000){overlay_watchdog_cutoff();}}
         pthread_join(loader,nullptr);}
     const int status=int(loader_result)<<8; // as a child's exit status was logged
 #else
@@ -259,10 +260,10 @@ int main(){
 #if OVERLAY_MODE==5
         // Service lives on: the watchdog only counts while the worker is not reporting.
         {Status s;if(read_file(parent_dir,"status.bin",s)&&s.signature==magic&&s.state==State::Observing&&
-             s.at_ms<=now_ms()+1000&&now_ms()<=s.at_ms+2000&&!overlay_abort_requested)began=now_ms();}
+             s.at_ms<=now_ms()+1000&&now_ms()<=s.at_ms+2000&&!overlay_cancelled())began=now_ms();}
 #endif
-        auto elapsed=now_ms()-began;if(!signaled&&(overlay_abort_requested||elapsed>=(OVERLAY_MODE==6?160000:80000))){kill(child,SIGTERM);signaled=true;}
-        if(elapsed>=(OVERLAY_MODE==6?170000:90000)){note("WATCHDOG: killing only owned loader worker; inspect ShellUI state before any retry");kill(child,SIGKILL);while(waitpid(child,&status,0)<0&&errno==EINTR){}break;}usleep(50000);}
+        auto elapsed=now_ms()-began;if(!signaled&&(overlay_cancelled()||elapsed>=(OVERLAY_MODE==6?160000:80000))){kill(child,SIGTERM);signaled=true;}
+        if(elapsed>=(OVERLAY_MODE==6?170000:90000)){kill(child,SIGKILL);while(waitpid(child,&status,0)<0&&errno==EINTR){}break;}usleep(50000);}
 #endif
     note("worker status=0x%x",status);close(lock);if(logfile)std::fclose(logfile);if(usblog)std::fclose(usblog);
     return WIFEXITED(status)?WEXITSTATUS(status):1;

@@ -113,8 +113,9 @@ int pt_close(pid_t, int fd)
 }
 int pt_close_cleanup(pid_t pid, int fd) { return pt_close(pid, fd); }
 void pt_perror(pid_t, const char*) {}
-intptr_t commonfps_stable_elfldr_load(pid_t pid, uint8_t*, intptr_t* base, size_t* size)
+intptr_t commonfps_stable_elfldr_load(pid_t pid, const uint8_t*, size_t image_size, intptr_t* base, size_t* size)
 {
+    assert(image_size == 64);
     *size = 4096;
     *base = pt_mmap(pid, 0, *size, 0, 0, -1, 0);
     return *base + 64;

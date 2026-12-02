@@ -89,7 +89,7 @@ std::size_t decode_relocatable_instruction(
         break;
     case 0x81: case 0xc7:
         has_modrm = true;
-        immediate = operand16 ? 2U : 4U;
+        immediate = operand16 && !rex_w ? 2U : 4U;
         break;
     case 0x0f: {
         if (cursor >= available)
