@@ -209,7 +209,7 @@ test: $(HOST_BUILD)/bt-radio-test $(HOST_BUILD)/bt-storage-test $(HOST_BUILD)/aa
 		$(HOST_BUILD)/uac-review-test $(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test \
 		$(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/usb-headset-driver-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test $(HOST_BUILD)/ds5-usb-test \
 		$(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test \
-		$(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test $(HOST_BUILD)/client-session-test $(HOST_BUILD)/ime-reset-test $(HOST_BUILD)/chat-actions-test capture-test controller-audio-test
+		$(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test $(HOST_BUILD)/stream-test $(HOST_BUILD)/client-session-test $(HOST_BUILD)/ime-reset-test $(HOST_BUILD)/chat-actions-test capture-test controller-audio-test
 	./$(HOST_BUILD)/controller-holds-test
 	./$(HOST_BUILD)/app-mic-owner-test
 	./$(HOST_BUILD)/mic-owner-test
@@ -247,6 +247,7 @@ test: $(HOST_BUILD)/bt-radio-test $(HOST_BUILD)/bt-storage-test $(HOST_BUILD)/aa
 	./$(HOST_BUILD)/game-audio-tsan-test
 	./$(HOST_BUILD)/capture-test
 	./$(HOST_BUILD)/capture-io-test
+	./$(HOST_BUILD)/stream-test
 	./$(HOST_BUILD)/ds5-usb-test
 	./$(HOST_BUILD)/web-test
 	./$(HOST_BUILD)/gateway-test
@@ -448,6 +449,15 @@ $(HOST_BUILD)/tests/capture_bc_fault.o: src/capture_bc.c src/capture_bc.h src/ca
 $(HOST_BUILD)/capture-io-test: tests/capture_io.c src/capture_io.h
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g -O1 $(HOST_LEGACY_ASAN) -pthread -o $@ $< $(HOST_LDFLAGS)
+
+STREAM_TEST_FLAGS = $(HOST_SAN_FLAGS) -std=gnu11 -O1 -g -Wall -Wextra -Werror $(HARDEN) \
+	-Isrc -Isrc/dave_fallback -I$(CJSON) -I$(MBED)/include \
+	'-DMBEDTLS_USER_CONFIG_FILE="platform/mbedtls_config_core.h"' $(HOST_LEGACY_ASAN)
+$(HOST_BUILD)/stream-test: tests/stream.c src/stream.c src/stream.h src/broadcast.h src/voice.h src/voice_proto.h src/ws.h src/tls.h src/json_num.h src/capture_proto.h src/platform/mbedtls_config_core.h src/dave_fallback/dave/dave.h \
+		$(HOST_BUILD)/src/voice_proto.o $(patsubst %.c,$(HOST_BUILD)/%.o,$(CJSON)/cJSON.c $(wildcard $(MBED)/library/*.c))
+	@mkdir -p $(@D)
+	$(HOST_CC) $(STREAM_TEST_FLAGS) -o $@ tests/stream.c $(HOST_BUILD)/src/voice_proto.o \
+		$(patsubst %.c,$(HOST_BUILD)/%.o,$(CJSON)/cJSON.c $(wildcard $(MBED)/library/*.c)) -lpthread -lm $(HOST_LDFLAGS)
 
 # The external sender is libdave's test helper (C++, tests/dave): it signs the group's proposals.
 # The media leg links the engine's packet code, Opus and mbedTLS (GCM) as objects.

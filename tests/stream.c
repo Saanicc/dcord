@@ -1,0 +1,631 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Host regressions for Go Live stream lifecycle, state synchronization, pacing generation guard,
+// with fake websocket, broadcast and DAVE seams (src/stream.c).
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+static int freeze_media_clock;
+static int test_clock_gettime(clockid_t clock, struct timespec *t)
+{
+    if (freeze_media_clock && clock == CLOCK_MONOTONIC) {
+        *t = (struct timespec){.tv_sec = 100};
+        return 0;
+    }
+    return clock_gettime(clock, t);
+}
+
+static void (*pace_sleep_hook)(void);
+static int test_usleep(useconds_t usec)
+{
+    if (pace_sleep_hook)
+        pace_sleep_hook();
+    else {
+        struct timespec ts = {.tv_sec = (time_t)(usec / 1000000u), .tv_nsec = (long)(usec % 1000000u) * 1000L};
+        nanosleep(&ts, NULL);
+    }
+    return 0;
+}
+
+#define clock_gettime test_clock_gettime
+#define usleep test_usleep
+#include "../src/stream.c"
+#undef usleep
+#undef clock_gettime
+
+// ---- stubs for log, voice, broadcast, ws/tls, and DAVE ------------------------------------
+
+static void (*start_log_hook)(void);
+void log_printf(const char *fmt, ...)
+{
+    if (start_log_hook && !strcmp(fmt, "stream: asked for %s"))
+        start_log_hook();
+}
+
+static _Atomic int fake_voice_in_call = 1;
+static _Atomic int fake_voice_wanted = 1;
+
+int voice_current(char guild_id[32], char channel_id[32], char user_id[32], char session_out[64])
+{
+    if (!fake_voice_in_call)
+        return 0;
+    snprintf(guild_id, 32, "100");
+    snprintf(channel_id, 32, "200");
+    snprintf(user_id, 32, "42");
+    snprintf(session_out, 64, "sess-1");
+    return 1;
+}
+
+int voice_wanted(void) { return fake_voice_wanted; }
+
+enum bc_start_mode { BC_START_OK, BC_START_SYNC_ERROR, BC_START_IMMEDIATE_FAIL_WORKER };
+static enum bc_start_mode fake_bc_mode = BC_START_OK;
+static _Atomic int fake_bc_starts;
+static _Atomic int fake_bc_stops;
+static _Atomic int fake_bc_paced;
+static _Atomic int fake_keyframes;
+static _Atomic int check_lock_in_bc_stop;
+static char fake_bc_err[128];
+static pthread_t failed_capture_worker;
+static void *fail_capture(void *arg)
+{
+    (void)arg;
+    stream_stop();
+    return NULL;
+}
+
+void bc_set_sink(const bc_sink *s) { (void)s; }
+void bc_forget_error(void) {}
+void bc_profile(int *w, int *h, int *fps) { *w = 1280; *h = 720; *fps = 30; }
+int bc_paced(void) { return fake_bc_paced; }
+void bc_request_keyframe(void) { fake_keyframes++; }
+const char *bc_error(void) { return fake_bc_err; }
+
+int bc_start(void)
+{
+    // Capture may fail immediately: the Discord request must already exist.
+    assert(want);
+    fake_bc_starts++;
+    if (fake_bc_mode == BC_START_SYNC_ERROR) {
+        snprintf(fake_bc_err, sizeof fake_bc_err, "Go Live is stopping, try again.");
+        return -1;
+    }
+    if (fake_bc_mode == BC_START_IMMEDIATE_FAIL_WORKER) {
+        assert(pthread_create(&failed_capture_worker, NULL, fail_capture, NULL) == 0);
+        return 0;
+    }
+    return 0;
+}
+
+void bc_stop(void)
+{
+    if (check_lock_in_bc_stop) {
+        int tr = pthread_mutex_trylock(&lock);
+        assert(tr == EBUSY);
+    }
+    fake_bc_stops++;
+}
+
+static pthread_mutex_t ws_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ws_cv = PTHREAD_COND_INITIALIZER;
+static int fake_ws_open_gate;
+static int fake_ws_entered;
+static int fake_ws_release;
+static int fake_ws_open_rc = -1;
+static char ws_sent_text[16][256];
+static int ws_sent_count;
+
+int ws_open(ws_conn *ws, const char *url)
+{
+    (void)ws;
+    (void)url;
+    pthread_mutex_lock(&ws_mu);
+    if (fake_ws_open_gate) {
+        fake_ws_entered = 1;
+        pthread_cond_broadcast(&ws_cv);
+        while (!fake_ws_release)
+            pthread_cond_wait(&ws_cv, &ws_mu);
+    }
+    int rc = fake_ws_open_rc;
+    pthread_mutex_unlock(&ws_mu);
+    return rc;
+}
+
+int ws_send(ws_conn *ws, int opcode, const void *data, size_t len)
+{
+    (void)ws;
+    if (opcode == WS_TEXT && ws_sent_count < 16) {
+        size_t n = len < sizeof ws_sent_text[0] - 1 ? len : sizeof ws_sent_text[0] - 1;
+        memcpy(ws_sent_text[ws_sent_count], data, n);
+        ws_sent_text[ws_sent_count][n] = 0;
+        ws_sent_count++;
+    }
+    return 0;
+}
+
+int ws_recv(ws_conn *ws, int timeout_ms)
+{
+    (void)ws;
+    (void)timeout_ms;
+    return -1;
+}
+
+void ws_close(ws_conn *ws, uint16_t code)
+{
+    (void)ws;
+    (void)code;
+}
+
+void tls_close(tls_conn *c) { (void)c; }
+
+struct DAVESessionHandle_s {
+    int epoch;
+};
+struct DAVEEncryptorHandle_s {
+    int epoch;
+    int sets;
+};
+static struct DAVECommitResultHandle_s { int failed; } commit_ok = {0}, commit_bad = {1};
+static struct DAVEWelcomeResultHandle_s { int unused; } welcome_ok = {0};
+static int fake_proposals_reply;
+static int fake_commit_fail;
+
+uint16_t daveMaxSupportedProtocolVersion(void) { return 1; }
+void daveFree(void *ptr) { free(ptr); }
+
+DAVESessionHandle daveSessionCreate(void *context, const char *authSessionId, DAVEMLSFailureCallback callback,
+                                    void *userData)
+{
+    (void)context; (void)authSessionId; (void)callback; (void)userData;
+    return calloc(1, sizeof(struct DAVESessionHandle_s));
+}
+void daveSessionDestroy(DAVESessionHandle session) { free(session); }
+void daveSessionInit(DAVESessionHandle session, uint16_t version, uint64_t groupId, const char *selfUserId)
+{
+    (void)version; (void)groupId; (void)selfUserId;
+    if (session)
+        session->epoch = 0;
+}
+void daveSessionSetExternalSender(DAVESessionHandle session, const uint8_t *externalSender, size_t length)
+{
+    (void)session; (void)externalSender; (void)length;
+}
+void daveSessionProcessProposals(DAVESessionHandle session, const uint8_t *proposals, size_t length,
+                                 const char **recognizedUserIds, size_t recognizedUserIdsLength,
+                                 uint8_t **commitWelcomeBytes, size_t *commitWelcomeBytesLength)
+{
+    (void)session; (void)proposals; (void)length; (void)recognizedUserIds; (void)recognizedUserIdsLength;
+    if (fake_proposals_reply) {
+        *commitWelcomeBytes = malloc(4);
+        assert(*commitWelcomeBytes);
+        memset(*commitWelcomeBytes, 0xaa, 4);
+        *commitWelcomeBytesLength = 4;
+    } else {
+        *commitWelcomeBytes = NULL;
+        *commitWelcomeBytesLength = 0;
+    }
+}
+DAVECommitResultHandle daveSessionProcessCommit(DAVESessionHandle session, const uint8_t *commit, size_t length)
+{
+    (void)commit; (void)length;
+    if (fake_commit_fail)
+        return &commit_bad;
+    if (session)
+        session->epoch++;
+    return &commit_ok;
+}
+DAVEWelcomeResultHandle daveSessionProcessWelcome(DAVESessionHandle session, const uint8_t *welcome, size_t length,
+                                                  const char **recognizedUserIds, size_t recognizedUserIdsLength)
+{
+    (void)welcome; (void)length; (void)recognizedUserIds; (void)recognizedUserIdsLength;
+    if (fake_commit_fail)
+        return NULL;
+    if (session)
+        session->epoch++;
+    return &welcome_ok;
+}
+void daveSessionGetMarshalledKeyPackage(DAVESessionHandle session, uint8_t **keyPackage, size_t *length)
+{
+    (void)session;
+    *keyPackage = malloc(4);
+    assert(*keyPackage);
+    memset(*keyPackage, 0x55, 4);
+    *length = 4;
+}
+DAVEKeyRatchetHandle daveSessionGetKeyRatchet(DAVESessionHandle session, const char *userId)
+{
+    (void)userId;
+    if (!session || session->epoch <= 0)
+        return NULL;
+    return (DAVEKeyRatchetHandle)(uintptr_t)(unsigned)session->epoch;
+}
+void daveKeyRatchetDestroy(DAVEKeyRatchetHandle keyRatchet) { (void)keyRatchet; }
+bool daveCommitResultIsFailed(DAVECommitResultHandle commitResult) { return !commitResult || commitResult->failed; }
+void daveCommitResultDestroy(DAVECommitResultHandle commitResult) { (void)commitResult; }
+void daveWelcomeResultDestroy(DAVEWelcomeResultHandle welcomeResult) { (void)welcomeResult; }
+
+DAVEEncryptorHandle daveEncryptorCreate(void) { return calloc(1, sizeof(struct DAVEEncryptorHandle_s)); }
+void daveEncryptorDestroy(DAVEEncryptorHandle encryptor) { free(encryptor); }
+void daveEncryptorAssignSsrcToCodec(DAVEEncryptorHandle encryptor, uint32_t ssrc, DAVECodec codecType)
+{
+    (void)encryptor; (void)ssrc; (void)codecType;
+}
+size_t daveEncryptorGetMaxCiphertextByteSize(DAVEEncryptorHandle encryptor, DAVEMediaType mediaType, size_t frameSize)
+{
+    (void)encryptor; (void)mediaType;
+    return frameSize + 16;
+}
+void daveEncryptorSetKeyRatchet(DAVEEncryptorHandle encryptor, DAVEKeyRatchetHandle keyRatchet)
+{
+    if (encryptor) {
+        encryptor->epoch = (int)(uintptr_t)keyRatchet;
+        encryptor->sets++;
+    }
+}
+bool daveEncryptorHasKeyRatchet(DAVEEncryptorHandle encryptor) { return encryptor && encryptor->epoch > 0; }
+void daveEncryptorSetPassthroughMode(DAVEEncryptorHandle encryptor, bool passthroughMode)
+{
+    (void)encryptor; (void)passthroughMode;
+}
+DAVEEncryptorResultCode daveEncryptorEncrypt(DAVEEncryptorHandle encryptor, DAVEMediaType mediaType, uint32_t ssrc,
+                                             const uint8_t *frame, size_t frameLength, uint8_t *encryptedFrame,
+                                             size_t encryptedFrameCapacity, size_t *bytesWritten)
+{
+    (void)mediaType; (void)ssrc;
+    if (!encryptor || encryptor->epoch <= 0 || frameLength > encryptedFrameCapacity)
+        return DAVE_ENCRYPTOR_RESULT_CODE_ENCRYPTION_FAILURE;
+    memcpy(encryptedFrame, frame, frameLength);
+    *bytesWritten = frameLength;
+    return DAVE_ENCRYPTOR_RESULT_CODE_SUCCESS;
+}
+
+// ---- helpers ------------------------------------------------------------------------------
+
+static int drain_gw_ops(int ops[8])
+{
+    int n = 0;
+    cJSON *m;
+    while ((m = stream_take_gateway()) != NULL) {
+        if (n < 8)
+            ops[n++] = (int)num(m, "op");
+        cJSON_Delete(m);
+    }
+    return n;
+}
+
+static void wait_not_running(void)
+{
+    for (int i = 0; i < 400; i++) {
+        pthread_mutex_lock(&lock);
+        int r = running;
+        pthread_mutex_unlock(&lock);
+        if (!r) {
+            struct timespec settle = {.tv_nsec = 10000000L};
+            nanosleep(&settle, NULL); // let the detached stream thread reach free(c) before LSan exit
+            return;
+        }
+        struct timespec ts = {.tv_nsec = 5000000L};
+        nanosleep(&ts, NULL);
+    }
+    assert(0 && "timed out waiting for stream thread to finish");
+}
+
+static void dispatch_json(const char *type, const char *json)
+{
+    cJSON *d = cJSON_Parse(json);
+    assert(d);
+    stream_on_dispatch(type, d);
+    cJSON_Delete(d);
+}
+
+// ---- R1-4: synchronized status getters & stream-first Go Live start -----------------------
+
+static _Atomic int reader_stop;
+static void *status_reader(void *arg)
+{
+    (void)arg;
+    while (!reader_stop) {
+        const char *st = stream_state();
+        assert(strcmp(st, "off") == 0 || strcmp(st, "starting") == 0 || strcmp(st, "live") == 0 ||
+               strcmp(st, "error") == 0);
+        const char *err = stream_error();
+        assert(err != NULL);
+        int v = stream_viewers();
+        assert(v >= 0);
+    }
+    return NULL;
+}
+
+static void test_r1_4_golive_and_getters(void)
+{
+    // 1. State and error snapshots must not mutate when writers update global buffers.
+    set_state("starting", "First stream error");
+    const char *st1 = stream_state();
+    const char *err1 = stream_error();
+    assert(strcmp(st1, "starting") == 0);
+    assert(strcmp(err1, "First stream error") == 0);
+    set_state("error", "Second stream error");
+    assert(strcmp(st1, "starting") == 0);
+    assert(strcmp(err1, "First stream error") == 0);
+    assert(strcmp(stream_state(), "error") == 0);
+    assert(strcmp(stream_error(), "Second stream error") == 0);
+    stream_forget_error();
+    assert(strcmp(stream_state(), "off") == 0 && strcmp(stream_error(), "") == 0);
+
+    // 2. Concurrent readers and writers under lock (TSan coverage).
+    fake_voice_in_call = 1;
+    assert(stream_start() == 0);
+    reader_stop = 0;
+    pthread_t th;
+    assert(pthread_create(&th, NULL, status_reader, NULL) == 0);
+    for (int i = 0; i < 200; i++) {
+        set_state(i & 1 ? "live" : "starting", i & 1 ? "" : "transient");
+        dispatch_json("STREAM_UPDATE", i & 1 ? "{\"stream_key\":\"guild:100:200:42\",\"viewer_ids\":[\"1\",\"2\"]}"
+                                             : "{\"stream_key\":\"guild:100:200:42\",\"viewer_ids\":[\"1\"]}");
+    }
+    reader_stop = 1;
+    pthread_join(th, NULL);
+    assert(stream_viewers() == 2);
+    stream_stop();
+    stream_forget_gateway();
+
+    // 3. Immediate broadcast failure during bc_start() must cancel the stream (stream starts first).
+    fake_bc_mode = BC_START_IMMEDIATE_FAIL_WORKER;
+    fake_bc_stops = 0;
+    const char *why = NULL;
+    assert(stream_golive(1, &why) == 0);
+    pthread_join(failed_capture_worker, NULL);
+    assert(strcmp(stream_state(), "off") == 0);
+    int ops[8];
+    int n = drain_gw_ops(ops);
+    assert(n == 0); // unsent create/paused/delete coalesce
+
+    // 4. Synchronous bc_start() error unwinds stream_start() and returns bc_error().
+    fake_bc_mode = BC_START_SYNC_ERROR;
+    why = NULL;
+    assert(stream_golive(1, &why) == -1);
+    assert(why && strcmp(why, "Go Live is stopping, try again.") == 0);
+    assert(strcmp(stream_state(), "off") == 0);
+    n = drain_gw_ops(ops);
+    assert(n == 0);
+
+    // 5. Not in a call fails before starting broadcast.
+    fake_bc_mode = BC_START_OK;
+    fake_voice_in_call = 0;
+    fake_bc_starts = 0;
+    why = NULL;
+    assert(stream_golive(1, &why) == -1);
+    assert(why && strcmp(why, "Join a call first.") == 0);
+    assert(fake_bc_starts == 0);
+    stream_forget_error();
+    fake_voice_in_call = 1;
+}
+
+static void test_failed_starts_without_gateway_drain(void)
+{
+    stream_forget_gateway();
+    fake_bc_mode = BC_START_SYNC_ERROR;
+    const char *why = NULL;
+    for (int i = 0; i < 2; i++) {
+        assert(stream_golive(1, &why) == -1);
+        assert(why && !strcmp(why, "Go Live is stopping, try again."));
+        assert(!strcmp(stream_state(), "off"));
+    }
+    // Without coalescing: [18, 22, 19, 18], with the last delete dropped.
+    int ops[8];
+    assert(drain_gw_ops(ops) == 0);
+
+    // Once create has left the queue, delete must reach Discord, even if paused
+    // is still unsent. Repeated attempts must retain that pending delete.
+    assert(stream_start() == 0);
+    cJSON *m = stream_take_gateway();
+    assert(m && num(m, "op") == 18);
+    cJSON_Delete(m);
+    stream_stop();
+    for (int i = 0; i < 2; i++)
+        assert(stream_golive(1, &why) == -1);
+    int n = drain_gw_ops(ops);
+    assert(n == 1 && ops[0] == 19);
+
+    // Fully drained startup still needs its delete, with no coalescing.
+    assert(stream_start() == 0);
+    n = drain_gw_ops(ops);
+    assert(n == 2 && ops[0] == 18 && ops[1] == 22);
+    stream_stop();
+    n = drain_gw_ops(ops);
+    assert(n == 1 && ops[0] == 19);
+    fake_bc_mode = BC_START_OK;
+}
+
+static void replace_stream_at_start(void)
+{
+    start_log_hook = NULL;
+    assert(stream_golive(0, NULL) == 0);
+    assert(stream_golive(1, NULL) == 0);
+}
+
+// ---- R7-7: generation-safe teardown (set_state + bc_stop under lock) ----------------------
+
+static void test_r7_7_generation_teardown(void)
+{
+    fake_voice_in_call = 1;
+    fake_voice_wanted = 1;
+    fake_bc_mode = BC_START_OK;
+    fake_ws_open_gate = 0;
+    fake_ws_open_rc = -1;
+
+    // 1. stream_main teardown must hold lock across state update and bc_stop().
+    check_lock_in_bc_stop = 1;
+    fake_bc_stops = 0;
+    assert(stream_start() == 0);
+    dispatch_json("STREAM_CREATE", "{\"stream_key\":\"guild:100:200:42\",\"rtc_server_id\":\"1000\"}");
+    dispatch_json("STREAM_SERVER_UPDATE",
+                  "{\"stream_key\":\"guild:100:200:42\",\"endpoint\":\"example.invalid\",\"token\":\"tok\"}");
+    wait_not_running();
+    assert(fake_bc_stops == 1);
+    assert(strcmp(stream_state(), "error") == 0);
+    assert(strcmp(stream_error(), "Lost Discord's stream server.") == 0);
+    stream_forget_gateway();
+
+    // 2. STREAM_DELETE without a running connection also holds lock across set_state + bc_stop().
+    fake_bc_stops = 0;
+    assert(stream_start() == 0);
+    dispatch_json("STREAM_CREATE", "{\"stream_key\":\"guild:100:200:42\",\"rtc_server_id\":\"1000\"}");
+    dispatch_json("STREAM_DELETE", "{\"stream_key\":\"guild:100:200:42\",\"reason\":\"ended\"}");
+    assert(fake_bc_stops == 1);
+    assert(strcmp(stream_state(), "off") == 0);
+    stream_forget_gateway();
+    check_lock_in_bc_stop = 0;
+
+    // 3. Stale generation exiting after a newer generation starts must not clobber state or stop bc.
+    pthread_mutex_lock(&ws_mu);
+    fake_ws_open_gate = 1;
+    fake_ws_entered = 0;
+    fake_ws_release = 0;
+    pthread_mutex_unlock(&ws_mu);
+
+    assert(stream_start() == 0);
+    dispatch_json("STREAM_CREATE", "{\"stream_key\":\"guild:100:200:42\",\"rtc_server_id\":\"1000\"}");
+    dispatch_json("STREAM_SERVER_UPDATE",
+                  "{\"stream_key\":\"guild:100:200:42\",\"endpoint\":\"example.invalid\",\"token\":\"tok\"}");
+    pthread_mutex_lock(&ws_mu);
+    while (!fake_ws_entered)
+        pthread_cond_wait(&ws_cv, &ws_mu);
+    pthread_mutex_unlock(&ws_mu);
+
+    stream_stop();
+    assert(stream_start() == 0); // generation 2
+    assert(strcmp(stream_state(), "starting") == 0);
+    fake_bc_stops = 0;
+
+    pthread_mutex_lock(&ws_mu);
+    fake_ws_release = 1;
+    pthread_cond_broadcast(&ws_cv);
+    pthread_mutex_unlock(&ws_mu);
+    wait_not_running();
+
+    assert(fake_bc_stops == 0);
+    assert(strcmp(stream_state(), "starting") == 0);
+    assert(strcmp(stream_error(), "") == 0);
+
+    stream_stop();
+    stream_forget_gateway();
+    fake_ws_open_gate = 0;
+
+    // 4. Replace a start after it releases lock but before capture starts. The older
+    // request must neither launch capture again nor stop the replacement's capture.
+    fake_bc_starts = fake_bc_stops = 0;
+    start_log_hook = replace_stream_at_start;
+    assert(stream_golive(1, NULL) == 0);
+    assert(fake_bc_starts == 1 && fake_bc_stops == 1);
+    assert(!strcmp(stream_state(), "starting"));
+    assert(stream_golive(0, NULL) == 0);
+    stream_forget_gateway();
+}
+
+// ---- R1-17: paced sender rejects reused connection address across unlock ------------------
+
+static conn *reuse_conn;
+static int reuse_hook_fired;
+
+static void reuse_conn_during_pace(void)
+{
+    if (reuse_hook_fired)
+        return;
+    reuse_hook_fired = 1;
+    pthread_mutex_lock(&mlock);
+    // Simulate c1 ending and allocator returning the exact same address for replacement c2.
+    reuse_conn->video_ssrc = 0x22222222u;
+    reuse_conn->seq_v = 100;
+    reuse_conn->sent_packets = 0;
+    reuse_conn->sent_frames = 0;
+    reuse_conn->media_ok = 1;
+    media = reuse_conn;
+    media_id = ++next_media_id;
+    pthread_mutex_unlock(&mlock);
+}
+
+static void test_r1_17_pacing_generation(void)
+{
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+    conn *c = calloc(1, sizeof *c);
+    assert(c);
+    c->udp = sv[0];
+    c->video_ssrc = 0x11111111u;
+    c->media_ok = 1;
+    c->dave_version = 0;
+    c->t0 = mono_ms();
+
+    pthread_mutex_lock(&mlock);
+    media = c;
+    media_id = ++next_media_id;
+    pthread_mutex_unlock(&mlock);
+
+    // One large IDR NAL (> PACE_BATCH * RTP_MTU) so emit_video unlocks mlock to pace.
+    static uint8_t idr[4 + 16000];
+    idr[0] = 0; idr[1] = 0; idr[2] = 0; idr[3] = 1;
+    idr[4] = 0x65;
+    memset(idr + 5, 0x33, sizeof idr - 5);
+
+    fake_bc_paced = 1;
+    reuse_conn = c;
+    reuse_hook_fired = 0;
+    pace_sleep_hook = reuse_conn_during_pace;
+    freeze_media_clock = 1; // a second pacing batch must sleep, regardless of host load
+    on_video(idr, sizeof idr, 1);
+    freeze_media_clock = 0;
+    pace_sleep_hook = NULL;
+    fake_bc_paced = 0;
+
+    assert(reuse_hook_fired == 1);
+    assert(c->sent_packets == 0);
+    assert(c->sent_frames == 0);
+    assert(c->seq_v == 100);
+
+    // RTX also releases mlock after a batch. Keep the cache populated at the same
+    // address so a pointer-only guard would transmit packet nine on the replacement.
+    uint16_t nacks[PACE_BATCH + 1];
+    const uint8_t payload[] = {0x41, 0x80};
+    c->rtx_ssrc = 33;
+    c->rtx_window_ms = mono_ms();
+    c->rtx_window_video = 100;
+    for (unsigned i = 0; i < PACE_BATCH + 1; i++) {
+        nacks[i] = (uint16_t)i;
+        assert(voice_rtx_store(&c->rtx, nacks[i], 1, 0, payload, sizeof payload));
+    }
+    reuse_hook_fired = 0;
+    pace_sleep_hook = reuse_conn_during_pace;
+    retransmit(c, nacks, PACE_BATCH + 1);
+    pace_sleep_hook = NULL;
+    assert(reuse_hook_fired && c->sent_packets == 0);
+    assert(c->seq_rtx == PACE_BATCH);
+
+    pthread_mutex_lock(&mlock);
+    media = NULL;
+    media_id = 0;
+    pthread_mutex_unlock(&mlock);
+    close(sv[0]);
+    close(sv[1]);
+    free(c);
+}
+
+int main(void)
+{
+    test_r1_4_golive_and_getters();
+    test_failed_starts_without_gateway_drain();
+    test_r7_7_generation_teardown();
+    test_r1_17_pacing_generation();
+    printf("PASS: stream-test (R1-4, R7-7, R1-17)\n");
+    return 0;
+}

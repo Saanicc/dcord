@@ -95,6 +95,7 @@ static char rtc_server[IDS], endpoint[256], token[256];
 static cJSON *gw_queue[4];
 static int gw_count;
 static conn *media; // the live connection, for the frame senders (mlock)
+static uint64_t media_id, next_media_id; // unique per published media connection (mlock)
 static uint8_t sps_pps[512];
 static size_t sps_pps_len; // the latest parameter sets (mlock)
 
@@ -122,23 +123,42 @@ static int64_t num(cJSON *o, const char *k)
     return cJSON_IsNumber(v) ? (int64_t)v->valuedouble : cJSON_IsString(v) ? strtoll(v->valuestring, NULL, 10) : 0;
 }
 
-static void set_state(const char *s, const char *why)
+// lock held.
+static void set_state_locked(const char *s, const char *why)
 {
-    pthread_mutex_lock(&lock);
     copy(state, sizeof state, s);
     if (why)
         copy(error, sizeof error, why);
+}
+
+static void set_state(const char *s, const char *why)
+{
+    pthread_mutex_lock(&lock);
+    set_state_locked(s, why);
     pthread_mutex_unlock(&lock);
 }
 
 const char *stream_state(void)
 {
-    return state;
+    // A literal, so that what the caller compares never changes under it.
+    static const char *const names[] = {"off", "starting", "live", "error"};
+    const char *r = "off";
+    pthread_mutex_lock(&lock);
+    for (unsigned i = 0; i < sizeof names / sizeof *names; i++)
+        if (strcmp(state, names[i]) == 0)
+            r = names[i];
+    pthread_mutex_unlock(&lock);
+    return r;
 }
 
 const char *stream_error(void)
 {
-    return error;
+    static _Thread_local char out[sizeof error];
+    pthread_mutex_lock(&lock);
+    memcpy(out, error, sizeof out);
+    out[sizeof out - 1] = 0;
+    pthread_mutex_unlock(&lock);
+    return out;
 }
 
 // A call was joined or left: an earlier Go Live error (stream or capture) no longer applies.
@@ -155,12 +175,28 @@ void stream_forget_error(void)
 
 int stream_viewers(void)
 {
-    return viewers;
+    pthread_mutex_lock(&lock);
+    const int v = viewers;
+    pthread_mutex_unlock(&lock);
+    return v;
 }
 
 // lock held. Queues a gateway op for the gateway thread.
 static void gw_push(int op, cJSON *d)
 {
+    if (op == 19) {
+        // Only the current request can stop under lock. Its unsent create/paused
+        // ops are at the tail: cancel them instead of sending a stream that failed
+        // locally. If create was already taken, retain the delete for Discord.
+        if (gw_count && num(gw_queue[gw_count - 1], "op") == 22) {
+            cJSON_Delete(gw_queue[--gw_count]);
+        }
+        if (gw_count && num(gw_queue[gw_count - 1], "op") == 18) {
+            cJSON_Delete(gw_queue[--gw_count]);
+            cJSON_Delete(d);
+            return;
+        }
+    }
     cJSON *m = cJSON_CreateObject();
     cJSON_AddNumberToObject(m, "op", op);
     cJSON_AddItemToObject(m, "d", d);
@@ -272,6 +308,7 @@ static void send_rtp(conn *c, int pt, uint32_t ssrc, uint16_t seq, uint32_t ts, 
 
 struct video_out {
     conn *c;
+    uint64_t media_id;
     uint32_t ts;
     unsigned in_batch;
     int gone;         // the connection ended while mlock was released: send nothing more
@@ -301,7 +338,7 @@ static void emit_video(void *user, const uint8_t *payload, size_t len, int marke
             v->next_us = now; // behind (or first batch): no catch-up burst
         v->next_us += PACE_BATCH * (RTP_MTU + 40) * 8 * 1000000LL / PACE_BITS_PER_S;
         pthread_mutex_lock(&mlock);
-        if (media != c || !c->media_ok) { // compared, never dereferenced, once it may be gone
+        if (media != c || media_id != v->media_id || !c->media_ok) { // compared, never dereferenced, once it may be gone
             v->gone = 1;
             return;
         }
@@ -317,7 +354,7 @@ static int send_frame_rtp(conn *c, const uint8_t *f, size_t n, uint32_t ts)
 {
     static int64_t next_us; // shared across frames, so back-to-back frames keep the pace (mlock)
     // Start on a batch boundary so a frame's first packets keep the pace too.
-    struct video_out v = {c, ts, bc_paced() ? PACE_BATCH : 0, 0, next_us};
+    struct video_out v = {c, media_id, ts, bc_paced() ? PACE_BATCH : 0, 0, next_us};
     h264_packetize(f, n, RTP_MTU, emit_video, &v);
     next_us = v.next_us;
     return !v.gone;
@@ -327,7 +364,8 @@ static int send_frame_rtp(conn *c, const uint8_t *f, size_t n, uint32_t ts)
 static void retransmit(conn *c, const uint16_t *nacks, size_t n)
 {
     pthread_mutex_lock(&mlock);
-    if (media == c && c->media_ok && c->rtx_ssrc) {
+    const uint64_t id = media_id;
+    if (media == c && id && c->media_ok && c->rtx_ssrc) {
         const int64_t now = mono_ms();
         rtx_window(c, now);
         unsigned in_batch = 0;
@@ -339,7 +377,7 @@ static void retransmit(conn *c, const uint16_t *nacks, size_t n)
                 pthread_mutex_unlock(&mlock);
                 usleep((useconds_t)(PACE_BATCH * (RTP_MTU + 40) * 8 * 1000000LL / PACE_BITS_PER_S));
                 pthread_mutex_lock(&mlock);
-                if (media != c || !c->media_ok)
+                if (media != c || media_id != id || !c->media_ok)
                     break;
             }
             voice_rtx_packet *p = voice_rtx_find(&c->rtx, nacks[i]);
@@ -765,13 +803,17 @@ static int on_session(conn *c, cJSON *d)
     c->healthy = 1;
     update_media(c);
     media = c;
+    media_id = ++next_media_id;
     pthread_mutex_unlock(&mlock);
     LOG("stream: session up, video H264, DAVE version %d", c->dave_version);
     // Soundshare speaking, then the video on, before any media.
     if (send_plain(c, voice_json_speaking(2, c->audio_ssrc)) != 0 || video_attributes(c, 1) != 0)
         return -1;
     c->announced = 1;
-    set_state("live", "");
+    pthread_mutex_lock(&lock);
+    if (c->gen == gen && want)
+        set_state_locked("live", "");
+    pthread_mutex_unlock(&lock);
     return send_key_package(c);
 }
 
@@ -1068,7 +1110,10 @@ static void *stream_main(void *arg)
     } else
         tls_close(&c->ws.tls);
     pthread_mutex_lock(&mlock);
-    media = NULL;
+    if (media == c) {
+        media = NULL;
+        media_id = 0;
+    }
     pthread_mutex_unlock(&mlock);
     LOG("stream: connection ended (%d): %u frames, %u audio, %u packets", code, c->sent_frames, c->sent_audio,
         c->sent_packets);
@@ -1086,15 +1131,13 @@ static void *stream_main(void *arg)
             want = 0;
         }
         rtc_server[0] = endpoint[0] = token[0] = 0;
+        set_state_locked(why ? "error" : "off", why ? why : "");
+        bc_stop(); // the picture has nowhere to go
     }
     running = 0;
     if (!current)
         connect_locked(); // the newer stream's details may have come while this one ended
     pthread_mutex_unlock(&lock);
-    if (current) {
-        set_state(why ? "error" : "off", why ? why : "");
-        bc_stop(); // the picture has nowhere to go
-    }
     if (c->enc)
         daveEncryptorDestroy(c->enc);
     if (c->dave)
@@ -1132,7 +1175,7 @@ static void connect_locked(void)
         free(c);
 }
 
-int stream_start(void)
+static int stream_start_gen(unsigned *out_gen)
 {
     char g[IDS], ch[IDS], me[IDS], sess[64];
     if (!voice_current(g, ch, me, sess)) {
@@ -1141,11 +1184,15 @@ int stream_start(void)
     }
     pthread_mutex_lock(&lock);
     if (want) {
+        if (out_gen)
+            *out_gen = gen;
         pthread_mutex_unlock(&lock);
         return 0;
     }
     want = 1;
     gen++;
+    if (out_gen)
+        *out_gen = gen;
     created = 0;
     viewers = 0;
     rtc_server[0] = endpoint[0] = token[0] = 0; // the last stream's, if its connection still ends
@@ -1167,24 +1214,35 @@ int stream_start(void)
     cJSON_AddStringToObject(d, "stream_key", key_);
     cJSON_AddFalseToObject(d, "paused");
     gw_push(22, d);
+    set_state_locked("starting", "");
     pthread_mutex_unlock(&lock);
-    set_state("starting", "");
     LOG("stream: asked for %s", key_);
     return 0;
 }
 
-void stream_stop(void)
+int stream_start(void)
 {
-    pthread_mutex_lock(&lock);
+    return stream_start_gen(NULL);
+}
+
+// lock held.
+static void stream_stop_locked(void)
+{
     if (want) {
         cJSON *d = cJSON_CreateObject();
         cJSON_AddStringToObject(d, "stream_key", key_);
         gw_push(19, d);
     }
     want = 0;
-    pthread_mutex_unlock(&lock);
     if (!running)
-        set_state("off", "");
+        set_state_locked("off", "");
+}
+
+void stream_stop(void)
+{
+    pthread_mutex_lock(&lock);
+    stream_stop_locked();
+    pthread_mutex_unlock(&lock);
 }
 
 void stream_on_dispatch(const char *type, cJSON *d)
@@ -1212,10 +1270,8 @@ void stream_on_dispatch(const char *type, cJSON *d)
         LOG("stream: Discord ended the stream (%s)", str(d, "reason") ? str(d, "reason") : "?");
         want = 0;
         if (!running) { // no connection to end it: say so here, and stop the picture
-            pthread_mutex_unlock(&lock);
-            set_state("off", "");
+            set_state_locked("off", "");
             bc_stop();
-            return;
         }
     }
     pthread_mutex_unlock(&lock);
@@ -1224,18 +1280,34 @@ void stream_on_dispatch(const char *type, cJSON *d)
 int stream_golive(int on, const char **why)
 {
     if (!on) {
-        stream_stop();
+        pthread_mutex_lock(&lock);
+        stream_stop_locked();
         bc_stop();
+        pthread_mutex_unlock(&lock);
         return 0;
     }
+    unsigned started_gen = 0;
+    if (stream_start_gen(&started_gen) != 0) {
+        if (why)
+            *why = stream_error();
+        return -1;
+    }
+    pthread_mutex_lock(&lock);
+    // A concurrent stop or replacement already owns the lifecycle now. Do not revive its
+    // capture worker or stop the replacement's picture on behalf of this older start.
+    if (!want || gen != started_gen) {
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+    // bc_start does not call stream APIs synchronously; its worker may call stream_stop
+    // after this lock is released. Serialize capture startup with stop and teardown.
     if (bc_start() != 0) {
-        *why = bc_error();
+        stream_stop_locked();
+        pthread_mutex_unlock(&lock);
+        if (why)
+            *why = bc_error();
         return -1;
     }
-    if (stream_start() != 0) {
-        bc_stop();
-        *why = stream_error();
-        return -1;
-    }
+    pthread_mutex_unlock(&lock);
     return 0;
 }
