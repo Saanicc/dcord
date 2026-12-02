@@ -424,7 +424,8 @@ int tls_read(tls_conn *c, void *buf, size_t len)
         int ret = mbedtls_ssl_read(&c->ssl, buf, len);
         if (ret >= 0)
             return ret;
-        if (ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
+        // A close without close_notify is still the end of an HTTP/1.0 reply (as before the BIO).
+        if (ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || ret == MBEDTLS_ERR_SSL_CONN_EOF)
             return 0;
         // TLS 1.3 session tickets arrive as reads; just read again.
         if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||

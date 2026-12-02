@@ -165,8 +165,10 @@ int remote_auth_login(char *out, size_t cap)
             }
             continue;
         }
-        if (r != WS_TEXT)
+        if (r != WS_TEXT) {
+            LOG("remote auth: connection ended (%d)", r); // diagnostics: silent core exit 2026-12-02
             break; // closed or error; pending_login is handled before the server closes
+        }
 
         cJSON *m = cJSON_Parse((const char *)ws.msg);
         const char *op = cJSON_GetStringValue(cJSON_GetObjectItem(m, "op"));

@@ -51,12 +51,12 @@ std::uintptr_t core_dlsym_at(std::uint16_t port, const char *lib, const char *sy
     timeval timeout{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+    // Best effort only: O_NONBLOCK from fcntl does not take on the console (see link_run).
+    // Every call below polls first and passes MSG_DONTWAIT, so a blocking socket still
+    // honours the deadline; loopback connect answers at once.
     const int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0)
-    {
-        close(fd);
-        return 0;
-    }
+    if (flags >= 0)
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     sockaddr_in to{};
 #ifdef __FreeBSD__
     to.sin_len = sizeof to;

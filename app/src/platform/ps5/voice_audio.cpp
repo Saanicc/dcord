@@ -106,11 +106,18 @@ int connect_core_with_key(std::uint16_t port, const std::string &key,
     timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    // Best effort only: O_NONBLOCK from fcntl does not take on the console (see link_run).
+    // Every call below polls first and passes MSG_DONTWAIT, so a blocking socket still
+    // honours the deadline; loopback connect answers at once.
     const int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0)
     {
-        close(fd);
-        return -1;
+        static bool logged = false;
+        if (!logged)
+        {
+            logged = true;
+            sys::log("[HUI] voice link: O_NONBLOCK not set (errno=%d), continuing", errno);
+        }
     }
     sockaddr_in to{};
 #ifdef __FreeBSD__
