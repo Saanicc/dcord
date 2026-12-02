@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -123,11 +124,23 @@ class SettingsScreen
     // The headset dialog: paired and found headsets; connect, disconnect, forget, search.
     bool bt_open_ = false;
     int bt_at_ = 0;
-    std::string bt_connecting_addr_; // request target, independent of row focus while connecting
+    bool bt_has_focus_ = false;
+    std::string bt_focus_addr_;
+    std::string bt_connecting_addr_; // request target accepted by core, independent of row focus
     float bt_connect_deadline_ = 0.0f;
+    std::uint64_t bt_connect_seen_ = 0;
+    std::uint64_t bt_connect_voice_seq_ = 0;
+    bool bt_connect_awaiting_poll_ = false;
     float time_ = 0.0f;
     bool usb_open_ = false;
     int usb_at_ = 0;
+    bool usb_has_focus_ = false;
+    int usb_focus_vid_ = 0;
+    int usb_focus_pid_ = 0;
+
+    int find_bt_focus(const discord::Bluetooth &b, int n) const;
+    int find_usb_focus(const std::vector<discord::UsbAudioDevice> &devices) const;
+    bool bt_pending_awaiting(const discord::Bluetooth &b) const;
 
     bool handle_input(const discord::Snapshot &snapshot, const hui::InputFrame &input,
                       hui::ui::Feedback &feedback, std::vector<discord::Request> &requests,

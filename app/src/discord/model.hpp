@@ -531,6 +531,14 @@ struct Snapshot
     Update update;
     Voice voice;
     Bluetooth bt;
+    struct BtConnectReply
+    {
+        std::uint64_t seq = 0;
+        std::string addr;
+        bool accepted = false;
+        std::uint64_t voice_seq = 0;
+    } bt_connect;
+    std::uint64_t voice_seq = 0;
     bool overlay_relay = false;
     struct RelayPick
     {
