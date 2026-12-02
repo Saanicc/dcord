@@ -18,16 +18,49 @@
 static _Thread_local uint64_t ticks;
 static _Thread_local int socket_id;
 static uint64_t mono_ms(void) { return ticks; }
-static int running(void) { return 0; }
-static void stop_service(void) {}
+static int fake_running_value, fake_running_ready_after, fake_running_calls;
+static int running(void)
+{
+    ++fake_running_calls;
+    if (fake_running_ready_after > 0 && fake_running_calls >= fake_running_ready_after)
+        return 1;
+    return fake_running_value;
+}
+static int stop_calls;
+static void stop_service(void) { ++stop_calls; fake_running_value = 0; }
 static int prefs_get(const char *key) { (void)key; return 1; }
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static int next_fd, paused, resume_first, stalled, create_fail, creates;
 static unsigned char streams[2][64];
 static size_t lengths[2], send_limit;
-static unsigned busy_ms, writable_delay_ms;
+static unsigned busy_ms, writable_delay_ms, sleep_calls, usleep_calls;
 static void *(*reload_job)(void *);
+static char fake_assets_dir[128];
+
+static FILE *fake_fopen(const char *path, const char *mode)
+{
+    const size_t prefix = strlen(APP_ASSETS);
+    if (fake_assets_dir[0] && strncmp(path, APP_ASSETS, prefix) == 0 && path[prefix] == '/') {
+        char mapped[256];
+        if (snprintf(mapped, sizeof mapped, "%s%s", fake_assets_dir, path + prefix) >= (int)sizeof mapped)
+            return NULL;
+        return fopen(mapped, mode);
+    }
+    return fopen(path, mode);
+}
+static unsigned fake_sleep(unsigned sec)
+{
+    ++sleep_calls;
+    ticks += (uint64_t)sec * 1000;
+    return 0;
+}
+static int fake_usleep(useconds_t usec)
+{
+    ++usleep_calls;
+    ticks += (uint64_t)(usec / 1000);
+    return 0;
+}
 
 static int fake_socket(int domain, int type, int protocol)
 {
@@ -104,6 +137,9 @@ static int fake_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(voi
     return 0;
 }
 static int fake_detach(pthread_t t) { (void)t; return 0; }
+#define fopen fake_fopen
+#define sleep fake_sleep
+#define usleep fake_usleep
 #define socket fake_socket
 #define fcntl fake_fcntl
 #define connect fake_connect
@@ -114,6 +150,9 @@ static int fake_detach(pthread_t t) { (void)t; return 0; }
 #define pthread_create fake_create
 #define pthread_detach fake_detach
 #include "../src/overlay_launch.inc"
+#undef fopen
+#undef sleep
+#undef usleep
 #undef pthread_create
 #undef pthread_detach
 #undef close
@@ -180,7 +219,7 @@ int main(void)
     send_limit = 2;
     writable_delay_ms = 2500;
     ticks = 0;
-    send_elf(path_a);
+    assert(send_elf(path_a) == 0);
     assert(ticks == 10000 && lengths[0] == 6);
     assert(!memcmp(streams[0], "AAAAAA", 6));
 
@@ -189,7 +228,7 @@ int main(void)
     lengths[0] = 0;
     writable_delay_ms = 2499;
     ticks = 0;
-    send_elf(path_a);
+    assert(send_elf(path_a) == 1);
     assert(ticks == 9996 && lengths[0] == 8);
     assert(!memcmp(streams[0], "AAAAAAAA", 8));
 
@@ -197,8 +236,73 @@ int main(void)
     writable_delay_ms = 0;
     stalled = 1;
     ticks = 0;
-    send_elf(path_a);
+    assert(send_elf(path_a) == 0);
     assert(ticks == 10000); // Permanently unwritable socket consumes one deadline.
+    stalled = 0;
+
+    // R8-17: launch() returns upload outcome and only stamps launched_at on full upload.
+    char assets_tmpl[] = "/tmp/overlay-launch-assets-XXXXXX";
+    assert(mkdtemp(assets_tmpl));
+    snprintf(fake_assets_dir, sizeof fake_assets_dir, "%s", assets_tmpl);
+    char svc_elf[256], rst_elf[256];
+    assert(snprintf(svc_elf, sizeof svc_elf, "%s/dcord-overlay.elf", fake_assets_dir) < (int)sizeof svc_elf);
+    assert(snprintf(rst_elf, sizeof rst_elf, "%s/dcord-overlay-restart.elf", fake_assets_dir) < (int)sizeof rst_elf);
+    launched_at = 0;
+    ticks = 5000;
+    assert(launch() == 0); // missing asset fails, does not stamp launched_at
+    uint64_t stamped = 99;
+    assert(!launch_state(&stamped) && stamped == 0);
+    FILE *fs = fopen(svc_elf, "wb");
+    assert(fs && fwrite("SERVICE1", 1, 8, fs) == 8 && fclose(fs) == 0);
+    stalled = 1;
+    next_fd = 0; lengths[0] = 0;
+    assert(launch() == 0); // stalled upload fails, does not stamp launched_at
+    assert(!launch_state(&stamped) && stamped == 0);
+    stalled = 0;
+    next_fd = 0; lengths[0] = 0;
+    ticks = 7777;
+    assert(launch() == 1); // complete upload succeeds and stamps launched_at
+    assert(!launch_state(&stamped) && stamped == 7777);
+
+    // R8-19: reload_thread fails fast when restart payload fails, without sleeping 30 s.
+    sleep_calls = usleep_calls = 0;
+    reloading = 1;
+    launched_at = 7777;
+    next_fd = 0; lengths[0] = 0;
+    reload_job(NULL);
+    assert(!launch_state(&stamped) && stamped == 0 && sleep_calls == 0);
+
+    // R8-19: reload_thread fails cleanly when service upload fails after restart.
+    FILE *fr = fopen(rst_elf, "wb");
+    assert(fr && fwrite("RESTART1", 1, 8, fr) == 8 && fclose(fr) == 0);
+    assert(remove(svc_elf) == 0);
+    sleep_calls = usleep_calls = 0;
+    reloading = 1;
+    launched_at = 7777;
+    next_fd = 0; lengths[0] = 0; lengths[1] = 0;
+    reload_job(NULL);
+    assert(!launch_state(&stamped) && stamped == 0 && sleep_calls == 1);
+
+    // R8-19: reload_thread waits for running() confirmation; timeout clears launched_at.
+    fs = fopen(svc_elf, "wb");
+    assert(fs && fwrite("SERVICE1", 1, 8, fs) == 8 && fclose(fs) == 0);
+    fake_running_value = 0; fake_running_ready_after = 0; fake_running_calls = 0;
+    sleep_calls = usleep_calls = 0;
+    reloading = 1;
+    next_fd = 0; lengths[0] = 0; lengths[1] = 0;
+    reload_job(NULL);
+    assert(!launch_state(&stamped) && stamped == 0 && usleep_calls == 100);
+
+    // R8-19: reload_thread preserves launched_at when worker confirms running() within budget.
+    fake_running_value = 0; fake_running_ready_after = 4; fake_running_calls = 0;
+    sleep_calls = usleep_calls = 0;
+    reloading = 1;
+    next_fd = 0; lengths[0] = 0; lengths[1] = 0;
+    ticks = 12000;
+    reload_job(NULL);
+    assert(!launch_state(&stamped) && stamped > 0 && usleep_calls < 100);
+
+    unlink(svc_elf); unlink(rst_elf); rmdir(fake_assets_dir);
     unlink(path_a); unlink(path_b);
     pthread_barrier_destroy(&gate);
     return 0;
