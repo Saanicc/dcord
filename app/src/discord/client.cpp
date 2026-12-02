@@ -480,8 +480,10 @@ struct CoreLauncher
 
         const std::int64_t upload_deadline = std::min(budget_deadline, now_fn() + kCoreUploadTimeoutMs);
         const std::size_t sent = upload_deadline > now_fn() ? upload(elf, upload_deadline) : 0;
-        unconfirmed_candidate = !elf.empty() && sent == elf.size();
-        if (is_fallback && unconfirmed_candidate)
+        const bool complete = !elf.empty() && sent == elf.size();
+        if (complete)
+            unconfirmed_candidate = true;
+        if (is_fallback && complete)
             pending_fallback_path = path;
         if (chosen_path)
             *chosen_path = path;
@@ -1514,7 +1516,8 @@ void Client::poll_state()
         // No usable state yet means startup. A core this app replaced (or is retrying
         // to replace), or the sign-out, going away is also no drop.
         const bool updating = (replaced_core_ || replacing_core_) && monotonic_ms() - replaced_ms_ < 60000;
-        snapshot_.connection = decision.reconnecting && !signing_out_ ? Connection::reconnecting : Connection::starting;
+        snapshot_.connection = decision.reconnecting && !signing_out_ && !updating ? Connection::reconnecting
+                                                                                      : Connection::starting;
         snapshot_.waiting_title = signing_out_ ? "Signing out…" : updating ? "Updating…" : "";
         snapshot_.status_message = signing_out_ ? "Back to the QR code in a moment."
                                    : updating    ? "Starting the new Dcord core."
@@ -1587,7 +1590,9 @@ void Client::poll_state()
     // replacement was accepted, including candidates reporting the same version.
     const bool other_core = failed_candidate ||
                             (!replaced_core_ && !keep_fallback && !mine.empty() && theirs != mine);
-    if (other_core && api_ok && !voice_known_)
+    if (replacing_core_ && monotonic_ms() - replaced_ms_ >= 60000)
+        replacement_abandoned_ = true;
+    if (other_core && !replacement_abandoned_ && api_ok && !voice_known_)
     {
         // Whether a call keeps the old core is not known yet: wait for /api/voice rather than
         // show Home on the old core and pull it away a second later.
@@ -1597,16 +1602,24 @@ void Client::poll_state()
         publish();
         return;
     }
-    if (other_core && (!api_ok || !snapshot_.voice.active()))
+    if (other_core && !replacement_abandoned_ && (!api_ok || !snapshot_.voice.active()))
     {
-        replacing_core_ = true;
-        replaced_ms_ = monotonic_ms();
-        core_connection_.restart(); // keep startup/Updating state and launch on refusal
+        const std::int64_t now = monotonic_ms();
+        if (!replacing_core_)
+        {
+            replacing_core_ = true;
+            replaced_ms_ = now;
+            replacement_retry_ms_ = now;
+            core_connection_.restart(); // enter startup once; retries must not renew fast polling
+        }
         snapshot_.connection = Connection::starting;
         snapshot_.waiting_title = "Updating…";
         snapshot_.status_message = "Starting the new Dcord core.";
         ready_ = false;
         publish();
+        if (now < replacement_retry_ms_)
+            return;
+        replacement_retry_ms_ = now + 2000;
         lock.unlock();
         hui::sys::log("[CLIENT] the running core is %s, this app bundles %s: replacing it",
                       theirs.empty() ? "an older one" : theirs.c_str(), mine.c_str());
@@ -1617,18 +1630,23 @@ void Client::poll_state()
             replaced_core_ = true;
             replacing_core_ = false;
             replaced_version_ = theirs;
-            replaced_ms_ = monotonic_ms();
-            core_connection_.restart();
         }
         else
         {
-            hui::sys::log("[CLIENT] /api/quit answered %d; retrying replacement", quit.status);
+            replacement_abandoned_ = quit.status == 401 || quit.status == 403 || quit.status == 404 ||
+                                     monotonic_ms() - replaced_ms_ >= 60000;
+            hui::sys::log("[CLIENT] /api/quit answered %d", quit.status);
+            if (replacement_abandoned_)
+                lock.lock();
         }
-        return;
+        if (!replacement_abandoned_)
+            return;
+        // A refused or expired replacement falls through to normal API handling.
     }
     replacing_core_ = false;
     if (!api_ok)
     {
+        snapshot_.waiting_title.clear();
         snapshot_.connection = Connection::starting;
         snapshot_.status_message = "This app needs core API " + std::to_string(kApiVersionMin) + "-" +
                                    std::to_string(kApiVersionMax) + ", the running core has " +
@@ -1983,6 +2001,7 @@ bool Client::poll_events()
 {
     const std::string wait = events_next_ < 0 ? "0" : "6"; // under the 8 s socket timeout
     const unsigned account = account_; // a batch asked for by the last account is not this one's
+    const std::int64_t poll_started_ms = monotonic_ms();
     const Reply reply =
         http(port_, "GET", "/api/events?since=" + std::to_string(std::max(0L, events_next_.load())) + "&wait=" + wait);
     if (reply.status != 200)
@@ -1990,15 +2009,19 @@ bool Client::poll_events()
     const json e = json::parse(reply.body, nullptr, false);
     if (e.is_discarded())
         return true;
-    if (account != account_) // the account was reset while this poll waited
-        return true;
     const std::int64_t mono_ms = monotonic_ms();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (account != account_) // the account was reset while this poll waited or parsed
+        return true;
+    // A buffered reply read after suspension cannot arm the next backlog batch.
+    const bool continuous = banner_freshness_.begin_poll(mono_ms) &&
+                            mono_ms - poll_started_ms < BannerFreshness::kFreshMs;
+    if (mono_ms - poll_started_ms >= BannerFreshness::kFreshMs)
+        banner_freshness_.have_poll = false;
     const long next = clamp_num<long>(num(e, "next", 0.0), 0);
     if (events_next_ < 0) // first contact: start from now, history comes from /api/messages
     {
         events_next_ = next;
-        std::lock_guard<std::mutex> lock(mutex_);
-        banner_freshness_.begin_poll(mono_ms);
         return true;
     }
     // Events were missed (the app sat suspended in a game past the core's ring), or a new
@@ -2006,8 +2029,6 @@ bool Client::poll_events()
     if (flag(e, "gap", false) || next < events_next_)
     {
         events_next_ = next;
-        std::lock_guard<std::mutex> lock(mutex_);
-        banner_freshness_.begin_poll(mono_ms);
         hui::sys::log("[CLIENT] events missed: reloading the chats");
         snapshot_.messages.clear();
         snapshot_.history_start.clear();
@@ -2023,17 +2044,13 @@ bool Client::poll_events()
         return true;
     }
     events_next_ = next;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (account != account_)
-        return true;
-    const bool continuous = banner_freshness_.begin_poll(mono_ms);
     if (!e.contains("events") || e["events"].empty())
         return true;
     // Record the newest receive per channel before emitting any notices. A resume
     // batch updates ordering/history but cannot turn queued backlog into live banners.
     std::unordered_map<std::string, const json *> newest_receives;
     for (const json &ev : e["events"])
-        if (text(ev, "t") == "MESSAGE_CREATE" &&
+        if (text(ev, "t") == "MESSAGE_CREATE" && num(ev, "notify", 0.0) > 0 &&
             banner_freshness_.receive(text(ev, "channel_id"), text(ev, "id"), mono_ms))
             newest_receives[text(ev, "channel_id")] = &ev;
     for (const json &ev : e["events"])
