@@ -14,6 +14,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <pthread.h>
 
@@ -27,6 +28,49 @@ namespace discord
 // The core API versions this app understands (ROADMAP.md, "Core API version").
 inline constexpr int kApiVersionMin = 5;
 inline constexpr int kApiVersionMax = 5;
+
+// Banner age uses only app receive time. Snowflakes order messages within a
+// channel; their Discord timestamps never estimate the app's clock.
+struct BannerFreshness
+{
+    static constexpr std::int64_t kFreshMs = 15000;
+    bool have_poll = false;
+    std::int64_t last_poll_ms = 0;
+    struct Receive
+    {
+        std::string id;
+        std::int64_t mono_ms = 0;
+    };
+    std::unordered_map<std::string, Receive> newest;
+
+    void reset() { *this = BannerFreshness{}; }
+
+    bool begin_poll(std::int64_t mono_ms)
+    {
+        const bool continuous = have_poll && mono_ms >= last_poll_ms && mono_ms - last_poll_ms < kFreshMs;
+        have_poll = true;
+        last_poll_ms = mono_ms;
+        return continuous;
+    }
+
+    bool receive(const std::string &channel, const std::string &id, std::int64_t mono_ms)
+    {
+        auto &last = newest[channel];
+        if (id.size() > last.id.size() || (id.size() == last.id.size() && id > last.id))
+        {
+            last = {id, mono_ms};
+            return true;
+        }
+        return false;
+    }
+
+    bool is_fresh(const std::string &channel, const std::string &id, std::int64_t mono_ms) const
+    {
+        const auto it = newest.find(channel);
+        return it != newest.end() && !id.empty() && it->second.id == id &&
+               mono_ms >= it->second.mono_ms && mono_ms - it->second.mono_ms < kFreshMs;
+    }
+};
 
 // A Discord image fetched through the core, decoded to RGBA (w 0: it failed).
 struct Image
@@ -79,6 +123,8 @@ class Client
     void run_images();
     void run_events();
     void publish(); // marks the snapshot changed (lock held by caller)
+    std::int64_t monotonic_ms() const;
+    const std::string &expected_version() const;
 
     const int port_;
     pthread_t thread_{};
@@ -110,9 +156,11 @@ class Client
     std::int64_t last_mentions_ms_ = 0;
     std::int64_t last_voice_ms_ = 0; // a voice command zeroes it: the state comes back at once
     std::uint64_t notice_seq_ = 0; // Notice::seq, under mutex_
-    // Smallest message age seen: the console clock's offset from Discord's (a PS5 off PSN can
-    // drift by tens of seconds). Freshness is judged against it, not the raw clock.
-    std::int64_t clock_skew_ms_ = INT64_MAX;
+    std::uint64_t voice_seq_ = 0;  // Snapshot::voice_seq, under mutex_
+    std::uint64_t bt_connect_seq_ = 0; // Snapshot::bt_connect.seq, under mutex_
+    BannerFreshness banner_freshness_; // guarded by mutex_
+    std::int64_t (*steady_clock_)() = nullptr; // test hook; null uses steady_ms()
+    std::string bundled_version_override_;     // test hook; empty uses bundled_version()
     std::atomic<bool> quit_{false}; // a quit request went through: the app closes
     std::string browser_error_; // client thread only; retained across state polls
     CoreConnection core_connection_; // startup handoff and established-core failures (client thread)
@@ -120,7 +168,8 @@ class Client
     bool signing_out_ = false; // signed out: "Signing out..." until the next core is at the QR
     std::string start_error_;     // why /api/update/start was refused (client thread)
     bool update_checked_ = false; // the launch-time check was queued (once)
-    bool replaced_core_ = false; // an older running core was told to quit (once per launch)
+    bool replaced_core_ = false; // an older running core accepted quit (once per launch)
+    bool replacing_core_ = false; // core replacement quit retries in progress (client thread)
     std::string replaced_version_; // the version it reported (client thread)
     std::int64_t replaced_ms_ = 0;
     bool voice_known_ = false;   // /api/voice answered once: "not in a call" is the core's word

@@ -205,7 +205,7 @@ $(HOST_BUILD)/%.o: %.c
 
 test: $(HOST_BUILD)/bt-radio-test $(HOST_BUILD)/bt-storage-test $(HOST_BUILD)/aacp-decoder-test $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUILD)/app-mic-owner-test $(HOST_BUILD)/mic-owner-test $(HOST_BUILD)/relay-mic-test $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/overlay-account-test $(HOST_BUILD)/controller-holds-test \
 		$(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/gif-frames-test \
-		$(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/bt-bounds-test $(HOST_BUILD)/crash-hook-test $(HOST_BUILD)/release-test $(HOST_BUILD)/usb-headset-rescue-test \
+		$(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/bt-bounds-test $(HOST_BUILD)/crash-hook-test $(HOST_BUILD)/release-test $(HOST_BUILD)/usb-headset-rescue-test $(HOST_BUILD)/client-core-launch-test $(HOST_BUILD)/app-overlay-prompt-test \
 		$(HOST_BUILD)/uac-review-test $(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test \
 		$(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/usb-headset-driver-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test $(HOST_BUILD)/ds5-usb-test \
 		$(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test \
@@ -255,12 +255,14 @@ test: $(HOST_BUILD)/bt-radio-test $(HOST_BUILD)/bt-storage-test $(HOST_BUILD)/aa
 	./$(HOST_BUILD)/browser-storage-test
 	./$(HOST_BUILD)/client-read-state-test
 	./$(HOST_BUILD)/client-core-connection-test
+	./$(HOST_BUILD)/client-core-launch-test
 	./$(HOST_BUILD)/client-num-test
 	./$(HOST_BUILD)/client-session-test
 	./$(HOST_BUILD)/ime-reset-test
 	./$(HOST_BUILD)/gif-frames-test
 	./$(HOST_BUILD)/audio-settings-test
 	./$(HOST_BUILD)/call-audio-test
+	./$(HOST_BUILD)/app-overlay-prompt-test
 	./$(HOST_BUILD)/chat-actions-test
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-test)
 
@@ -479,6 +481,12 @@ $(HOST_BUILD)/client-core-connection-test: tests/client_core_connection.cpp app/
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) -std=c++17 -Wall -Wextra -Werror -Iapp/src -o $@ $< $(HOST_LDFLAGS)
 
+$(HOST_BUILD)/client-core-launch-test: tests/client_core_launch.cpp app/src/discord/client.cpp app/src/discord/client.hpp app/src/discord/model.hpp app/src/discord/core_connection.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -pthread -ffunction-sections -fdata-sections \
+		-Wno-unknown-pragmas -Wno-missing-field-initializers \
+		-Iapp/src -isystem .deps/src -Wl,--gc-sections -o $@ $<
+
 $(HOST_BUILD)/client-num-test: tests/client_num.cpp app/src/discord/client.cpp app/src/discord/client.hpp app/src/discord/model.hpp app/src/discord/read_state.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -pthread -ffunction-sections -fdata-sections \
@@ -508,6 +516,11 @@ $(HOST_BUILD)/audio-settings-test: tests/audio_settings.cpp src/settings_help.h 
 		-Iapp/src -Wl,--gc-sections -o $@ $< $(AUDIO_SETTINGS_TEST_SUPPORT)
 
 $(HOST_BUILD)/call-audio-test: tests/call_audio.cpp app/src/screens/voice.cpp app/src/screens/voice.hpp app/src/discord/audio_devices.hpp app/src/discord/model.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -ffunction-sections -fdata-sections \
+		-Iapp/src -Wl,--gc-sections -o $@ $<
+
+$(HOST_BUILD)/app-overlay-prompt-test: tests/app_overlay_prompt.cpp app/src/screens/app.cpp app/src/screens/update.cpp app/src/screens/update.hpp app/src/discord/model.hpp app/src/discord/request.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -ffunction-sections -fdata-sections \
 		-Iapp/src -Wl,--gc-sections -o $@ $<

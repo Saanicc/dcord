@@ -3,7 +3,9 @@
 // Fake only loopback/file boundaries; production poll_state and start_core run unchanged.
 #include <algorithm>
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -18,12 +20,13 @@ constexpr int kFakeSocket = 100000;
 std::string fixture_version, fixture_core, state_body, wire_reply;
 std::vector<std::string> http_requests;
 bool elf_socket, fail_upload, refuse_http;
-int fallback_files, bundled_files, http_status = 200;
+int fallback_files, legacy_fallback_files, bundled_files, http_status = 200, quit_status = 200;
 const char *test_file_path(const char *path)
 {
     if (!strcmp(path, "/app0/version.txt")) return fixture_version.c_str();
     if (!strcmp(path, "/app0/assets/dcord.prev.elf")) { ++fallback_files; return fixture_core.c_str(); }
     if (!strcmp(path, "/app0/assets/dcord.elf")) { ++bundled_files; return fixture_core.c_str(); }
+    if (!strcmp(path, "/app0/assets/ps5-discord.prev.elf")) { ++legacy_fallback_files; return fixture_core.c_str(); }
     return path;
 }
 int fake_socket(int, int, int) { return kFakeSocket; }
@@ -36,11 +39,39 @@ int fake_connect(int fd, const sockaddr *to, socklen_t)
     return 0;
 }
 int fake_setsockopt(int, int, int, const void *, socklen_t) { return 0; }
+int fake_fcntl(int fd, int cmd, ...)
+{
+    return fd == kFakeSocket ? 0 : ::fcntl(fd, cmd, 0);
+}
+int fake_poll(pollfd *fds, nfds_t nfds, int timeout)
+{
+    if (nfds == 1 && fds[0].fd == kFakeSocket)
+    {
+        fds[0].revents = POLLOUT;
+        return 1;
+    }
+    return ::poll(fds, nfds, timeout);
+}
+int fake_getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen)
+{
+    if (fd == kFakeSocket && optname == SO_ERROR && optval && optlen &&
+        *optlen >= static_cast<socklen_t>(sizeof(int)))
+    {
+        *static_cast<int *>(optval) = 0;
+        return 0;
+    }
+    return ::getsockopt(fd, level, optname, optval, optlen);
+}
 ssize_t fake_send(int fd, const void *data, size_t size, int)
 {
     assert(fd == kFakeSocket);
     if (elf_socket && fail_upload) { errno = EIO; return -1; }
-    if (!elf_socket) http_requests.emplace_back(static_cast<const char *>(data), size);
+    if (!elf_socket)
+    {
+        http_requests.emplace_back(static_cast<const char *>(data), size);
+        if (http_requests.back().find("POST /api/quit ") == 0)
+            wire_reply = "HTTP/1.0 " + std::to_string(quit_status) + " Fixture\r\n\r\n{}";
+    }
     return static_cast<ssize_t>(size);
 }
 ssize_t fake_recv(int fd, void *data, size_t size, int)
@@ -56,6 +87,9 @@ int fake_close(int fd) { return fd == kFakeSocket ? 0 : ::close(fd); }
 #define socket fake_socket
 #define connect fake_connect
 #define setsockopt fake_setsockopt
+#define fcntl fake_fcntl
+#define poll fake_poll
+#define getsockopt fake_getsockopt
 #define send fake_send
 #define recv fake_recv
 #define close fake_close
@@ -64,6 +98,9 @@ int fake_close(int fd) { return fd == kFakeSocket ? 0 : ::close(fd); }
 #undef socket
 #undef connect
 #undef setsockopt
+#undef fcntl
+#undef poll
+#undef getsockopt
 #undef send
 #undef recv
 #undef close
@@ -139,15 +176,12 @@ static void fallback_cases()
     fixture_core = core_path;
     using namespace discord;
     auto reset = [&] {
-        g_fallback = false;
-        g_fallback_sent = false;
-        g_fallback_version.clear();
-        sends = 3; // three bundled starts failed
-        g_last_start = {};
+        g_core_launcher.reset();
+        g_core_launcher.sends = 3; // three bundled starts failed
         fail_upload = refuse_http = false;
         http_requests.clear();
-        fallback_files = bundled_files = 0;
-        http_status = 200;
+        fallback_files = legacy_fallback_files = bundled_files = 0;
+        http_status = quit_status = 200;
         state_body = R"({"api_version":5,"version":"alpha.2","state":"ready"})";
     };
     auto quits = [&] {
@@ -158,24 +192,24 @@ static void fallback_cases()
     };
     reset();
     start_core();
-    assert(g_fallback_sent && !g_fallback); // upload alone is not confirmation
+    assert(!g_core_launcher.pending_fallback_path.empty() && g_core_launcher.confirmed_fallback_path.empty()); // upload alone is not confirmation
     {
         Client client;
         http_status = 500;
         ClientTestAccess::poll(client);
-        assert(!g_fallback && g_fallback_sent && quits() == 0);
+        assert(g_core_launcher.confirmed_fallback_path.empty() && !g_core_launcher.pending_fallback_path.empty() && quits() == 0);
         http_status = 200;
         ClientTestAccess::poll(client); // usable fallback needs no voice probe before Home
-        assert(g_fallback && !ClientTestAccess::replaced(client));
+        assert(!g_core_launcher.confirmed_fallback_path.empty() && !ClientTestAccess::replaced(client));
         assert(quits() == 0 && ClientTestAccess::connection(client) == Connection::ready);
-        assert(sends == 0);
+        assert(g_core_launcher.sends == 0);
         // A later refusal must launch the fallback again despite the reset send count.
         refuse_http = true;
         for (int i = 0; i < 3; ++i) {
-            g_last_start = {};
+            g_core_launcher.has_last_start = false;
             ClientTestAccess::poll(client);
         }
-        assert(fallback_files == 2 && g_fallback_sent);
+        assert(fallback_files == 2 && !g_core_launcher.pending_fallback_path.empty());
         refuse_http = false;
         ClientTestAccess::poll(client);
         assert(quits() == 0 && ClientTestAccess::connection(client) == Connection::ready);
@@ -184,15 +218,15 @@ static void fallback_cases()
         state_body = R"({"api_version":4,"version":"alpha.2","state":"ready"})";
         ClientTestAccess::poll(client);
         assert(quits() == 1 && ClientTestAccess::connection(client) != Connection::ready);
-        assert(!g_fallback); // same version string cannot retain an incompatible fallback
+        assert(g_core_launcher.confirmed_fallback_path.empty()); // same version string cannot retain an incompatible fallback
         assert(ClientTestAccess::replaced(client));
         // Replacement must try the bundled core on the very next refusal.
         const int previous_fallback_files = fallback_files;
         const int previous_bundled_files = bundled_files;
         refuse_http = true;
-        g_last_start = {}; // bypass the upload throttle without waiting
+        g_core_launcher.has_last_start = false; // bypass the upload throttle without waiting
         ClientTestAccess::poll(client);
-        assert(sends == 1 && !g_fallback_sent);
+        assert(g_core_launcher.sends == 1 && g_core_launcher.pending_fallback_path.empty());
         assert(fallback_files == previous_fallback_files);
         assert(bundled_files == previous_bundled_files + 1);
     }
@@ -201,14 +235,58 @@ static void fallback_cases()
         fail_upload = failed_send;
         if (failed_send) start_core(); // full-send requirement
         else {
-            g_fallback = true;
-            g_fallback_version = "different-version";
+            g_core_launcher.confirmed_fallback_path = "/app0/assets/dcord.prev.elf";
+            g_core_launcher.confirmed_fallback_version = "different-version";
         }
-        assert(!g_fallback_sent);
+        assert(g_core_launcher.pending_fallback_path.empty());
         Client client;
         ClientTestAccess::idle_voice(client);
         ClientTestAccess::poll(client);
         assert(quits() == 1 && ClientTestAccess::replaced(client));
+    }
+    // Live client path: accepted replacement, refused port, three unanswered
+    // bundled starts, then an incompatible fallback that owns the port. Retirement
+    // must retry independently of replaced_core_, including the same version string.
+    reset();
+    {
+        Client client;
+        ClientTestAccess::idle_voice(client);
+        state_body = R"({"api_version":4,"version":"alpha.2","state":"ready"})";
+        ClientTestAccess::poll(client);
+        assert(quits() == 1 && ClientTestAccess::replaced(client));
+        for (int i = 0; i < 4; ++i)
+        {
+            refuse_http = true;
+            g_core_launcher.has_last_start = false;
+            ClientTestAccess::poll(client); // real refusal decision invokes start_core
+        }
+        assert(fallback_files == 1 && bundled_files == 3);
+        assert(g_core_launcher.pending_fallback_path == "/app0/assets/dcord.prev.elf");
+        refuse_http = false;
+        const int launches = fallback_files + bundled_files + legacy_fallback_files;
+        quit_status = 503; // state succeeds; retirement quit fails
+        ClientTestAccess::poll(client);
+        assert(quits() == 2 && ClientTestAccess::connection(client) == Connection::starting);
+        quit_status = 202;
+        ClientTestAccess::poll(client);
+        assert(quits() == 3 && ClientTestAccess::replaced(client));
+        ClientTestAccess::poll(client); // accepted quit still winding down: no second quit/upload
+        assert(quits() == 3);
+        assert(fallback_files + bundled_files + legacy_fallback_files == launches);
+        for (int i = 0; i < 4; ++i)
+        {
+            refuse_http = true;
+            g_core_launcher.has_last_start = false;
+            ClientTestAccess::poll(client);
+        }
+        assert(legacy_fallback_files == 1);
+        assert(g_core_launcher.pending_fallback_path == "/app0/assets/ps5-discord.prev.elf");
+        refuse_http = false;
+        state_body = R"({"api_version":5,"version":"legacy-compatible","state":"ready"})";
+        ClientTestAccess::poll(client);
+        assert(ClientTestAccess::connection(client) == Connection::ready && quits() == 3);
+        assert(g_core_launcher.confirmed_fallback_path == "/app0/assets/ps5-discord.prev.elf");
+        quit_status = 200;
     }
     // A bundled response to a successful fallback attempt must not retain fallback status.
     reset();
@@ -217,7 +295,7 @@ static void fallback_cases()
     {
         Client client;
         ClientTestAccess::poll(client);
-        assert(!g_fallback && quits() == 0);
+        assert(g_core_launcher.confirmed_fallback_path.empty() && quits() == 0);
     }
     unlink(version_path);
     unlink(core_path);

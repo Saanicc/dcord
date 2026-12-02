@@ -3,12 +3,32 @@
 // order, the manifest, the FIDO signature, the release zip, the swap and its undo, the
 // restore, and the whole of it on the update thread against a fake GitHub.
 #include <unistd.h>
+#include <stdio.h>
+#include <sys/statvfs.h>
 static ssize_t update_test_write(int fd, const void *data, size_t size);
 static int update_test_unlink(const char *path);
+static int update_test_link(const char *from, const char *to);
+static int update_test_fsync(int fd);
+static int update_test_fflush(FILE *f);
+static int update_test_fclose(FILE *f);
+static int update_test_rename(const char *from, const char *to);
+static int update_test_statvfs(const char *path, struct statvfs *fs);
+#define link update_test_link
+#define fsync update_test_fsync
+#define fflush update_test_fflush
+#define fclose update_test_fclose
+#define rename update_test_rename
+#define statvfs(path, fs) update_test_statvfs(path, fs)
 #define write update_test_write
 #define unlink update_test_unlink
 #define http_get_url fake_get_url // GitHub, served from memory (flow())
 #include "../src/update.c"
+#undef link
+#undef fsync
+#undef fflush
+#undef fclose
+#undef rename
+#undef statvfs
 #undef write
 #undef unlink
 #include "../src/update_verify.c"
@@ -18,6 +38,87 @@ static int update_test_unlink(const char *path);
 #include <mbedtls/ecdsa.h>
 
 #include "tls.h"
+
+// Faults are one-shot, so undo can complete after the failing operation.
+static int durability_fault, watch_atomic, watch_added, race_fault, force_copy;
+static int update_test_link(const char *from, const char *to)
+{
+    if (force_copy) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    return link(from, to);
+}
+static int fd_matches(int fd, const char *suffix)
+{
+    char path[600];
+    struct stat a, b;
+    snprintf(path, sizeof path, "%s%s", work, suffix);
+    return fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+static int update_test_fsync(int fd)
+{
+    if ((durability_fault == 1 && fd_matches(fd, "/added")) ||
+        (durability_fault == 2 && fd_matches(fd, "")) ||
+        (durability_fault == 3 && fd_matches(fd, "/previous"))) {
+        durability_fault = 0;
+        errno = EIO;
+        return -1;
+    }
+    return fsync(fd);
+}
+static int update_test_fflush(FILE *f)
+{
+    if (durability_fault == 4 && fd_matches(fileno(f), "/added")) {
+        durability_fault = 0;
+        errno = ENOSPC;
+        return EOF;
+    }
+    return fflush(f);
+}
+static int update_test_fclose(FILE *f)
+{
+    int fail = durability_fault == 5 && fd_matches(fileno(f), "/added");
+    int r = fclose(f);
+    if (fail) {
+        durability_fault = 0;
+        errno = EIO;
+        return EOF;
+    }
+    return r;
+}
+static int update_test_rename(const char *from, const char *to)
+{
+    if (watch_added && strstr(from, "/staged/sce_module")) {
+        char path[300], name[256];
+        snprintf(path, sizeof path, "%s/added", work);
+        assert(read_line(path, name, sizeof name) == 0 && !strcmp(name, "sce_module"));
+    }
+    int r = rename(from, to);
+    if (watch_atomic) {
+        char boot[300], version[300];
+        snprintf(boot, sizeof boot, "%s/eboot.bin", app_dir);
+        snprintf(version, sizeof version, "%s/version.txt", app_dir);
+        assert(exists(boot) && exists(version));
+    }
+    return r;
+}
+static int update_test_statvfs(const char *path, struct statvfs *fs)
+{
+    int r = statvfs(path, fs);
+    // Emulate another request/check during the deliberately unlocked probe.
+    pthread_mutex_lock(&lock);
+    switch (race_fault) {
+    case 1: u.state = "ready"; break;
+    case 2: ++u.manifest.size; break;
+    case 3: u.manifest.sha256[0] ^= 1; break;
+    case 4: u.zip_url[0] = 'X'; break;
+    case 5: u.manifest.asset[0] = 'X'; break;
+    default: break;
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
 
 static int cleanup_unlink_fault;
 static int update_test_unlink(const char *path)
@@ -398,6 +499,102 @@ static void swaps(void)
 }
 
 // The journal's pieces a power cut leaves: a restore's zip marked, an empty swap finished.
+static void wave3_durability(void)
+{
+    char path[400];
+    // Failed log creation must abort before any untracked entry is installed.
+    folders("0.4.0", "0.5.0", 1);
+    snprintf(path, sizeof path, "%s/added", work);
+    assert(mkdir(path, 0777) == 0);
+    assert(swap_in(0) != 0 && !app_has("sce_module", NULL));
+    assert(app_has("eboot.bin", "old boot"));
+    for (int fault = 1; fault <= 5; ++fault) {
+        folders("0.4.0", "0.5.0", 1);
+        durability_fault = fault;
+        assert(swap_in(0) != 0 && durability_fault == 0);
+        assert(app_has("eboot.bin", "old boot") && app_has("version.txt", "0.4.0"));
+        assert(app_has("assets/font", "old font") && !app_has("sce_module", NULL));
+        // Failed attempt remains retryable; durable added log is safe to replay.
+        assert(swap_in(0) == 0 && restore() == 0);
+        assert(!app_has("sce_module", NULL));
+    }
+    folders("0.4.0", "0.5.0", 1);
+    watch_added = watch_atomic = 1;
+    assert(swap_in(0) == 0);
+    watch_added = 0;
+    assert(restore() == 0);
+    assert(app_has("eboot.bin", "old boot") && app_has("version.txt", "0.4.0"));
+    // Retry after a cut before restore's destination directory sync: backup remains.
+    assert(restore() == 0);
+    watch_atomic = 0;
+    assert(app_has("eboot.bin", "old boot"));
+    // Filesystems without hard links still preserve installed file paths.
+    folders("0.4.0", "0.5.0", 0);
+    force_copy = watch_atomic = 1;
+    assert(swap_in(0) == 0 && restore() == 0);
+    force_copy = watch_atomic = 0;
+    assert(app_has("eboot.bin", "old boot"));
+}
+
+static void wave3_bad_mirror(void)
+{
+    char dir[300], path[400];
+    folders("0.4.0", "0.5.0", 0);
+    snprintf(dir, sizeof dir, "%s/legacy", tmp);
+    assert(mkdir(dir, 0777) == 0);
+    snprintf(legacy_bad_file, sizeof legacy_bad_file, "%s/legacy/update-bad", tmp);
+    mark_bad("0.5.0");
+    const char *entry = "ab00000000000000000000000000000000000000000000000000000000000000 0.5.0";
+    assert(has(bad_file, entry) && has(legacy_bad_file, entry));
+    mark_bad("0.5.0"); // replay after interrupted rollback
+    assert(has(legacy_bad_file, entry));
+    // A missing rollback snapshot must not be manufactured by mark_bad.
+    snprintf(path, sizeof path, "%s/missing", tmp);
+    snprintf(legacy_bad_file, sizeof legacy_bad_file, "%s/missing/update-bad", tmp);
+    mark_bad("0.5.0");
+    assert(!exists(path));
+    legacy_bad_file[0] = 0;
+    remove_tree(dir);
+    unlink(bad_file);
+}
+
+static void wave3_start_race(void)
+{
+    char why[96];
+    assert(mkdir(app_dir, 0777) == 0 || errno == EEXIST);
+    for (int fault = 0; fault <= 5; ++fault) {
+        memset(&u.manifest, 0, sizeof u.manifest);
+        u.manifest.size = 1;
+        strcpy(u.manifest.version, "0.5.0");
+        strcpy(u.zip_url, "https://github.com/r/app.zip");
+        u.state = "available";
+        u.want_start = 0;
+        race_fault = fault;
+        assert(update_start(why, sizeof why) == (fault ? -1 : 0));
+        assert(u.want_start == !fault);
+    }
+    race_fault = 0;
+    for (int state = 0; state < 2; ++state) {
+        u.state = state ? "ready" : "none";
+        u.want_start = 0;
+        assert(update_start(why, sizeof why) == -1 && !u.want_start);
+    }
+    // A valid failed download remains retryable; stale/empty offers do not.
+    u.state = "failed";
+    u.manifest.size = 1;
+    assert(update_start(why, sizeof why) == 0 && u.want_start);
+    u.want_start = 0;
+    u.state = "failed";
+    u.manifest.size = 0;
+    assert(update_start(why, sizeof why) == -1 && !u.want_start);
+    u.state = "available";
+    u.manifest.size = UINT64_MAX;
+    assert(update_start(why, sizeof why) == -1 && !u.want_start);
+    memset(&u.manifest, 0, sizeof u.manifest);
+    u.zip_url[0] = 0;
+    u.state = "none";
+}
+
 static void journals(void)
 {
     folders("0.4.0", "0.5.0", 0);
@@ -824,6 +1021,9 @@ int main(void)
     registration_title();
     zips();
     swaps();
+    wave3_durability();
+    wave3_bad_mirror();
+    wave3_start_race();
     journals();
     copy_failures();
     restore_failure();

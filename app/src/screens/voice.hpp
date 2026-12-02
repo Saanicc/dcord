@@ -9,6 +9,11 @@
 #include "discord/request.hpp"
 #include "screens/draw.hpp"
 
+namespace discord
+{
+struct AudioDeviceChoice;
+}
+
 namespace screens
 {
 
@@ -48,7 +53,17 @@ class VoiceRoom
     bool relay_prompt_ = false, relay_input_ = false, relay_wait_ = false, relay_pending_ = false;
     std::uint64_t relay_seen_ = 0, relay_reply_ = 0;
     float relay_notice_ = 0.0f;
+    struct AudioFocus
+    {
+        int choice = -1;
+        int vid = 0;
+        int pid = 0;
+        std::string bt_name;
+    };
+    int find_audio_focus(const std::vector<discord::AudioDeviceChoice> &devices) const;
+    void set_audio_focus(const discord::AudioDeviceChoice &device);
     int audio_row_ = 0, audio_at_ = 0;
+    AudioFocus audio_focus_;
 };
 
 // The incoming call over whatever is on screen: the caller, Cross to answer, Circle to decline.
