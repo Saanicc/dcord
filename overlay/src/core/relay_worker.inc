@@ -122,7 +122,7 @@ struct RelayWorker {
     bool connect_socket(const sockaddr* address,socklen_t size,std::uint64_t deadline){
         auto control=fn<int(*)(int,int,...)>(RelayFcntl);
         const int flags=control(fd,F_GETFL,0);
-        if(flags<0||control(fd,F_SETFL,flags|O_NONBLOCK))return false;
+        if(flags>=0)(void)control(fd,F_SETFL,flags|O_NONBLOCK);
         const int rc=fn<int(*)(int,const sockaddr*,socklen_t)>(RelayConnect)(fd,address,size);
         if(rc==0)return !stop.load()&&now_ms()<deadline;
         if(error()!=EINPROGRESS&&error()!=EINTR)return false;
@@ -156,7 +156,8 @@ struct RelayWorker {
         auto* port=reinterpret_cast<unsigned char*>(&address.sin_port);port[0]=9046>>8;port[1]=9046&255;
         auto* ip=reinterpret_cast<unsigned char*>(&address.sin_addr);ip[0]=127;ip[3]=1;
         if(!connect_socket(reinterpret_cast<sockaddr*>(&address),sizeof address,deadline))return false;
-        std::memcpy(tx,key,sizeof key);tx_len=sizeof key;
+        tx[0]='@';tx[1]=VOICE_RELAY_VERSION;
+        std::memcpy(tx+2,key,sizeof key);tx_len=sizeof key+2;
         char ack[2]{};unsigned have=0;
         while(!stop.load()&&now_ms()<deadline&&(have<2||tx_len)){
             if(!flush())return false;
@@ -214,6 +215,7 @@ struct RelayWorker {
     }
     static void* entry(void* context){static_cast<RelayWorker*>(context)->run();return nullptr;}
     void start(){
+        if(started)return; // A timed-out worker still owns this static context.
         for(unsigned i=AudioOutInit;i<FunctionCount;i++)if(!request.functions[i]){
             note("RELAY thread skipped missing %s",symbols[i]);return;}
         int rc=fn<int(*)(pthread_t*,const pthread_attr_t*,void*(*)(void*),void*)>(RelayThreadCreate)(&thread,nullptr,entry,this);

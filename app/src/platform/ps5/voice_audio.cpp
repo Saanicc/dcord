@@ -174,7 +174,7 @@ int connect_core_with_key(std::uint16_t port, const std::string &key,
     const int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     // The key first (src/core_key.h), bounded by the same monotonic deadline.
-    const std::string hello = "@" + key; // Opt in to framed C/P/M/A/L on existing 9042.
+    const std::string hello = std::string("@") + char(VOICE_RELAY_VERSION) + key; // Opt in to framed C/P/M/A/L on existing 9042.
     std::size_t sent = 0;
     while (sent < hello.size())
     {

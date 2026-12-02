@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include "voice.h"
 #include "json_num.h"
 
@@ -364,7 +365,12 @@ static void console_drain(int wait)
     console_draining = 0;
 }
 
-static void release_try(void) { console_drain(0); }
+static void release_try(void)
+{
+    pthread_mutex_lock(&lock);
+    console_notify_locked();
+    pthread_mutex_unlock(&lock);
+}
 
 // Independent of Discord connectivity/sign-in. Poll IPC never runs on engine_main.
 static void *console_main(void *unused)
@@ -381,7 +387,7 @@ static void *console_main(void *unused)
         }
         unsigned seen = console_wake;
         pthread_mutex_unlock(&lock);
-        release_try();
+        console_drain(0);
         pthread_mutex_lock(&lock);
         int stopping = console_stopping;
         pthread_mutex_unlock(&lock);
@@ -1449,6 +1455,7 @@ void voice_test_join_timeout(void)
     join_timeout_locked();
     pthread_mutex_unlock(&lock);
 }
+void voice_mute_test_drain(void) { console_drain(0); }
 void voice_mute_test_finish(void) { finish(NULL, V_ERROR, "test transport ended", 0); }
 #endif
 
