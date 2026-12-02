@@ -117,6 +117,18 @@ void usb_owner_tests(void)
     assert(ds5_usb_owner_try(&owner, directory, "controller", owner_log, NULL) == 0);
     assert(recoveries == 4);
     assert(ds5_usb_owner_release(&owner, 1) == 0);
+    // Long whitespace/numeric records cannot drive unbounded scanf work.
+    const char *prefixes[] = {" ", "controller "};
+    for (int i = 0; i < 2; i++) {
+        f = fopen(marker, "w");
+        assert(f && fputs(prefixes[i], f) >= 0);
+        for (int k = 0; k < 65536; k++) assert(fputc(i ? '9' : ' ', f) != EOF);
+        assert(fclose(f) == 0);
+        alarm(2);
+        assert(ds5_usb_owner_try(&owner, directory, "controller", owner_log, NULL) == 0);
+        alarm(0);
+        assert(ds5_usb_owner_release(&owner, 1) == 0);
+    }
     assert(unlink(lock) == 0 && rmdir(directory) == 0);
     test_directory = NULL;
     puts("USB ownership: cross-process exclusion, crash recovery, live marker and verified handback passed");

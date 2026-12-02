@@ -75,6 +75,7 @@ static void forget_token_files(void)
     pthread_mutex_lock(&name_lock);
     snprintf(name, sizeof name, "%s", token_name);
     pthread_mutex_unlock(&name_lock);
+    data_token_forget_legacy(DATA_DIR, "/data/ps5-discord", name);
     snprintf(path, sizeof path, "%s/%s", DATA_DIR, name);
     remove(path);
     snprintf(path, sizeof path, "/data/ps5-discord/%s", name);
@@ -202,7 +203,7 @@ static void use_user(int32_t user)
     if (f)
         fclose(f);
     else if (user >= 0) // the legacy sign-in is for a real user, not "nobody on screen"
-        rename(DATA_DIR "/token", path);
+        data_token_migrate(DATA_DIR, token_name);
     prefs_load(DATA_DIR, user);
     notify_set_owner(user);
     LOG("console user %08x: their Discord account", (unsigned)user);

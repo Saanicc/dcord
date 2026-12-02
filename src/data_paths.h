@@ -22,3 +22,7 @@ int data_cleanup(const char *current, const char *legacy_probe,
 // TV mute crash marker. action: -1 probe, 1 create durably, 0 remove after unmute.
 // Returns 1 when present, 0 when absent, -1 on error. Uses full paths on PS5.
 int data_tv_muted(const char *directory, int action);
+
+// Bind the pre-per-user token and its rollback copy to the first migrating user.
+int data_token_migrate(const char *current, const char *name);
+void data_token_forget_legacy(const char *current, const char *rollback, const char *name);

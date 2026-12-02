@@ -5,14 +5,43 @@
 #define vau_routes web_routes
 #define usb_headset_devices web_usb_devices
 #define ga_tv_app_ready web_ga_tv_app_ready
+#define hs_power web_hs_power
 #include "../src/web.c"
 #undef http_request
 #undef vau_routes
 #undef usb_headset_devices
 #undef ga_tv_app_ready
+#undef hs_power
 
 #include <assert.h>
 #include <sys/stat.h>
+
+static int power_calls, power_on;
+int web_hs_power(int on)
+{
+    power_calls++;
+    power_on = on;
+    return 0;
+}
+
+static void bluetooth_power(void)
+{
+    const char *invalid[] = {"", "{}", "null", "{\"on\":null}", "{\"on\":0}", "{\"on\":\"true\"}", "{\"on\":[]}"};
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; i++) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        api_bt(sv[0], "/api/bt/power", invalid[i]);
+        close(sv[0]); close(sv[1]);
+        assert(power_calls == 0);
+    }
+    for (int on = 0; on < 2; on++) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        api_bt(sv[0], "/api/bt/power", on ? "{\"on\":true}" : "{\"on\":false}");
+        close(sv[0]); close(sv[1]);
+        assert(power_calls == on + 1 && power_on == on);
+    }
+}
 
 static atomic_int audio_ready_calls;
 void web_ga_tv_app_ready(void)
@@ -714,6 +743,7 @@ static void quit_drain_and_signout(const char *key)
 
 int main(void)
 {
+    bluetooth_power();
     decline_call();
     effective_owner_json();
     usb_prefs_api();

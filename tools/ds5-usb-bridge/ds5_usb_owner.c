@@ -6,6 +6,8 @@
 #include <limits.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -45,13 +47,29 @@ int ds5_usb_owner_try(ds5_usb_owner *owner, const char *directory, const char *n
         return busy ? 1 : -1;
     }
     int recover = 0;
-    FILE *f = fopen(owner->marker, "r");
-    if (f) {
+    int marker_fd = open(owner->marker, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (marker_fd >= 0) {
         char previous[64];
         long pid = 0;
-        long long timestamp;
-        int valid = fscanf(f, "%63s %ld %lld", previous, &pid, &timestamp) == 3;
-        fclose(f);
+        char record[256], pid_text[32], timestamp[32], extra;
+        ssize_t n = read(marker_fd, record, sizeof record - 1);
+        close(marker_fd);
+        if (n < 0) {
+            close(fd);
+            return -1;
+        }
+        record[n] = 0;
+        int valid = n < (ssize_t)sizeof record - 1 && !memchr(record, 0, (size_t)n) &&
+                    sscanf(record, "%63s %31s %31s %c", previous, pid_text, timestamp, &extra) == 3;
+        if (valid) {
+            char *end;
+            errno = 0;
+            pid = strtol(pid_text, &end, 10);
+            valid = !errno && end != pid_text && !*end;
+            errno = 0;
+            (void)strtoll(timestamp, &end, 10);
+            valid = valid && !errno && end != timestamp && !*end;
+        }
         // Conservative on PID reuse or a live process that lost its lock unexpectedly.
         if (valid && pid > 0 && pid <= INT_MAX && (kill((pid_t)pid, 0) == 0 || errno != ESRCH)) {
             close(fd);
