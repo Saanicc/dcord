@@ -3,6 +3,9 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <sys/stat.h>
+#include <vector>
 #include <dirent.h>
 #include <unistd.h>
 
@@ -97,18 +100,29 @@ bool FileBondStore::loadKey(const BdAddr& local, const BdAddr& peer, BondKey& ou
 
 bool FileBondStore::saveKey(const BdAddr& local, const BondKey& key)
 {
-    std::FILE* f = std::fopen(keyPath(local, key.peer).c_str(), "wb");
-    std::uint8_t blob[23];
-
+    const std::string path = keyPath(local, key.peer);
+    const std::string pattern = path + ".XXXXXX";
+    std::vector<char> temporary(pattern.begin(), pattern.end());
+    temporary.push_back(0);
+    const int fd = mkstemp(temporary.data()); // unique, same directory, mode 0600
+    if (fd < 0) return false;
+    std::FILE* f = fdopen(fd, "wb");
     if (f == nullptr)
     {
+        close(fd);
+        unlink(temporary.data());
         return false;
     }
+    std::uint8_t blob[23];
     std::memcpy(blob, key.peer.data(), 6);
     std::memcpy(blob + 6, key.key.data(), 16);
     blob[22] = key.type;
-    const bool ok = std::fwrite(blob, 1, 23, f) == 23;
-    return std::fclose(f) == 0 && ok;
+    bool ok = fchmod(fd, 0600) == 0 && std::fwrite(blob, 1, 23, f) == 23 &&
+              std::fflush(f) == 0 && fsync(fd) == 0;
+    if (std::fclose(f) != 0) ok = false;
+    if (ok) ok = std::rename(temporary.data(), path.c_str()) == 0;
+    if (!ok) unlink(temporary.data());
+    return ok;
 }
 
 void FileBondStore::removeKey(const BdAddr& local, const BdAddr& peer)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Standalone synthetic Go Live pill. No commands, feeds, core, or session state.
 #include "live_pill.hpp"
+#include <atomic>
 #include <ctime>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -30,6 +31,52 @@ char image_path[160]{},time_text[16]{},count_text[16]{},probe_key[64]{},status[1
 float time_width=0,count_width=0;
 lab::Shape rendered_shape{},wanted_shape{};
 
+// Bounded background I/O queues (worker thread only via pump_io; UI callbacks never touch disk).
+struct LabRasterReq {
+    std::uint64_t gen=0,ver=0;
+    lab::Shape shape{};
+};
+struct LabRasterRes {
+    std::uint64_t gen=0,ver=0;
+    bool ok=false;
+    char path[160]{};
+    lab::Shape shape{};
+};
+struct LabSaveReq {
+    std::uint64_t gen=0,revision=0;
+    float values[lab::Count]{};
+};
+struct LabSaveRes {
+    std::uint64_t gen=0,revision=0;
+    bool ok=false;
+};
+std::atomic<int> lab_raster_state{0}; // 0 idle, 1 queued, 2 done
+LabRasterReq lab_raster_req{},lab_raster_want{};
+LabRasterRes lab_raster_res{};
+std::uint64_t lab_raster_gen=0;
+bool lab_raster_pending=false,lab_raster_in_flight=false;
+lab::Shape lab_queued_shape{};
+
+std::atomic<int> lab_save_state{0}; // 0 idle, 1 queued, 2 done
+LabSaveReq lab_save_req{},lab_save_want{};
+LabSaveRes lab_save_res{};
+std::uint64_t lab_save_gen=0,edit_revision=0;
+bool lab_save_pending=false,lab_save_in_flight=false;
+
+constexpr int kLabRetireSlots=8;
+std::atomic<int> lab_retire_state[kLabRetireSlots]{}; // 0 empty, 1 queued
+char lab_retire_paths[kLabRetireSlots][160]{};
+void queue_retire(const char* p){
+    if(!p||!p[0])return;
+    for(int i=0;i<kLabRetireSlots;i++){
+        if(lab_retire_state[i].load(std::memory_order_acquire)==0){
+            std::snprintf(lab_retire_paths[i],sizeof lab_retire_paths[i],"%s",p);
+            lab_retire_state[i].store(1,std::memory_order_release);
+            return;
+        }
+    }
+}
+
 std::uint64_t lab_now(){
 #ifdef PILL_LAB_NOW_MS
     return PILL_LAB_NOW_MS();
@@ -56,11 +103,15 @@ void load(){
     char p[200];if(!path(p,sizeof p,"pill-lab.txt"))return;
     FILE* f=std::fopen(p,"r");if(f){lab::load(f);std::fclose(f);}
 }
-bool save(){
+bool save_io(const LabSaveReq& req){
     char temp[200],dest[200];
     if(!directory()||!path(temp,sizeof temp,"pill-lab.txt.tmp")||!path(dest,sizeof dest,"pill-lab.txt"))return false;
     FILE* f=std::fopen(temp,"w");if(!f)return false;
-    bool ok=lab::write_values(f);if(std::fflush(f)!=0)ok=false;
+    bool ok=true;
+    for(int i=0;ok&&i<lab::Count;i++)
+        if(std::fprintf(f,"%s=%.1f\n",lab::parameters[i].name,double(req.values[i]))<0)ok=false;
+    if(std::ferror(f))ok=false;
+    if(std::fflush(f)!=0)ok=false;
     if(std::fclose(f)!=0)ok=false;
     if(ok)ok=std::rename(temp,dest)==0;
     if(!ok){std::remove(temp);return false;}
@@ -68,7 +119,7 @@ bool save(){
     static char line[8192];std::size_t at=0;
     for(int i=0;i<lab::Count;i++){
         const auto& p=lab::parameters[i];
-        int n=std::snprintf(line+at,sizeof line-at,"%s%s=%.1f",i?" ":"",p.name,double(p.value));
+        int n=std::snprintf(line+at,sizeof line-at,"%s%s=%.1f",i?" ":"",p.name,double(req.values[i]));
         if(n<0||std::size_t(n)>=sizeof line-at)return false;
         at+=std::size_t(n);
     }
@@ -77,9 +128,18 @@ bool save(){
     return true;
 }
 void save_now(){
-    const bool ok=save();dirty=!ok;
-    save_retry_at=ok?0:lab_now()+1000; // Save failures never block a pending raster update.
-    std::snprintf(status,sizeof status,"%s",ok?"Saved pill-lab.txt":"Save failed: check lab directory; R2 retries");
+    dirty=true;
+    lab_save_want.gen=++lab_save_gen;
+    lab_save_want.revision=edit_revision;
+    for(int i=0;i<lab::Count;i++)lab_save_want.values[i]=lab::parameters[i].value;
+    lab_save_pending=true;
+    lab_save_in_flight=true;
+    save_retry_at=0;
+    if(lab_save_state.load(std::memory_order_acquire)==0){
+        lab_save_req=lab_save_want;
+        lab_save_pending=false;
+        lab_save_state.store(1,std::memory_order_release);
+    }
 }
 void visible_editor(Builder& b){
     void* parts[]={editor,selection,title,range_label,hint,status_label,rows[0],rows[1],rows[2],rows[3],rows[4]};
@@ -146,22 +206,79 @@ void measure(Builder& b){
     if(tw>0)time_width=lab::snap(tw+.5f);
     if(cw>0)count_width=lab::snap(cw+.5f);
 }
-bool raster_image(Builder& b,const lab::Shape& shape){
+bool raster_image_io(const LabRasterReq& req,char (&next)[160]){
+    next[0]=0;
     if(!directory())return false;
-    char leaf[64],next[160];
+    char leaf[64],temp[176];
+    std::snprintf(leaf,sizeof leaf,"pill_%llu.png",(unsigned long long)req.ver);
+    if(!path(next,sizeof next,leaf))return false;
+    const int tn=std::snprintf(temp,sizeof temp,"%s.tmp",next);
+    if(tn<0||std::size_t(tn)>=sizeof temp)return false;
+    FILE* f=std::fopen(temp,"wb");if(!f)return false;
+    bool ok=lab::png(f,req.shape);
+    if(std::fflush(f)!=0)ok=false;
+    if(std::fclose(f)!=0)ok=false;
+    if(ok)ok=std::rename(temp,next)==0;
+    if(!ok){std::remove(temp);next[0]=0;return false;}
+    return true;
+}
+void queue_raster(const lab::Shape& shape){
+    if(lab_raster_in_flight&&lab::same(shape,lab_queued_shape))return;
     // Time seed avoids reusing an old path after a new payload instance starts.
     if(!version)version=lab_now()*1000;
-    std::snprintf(leaf,sizeof leaf,"pill_%llu.png",(unsigned long long)++version);
-    if(!path(next,sizeof next,leaf))return false;
-    FILE* f=std::fopen(next,"wb");if(!f)return false;
-    bool ok=lab::png(f,shape);if(std::fclose(f)!=0)ok=false;
-    if(ok)ok=b.set_image(background,next);
-    if(!ok){std::remove(next);return false;}
-    if(image_path[0])std::remove(image_path);
-    std::snprintf(image_path,sizeof image_path,"%s",next);
-    rendered_shape=shape;have_shape=true;return true;
+    lab_queued_shape=shape;lab_raster_in_flight=true;
+    lab_raster_want=LabRasterReq{++lab_raster_gen,++version,shape};
+    lab_raster_pending=true;
+    if(lab_raster_state.load(std::memory_order_acquire)==0){
+        lab_raster_req=lab_raster_want;
+        lab_raster_pending=false;
+        lab_raster_state.store(1,std::memory_order_release);
+    }
+}
+bool poll_lab_io(Builder& b){
+    bool changed=false;
+    if(lab_raster_state.load(std::memory_order_acquire)==2){
+        const LabRasterRes res=lab_raster_res;
+        lab_raster_state.store(0,std::memory_order_release);
+        if(res.gen==lab_raster_gen){
+            lab_raster_in_flight=false;
+            if(res.ok&&b.set_image(background,res.path)){
+                if(image_path[0]&&std::strcmp(image_path,res.path))queue_retire(image_path);
+                std::snprintf(image_path,sizeof image_path,"%s",res.path);
+                rendered_shape=res.shape;have_shape=true;
+            }else{
+                if(res.path[0])queue_retire(res.path);
+                std::snprintf(status,sizeof status,"PNG failed: check lab directory / image support");
+            }
+            changed=true;
+        }else if(res.path[0])queue_retire(res.path);
+    }
+    if(lab_raster_pending&&lab_raster_state.load(std::memory_order_acquire)==0){
+        lab_raster_req=lab_raster_want;
+        lab_raster_pending=false;
+        lab_raster_state.store(1,std::memory_order_release);
+    }
+    if(lab_save_state.load(std::memory_order_acquire)==2){
+        const LabSaveRes res=lab_save_res;
+        lab_save_state.store(0,std::memory_order_release);
+        if(res.gen==lab_save_gen){
+            lab_save_in_flight=false;
+            dirty=!res.ok||res.revision!=edit_revision;
+            save_retry_at=res.ok?0:lab_now()+1000; // Save failures never block a pending raster update.
+            std::snprintf(status,sizeof status,"%s",res.ok?(dirty?"Editing; autosave after input settles":"Saved pill-lab.txt"):
+                "Save failed: check lab directory; R2 retries");
+            changed=true;
+        }
+    }
+    if(lab_save_pending&&lab_save_state.load(std::memory_order_acquire)==0){
+        lab_save_req=lab_save_want;
+        lab_save_pending=false;
+        lab_save_state.store(1,std::memory_order_release);
+    }
+    return changed;
 }
 void render(Builder& b,bool force=false){
+    (void)poll_lab_io(b);
     format_time();prepare_probes(b);
     const auto layout=lab::layout(time_width,count_width);
     const auto shape=lab::shape(layout.background.w,layout.divider_x,layout.corner);const auto now=lab_now();
@@ -169,7 +286,7 @@ void render(Builder& b,bool force=false){
     if((!have_shape||!lab::same(shape,rendered_shape))&&(force||(now-last_change>=150&&now-shape_since>=150))&&
        (force||!last_raster_attempt||now-last_raster_attempt>=150)){
         last_raster_attempt=now;
-        if(!raster_image(b,shape))std::snprintf(status,sizeof status,"PNG failed: check lab directory / image support");
+        queue_raster(shape);
     }
     // Keep the last valid image while repeats settle; native content updates immediately.
     b.set_rect(background,layout.background);
@@ -193,7 +310,7 @@ void change(int direction,int multiplier,bool cycle=false){
     if(id==lab::Preset){const int which=int(lab::bounded(p,next));if(which!=int(p.value))lab::preset(which);}
     else lab::set(id,next);
     if(id==lab::LongTime)started=lab_now();
-    dirty=true;last_change=lab_now();save_retry_at=0;std::snprintf(status,sizeof status,"Editing; autosave after input settles");
+    ++edit_revision;dirty=true;last_change=lab_now();save_retry_at=0;std::snprintf(status,sizeof status,"Editing; autosave after input settles");
 }
 } // namespace
 
@@ -207,6 +324,11 @@ void reset(){
     started=last_change=last_raster_attempt=shape_since=save_retry_at=version=0;last_second=~0u;
     image_path[0]=time_text[0]=count_text[0]=probe_key[0]=0;time_width=count_width=0;
     std::snprintf(status,sizeof status,"Ready");rendered_shape={};wanted_shape={};
+    lab_raster_state.store(0,std::memory_order_relaxed);lab_raster_req={};lab_raster_want={};lab_raster_res={};
+    lab_raster_gen=0;lab_raster_pending=false;lab_raster_in_flight=false;lab_queued_shape={};
+    lab_save_state.store(0,std::memory_order_relaxed);lab_save_req={};lab_save_want={};lab_save_res={};
+    lab_save_gen=edit_revision=0;lab_save_pending=false;lab_save_in_flight=false;
+    for(int i=0;i<kLabRetireSlots;i++){lab_retire_state[i].store(0,std::memory_order_relaxed);lab_retire_paths[i][0]=0;}
 }
 bool build(Builder& b){
     reset();load();started=last_change=lab_now();dirty=true;
@@ -244,7 +366,7 @@ void on_pad(std::uint32_t down,float,float,Builder& b){
     const bool repeat=(down&kPadRepeat)!=0;
     if(down&kCircle){captured=false;b.set_capture(false);render_editor(b);return;}
     if((down&kSquare)&&!repeat){editor_visible=!editor_visible;visible_editor(b);}
-    if((down&kTriangle)&&!repeat){lab::preset((1+int(lab::get(lab::Preset)))%3);started=lab_now();dirty=true;last_change=lab_now();save_retry_at=0;}
+    if((down&kTriangle)&&!repeat){lab::preset((1+int(lab::get(lab::Preset)))%3);started=lab_now();++edit_revision;dirty=true;last_change=lab_now();save_retry_at=0;}
     if(down&kUp)selected=(selected+lab::Count-1)%lab::Count;
     if(down&kDown)selected=(selected+1)%lab::Count;
     if(down&kLeft)change(-1,1);
@@ -259,9 +381,37 @@ void on_tick(std::uint64_t,Builder& b){
     const auto now=lab_now();
     const unsigned second=unsigned((now>=started?now-started:0)/1000);bool refresh=second!=last_second;
     last_second=second;
+    if(poll_lab_io(b))refresh=true;
     if(probe_wait>0){measure(b);if(!probe_wait)refresh=true;}
-    if(dirty&&now-last_change>=150&&now>=save_retry_at){save_now();refresh=true;}
+    if(dirty&&!lab_save_in_flight&&now-last_change>=150&&now>=save_retry_at){save_now();refresh=true;}
     // Shape changes caused by font measurement or measured timer digits also settle here.
     if(refresh||(shape_pending&&now-last_change>=150&&now-shape_since>=150&&now-last_raster_attempt>=150))render(b);
+}
+bool pump_io(){
+    bool worked=false;
+    if(lab_raster_state.load(std::memory_order_acquire)==1){
+        lab_raster_res.gen=lab_raster_req.gen;
+        lab_raster_res.ver=lab_raster_req.ver;
+        lab_raster_res.shape=lab_raster_req.shape;
+        lab_raster_res.ok=raster_image_io(lab_raster_req,lab_raster_res.path);
+        lab_raster_state.store(2,std::memory_order_release);
+        worked=true;
+    }
+    if(lab_save_state.load(std::memory_order_acquire)==1){
+        lab_save_res.gen=lab_save_req.gen;
+        lab_save_res.revision=lab_save_req.revision;
+        lab_save_res.ok=save_io(lab_save_req);
+        lab_save_state.store(2,std::memory_order_release);
+        worked=true;
+    }
+    for(int i=0;i<kLabRetireSlots;i++){
+        if(lab_retire_state[i].load(std::memory_order_acquire)==1){
+            if(lab_retire_paths[i][0])std::remove(lab_retire_paths[i]);
+            lab_retire_paths[i][0]=0;
+            lab_retire_state[i].store(0,std::memory_order_release);
+            worked=true;
+        }
+    }
+    return worked;
 }
 }} // namespace oui::app

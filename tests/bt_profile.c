@@ -5,6 +5,8 @@
 
 int main(void)
 {
+    assert(!bt_profile_reset_after_disconnect(1));
+    assert(bt_profile_reset_after_disconnect(0));
     for (int out = 0; out < 2; out++)
         for (int in = 0; in < 2; in++)
             for (int airpods = 0; airpods < 2; airpods++)

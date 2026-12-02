@@ -10,6 +10,7 @@
 namespace
 {
 std::vector<std::string> g_drawn_hints;
+std::vector<std::string> g_drawn_texts;
 int g_focus_outlines = 0;
 } // namespace
 
@@ -17,8 +18,9 @@ namespace hui::gfx
 {
 void DrawList::rounded_rect(const Rect &, float, Color) {}
 void DrawList::shadow(const Rect &, float, float, Color) {}
-float DrawList::text(const Font &, std::uint32_t, std::string_view, float, float, float, Color, Align, float)
+float DrawList::text(const Font &, std::uint32_t, std::string_view text, float, float, float, Color, Align, float)
 {
+    g_drawn_texts.emplace_back(text);
     return 0.0f;
 }
 } // namespace hui::gfx
@@ -48,8 +50,14 @@ struct SettingsTestAccess
     {
         screen.draw_bt(s, list, t);
     }
+    static void draw_usb(const SettingsScreen &screen, const discord::Snapshot &s, DrawList &list)
+    {
+        screen.draw_usb(s, list);
+    }
     static bool bt_open(const SettingsScreen &screen) { return screen.bt_open_; }
     static int bt_at(const SettingsScreen &screen) { return screen.bt_at_; }
+    static bool usb_open(const SettingsScreen &screen) { return screen.usb_open_; }
+    static const std::string &bt_connecting_addr(const SettingsScreen &screen) { return screen.bt_connecting_addr_; }
 };
 } // namespace screens
 
@@ -266,7 +274,8 @@ int main()
         cross();
         assert(requests.empty() && has_cue(hui::audio::Cue::modal_close));
 
-        // R10-1: draw_bt after forgetting the last of two headsets before the next update().
+        // R10-1 + R10-14: draw_bt and update_bt track Bluetooth focus by address;
+        // shrinking/reordering must never OOB or silently retarget Confirm/Forget.
         {
             hui::gfx::Font dummy_font;
             fonts.regular.font = fonts.semibold.font = fonts.display.font = &dummy_font;
@@ -285,15 +294,43 @@ int main()
             step(Direction::down);  // focus second headset (bt_at_ == 1)
             assert(screens::SettingsTestAccess::bt_at(screen) == 1);
 
-            // Shrink device list to 1 before update() runs, then redraw: must not OOB-read devices[1].
+            // Reorder list [Second, First]: focus follows Second to index 0; Forget/Connect target Second.
+            std::swap(snapshot.bt.devices[0], snapshot.bt.devices[1]);
+            step(Direction::none, hui::action_bit(Action::north));
+            assert(requests.size() == 1 && requests[0].kind == discord::Request::Kind::bt &&
+                   requests[0].content == "forget" && requests[0].user_id == "aa:bb:cc:dd:ee:02");
+            assert(screens::SettingsTestAccess::bt_at(screen) == 0);
+            std::swap(snapshot.bt.devices[0], snapshot.bt.devices[1]);
+            step(); // focus follows Second back to index 1
+            assert(screens::SettingsTestAccess::bt_at(screen) == 1);
+
+            // Shrink device list to 1 before update() runs (Second disappears):
+            // must not OOB-read devices[1], must not highlight First, and must not offer Connect/Forget.
             snapshot.bt.devices.pop_back();
             hui::gfx::DrawList list;
+            g_focus_outlines = 0;
+            g_drawn_texts.clear();
+            screens::SettingsTestAccess::draw_bt(screen, snapshot, list, 0.0f);
+            assert(g_focus_outlines == 0);
+            assert(std::find(g_drawn_hints.begin(), g_drawn_hints.end(), "Connect") == g_drawn_hints.end());
+            assert(std::find(g_drawn_hints.begin(), g_drawn_hints.end(), "Forget") == g_drawn_hints.end());
+
+            // Confirm and Forget do nothing across multiple frames until user navigates.
+            cross();
+            assert(requests.empty());
+            cross();
+            assert(requests.empty());
+            step(Direction::none, hui::action_bit(Action::north));
+            assert(requests.empty());
+
+            // Navigating adopts First; Forget hint returns for paired First and hides when unpaired.
+            step(Direction::down);
+            assert(screens::SettingsTestAccess::bt_at(screen) == 0);
             g_focus_outlines = 0;
             screens::SettingsTestAccess::draw_bt(screen, snapshot, list, 0.0f);
             assert(g_focus_outlines == 1);
             assert(std::find(g_drawn_hints.begin(), g_drawn_hints.end(), "Forget") != g_drawn_hints.end());
 
-            // Unpaired remaining device: no Forget hint, still clamped safely.
             snapshot.bt.devices[0].paired = false;
             g_focus_outlines = 0;
             screens::SettingsTestAccess::draw_bt(screen, snapshot, list, 0.0f);
@@ -306,6 +343,118 @@ int main()
             screens::SettingsTestAccess::draw_bt(screen, snapshot, list, 0.0f);
             assert(g_focus_outlines == 0);
             assert(std::find(g_drawn_hints.begin(), g_drawn_hints.end(), "Forget") == g_drawn_hints.end());
+
+            // R10-9: keep Disconnect-before-Connect; show pending/connecting only after core accepts
+            // Connect (no invented grace timer).
+            snapshot.bt.devices = {{"aa:bb:cc:dd:ee:01", "First", true}, {"aa:bb:cc:dd:ee:02", "Second", true}};
+            snapshot.bt.state = "connected";
+            snapshot.bt.addr = "aa:bb:cc:dd:ee:01";
+            snapshot.bt.name = "First";
+            snapshot.voice_seq = 5;
+            step(Direction::down); // First (0) -> Second (1)
+            assert(screens::SettingsTestAccess::bt_at(screen) == 1);
+            cross();               // switching while First is connected must be refused
+            assert(requests.empty() && has_cue(hui::audio::Cue::error));
+            assert(screens::SettingsTestAccess::bt_connecting_addr(screen).empty());
+
+            // Disconnect First, now idle: pressing Connect emits request ONLY, no pending yet.
+            snapshot.bt.state = "idle";
+            snapshot.bt.addr.clear();
+            snapshot.bt.name.clear();
+            cross();
+            assert(requests.size() == 1 && requests[0].content == "connect" &&
+                   requests[0].user_id == "aa:bb:cc:dd:ee:02");
+            assert(screens::SettingsTestAccess::bt_connecting_addr(screen).empty());
+            g_drawn_texts.clear();
+            screens::SettingsTestAccess::draw_bt(screen, snapshot, list, 0.0f);
+            assert(std::find(g_drawn_texts.begin(), g_drawn_texts.end(), "Connecting…") == g_drawn_texts.end());
+
+            // Rejected Connect reply: still no pending indicator even if core enters connecting for another peer.
+            snapshot.bt_connect = {1, "aa:bb:cc:dd:ee:02", false, snapshot.voice_seq};
+            snapshot.bt.state = "connecting";
+            step();
+            assert(screens::SettingsTestAccess::bt_connecting_addr(screen).empty());
+            snapshot.bt.state = "idle";
+
+            // Accepted Connect reply before next /api/voice poll (stale idle snapshot): shows pending for Second.
+            snapshot.bt_connect = {2, "aa:bb:cc:dd:ee:02", true, snapshot.voice_seq};
+            step();
+            assert(screens::SettingsTestAccess::bt_connecting_addr(screen) == "aa:bb:cc:dd:ee:02");
+            g_drawn_texts.clear();
+            screens::SettingsTestAccess::draw_bt(screen, snapshot, list, 0.0f);
+            assert(std::find(g_drawn_texts.begin(), g_drawn_texts.end(), "Connecting…") != g_drawn_texts.end());
+            cross(); // busy while accepted connect is pending
+            assert(requests.empty() && has_cue(hui::audio::Cue::error));
+
+            // Fresh post-accept /api/voice poll reports connecting: indicator stays.
+            snapshot.voice_seq = 6;
+            snapshot.bt.state = "connecting";
+            step();
+            assert(screens::SettingsTestAccess::bt_connecting_addr(screen) == "aa:bb:cc:dd:ee:02");
+
+            // Next /api/voice poll reports idle: indicator clears IMMEDIATELY (no grace timer, dt == 0).
+            snapshot.voice_seq = 7;
+            snapshot.bt.state = "idle";
+            step();
+            assert(screens::SettingsTestAccess::bt_connecting_addr(screen).empty());
+
+            // Accepted Connect followed immediately by post-accept idle poll: clears immediately too.
+            snapshot.bt_connect = {3, "aa:bb:cc:dd:ee:02", true, snapshot.voice_seq};
+            step();
+            assert(screens::SettingsTestAccess::bt_connecting_addr(screen) == "aa:bb:cc:dd:ee:02");
+            snapshot.voice_seq = 8;
+            snapshot.bt.state = "idle";
+            step();
+            assert(screens::SettingsTestAccess::bt_connecting_addr(screen).empty());
+
+            // R10-7: Settings USB picker tracks focus by (vid, pid); removing focused device
+            // blocks Confirm until navigation.
+            back(); // close BT dialog
+            snapshot.prefs.usb_headset = 2; // Manual
+            snapshot.prefs.usb_headset_vid = 0;
+            snapshot.prefs.usb_headset_pid = 0;
+            snapshot.voice.usb_devices = {{0x1111, 0x2222, "USB A", true, true, false, false, ""},
+                                          {0x3333, 0x4444, "USB B", true, true, false, false, ""}};
+            screen.open();
+            step(Direction::down);  // Voice
+            step(Direction::down);  // Headsets
+            step(Direction::right); // USB headset
+            step(Direction::down);  // USB headset device
+            cross();                // open USB picker (focuses USB A)
+            assert(screens::SettingsTestAccess::usb_open(screen));
+            step(Direction::down);  // focus USB B (0x3333:0x4444)
+
+            // Remove USB A above USB B: focus follows USB B to index 0.
+            snapshot.voice.usb_devices.erase(snapshot.voice.usb_devices.begin());
+            cross();
+            assert(requests.size() == 2 && requests[0].content == "usb_headset_vid" && requests[0].value == 0x3333);
+            assert(requests[1].content == "usb_headset_pid" && requests[1].value == 0x4444);
+            assert(!screens::SettingsTestAccess::usb_open(screen));
+
+            // Reopen with [USB A, USB B], focus USB B, then unplug USB B: Confirm ignored until navigation.
+            snapshot.voice.usb_devices = {{0x1111, 0x2222, "USB A", true, true, false, false, ""},
+                                          {0x3333, 0x4444, "USB B", true, true, false, false, ""}};
+            cross();
+            assert(screens::SettingsTestAccess::usb_open(screen));
+            step(Direction::down); // focus USB B
+            snapshot.voice.usb_devices.pop_back(); // USB B disappears
+            g_focus_outlines = 0;
+            screens::SettingsTestAccess::draw_usb(screen, snapshot, list);
+            assert(g_focus_outlines == 0);
+            assert(std::find(g_drawn_hints.begin(), g_drawn_hints.end(), "Use") == g_drawn_hints.end());
+            cross();
+            assert(requests.empty() && screens::SettingsTestAccess::usb_open(screen));
+            cross();
+            assert(requests.empty() && screens::SettingsTestAccess::usb_open(screen));
+            step(Direction::down); // navigate to USB A
+            g_focus_outlines = 0;
+            screens::SettingsTestAccess::draw_usb(screen, snapshot, list);
+            assert(g_focus_outlines == 1);
+            assert(std::find(g_drawn_hints.begin(), g_drawn_hints.end(), "Use") != g_drawn_hints.end());
+            cross();
+            assert(requests.size() == 2 && requests[0].value == 0x1111 && requests[1].value == 0x2222);
+            assert(!screens::SettingsTestAccess::usb_open(screen));
+
             fonts.regular.font = fonts.semibold.font = fonts.display.font = nullptr;
         }
     }

@@ -209,10 +209,32 @@ enum mode { H_NORMAL, H_BAD_TOKEN_FIRST, H_RECOVER, H_PAUSE_120HZ, H_DIES, H_ERR
 static enum mode mode;
 static _Atomic int key_partly_sent, finish_key;
 static unsigned command_writes;
+static pthread_mutex_t stop_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t stop_cv = PTHREAD_COND_INITIALIZER;
+static int gate_stop, stop_entered, release_stop;
+
+// Bound both sides of the STOP gate with one deadline per wait.
+static void wait_stop_flag(const int *flag)
+{
+    struct timespec deadline;
+    assert(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
+    deadline.tv_sec += 5;
+    while (!*flag)
+        assert(pthread_cond_timedwait(&stop_cv, &stop_mu, &deadline) == 0);
+}
 
 // Linked only by the backend test object; this is the production session writer's send().
 ssize_t capture_test_send(int fd, const void *buf, size_t n, int flags)
 {
+    if (n == CAP_HEADER_BYTES && ((const uint8_t *)buf)[0] == CAP_STOP) {
+        pthread_mutex_lock(&stop_mu);
+        if (gate_stop) {
+            stop_entered = 1;
+            pthread_cond_broadcast(&stop_cv);
+            wait_stop_flag(&release_stop);
+        }
+        pthread_mutex_unlock(&stop_mu);
+    }
     if (mode == H_COMMAND_STALL) { errno = EAGAIN; return -1; }
     if (mode == H_SHORT_COMMANDS) {
         unsigned attempt = command_writes++;
@@ -887,6 +909,13 @@ int main(void)
     assert(bc_start() == 0);
     WAIT(!strcmp(bc_state(), "error"), 6000);
     assert(!strcmp(bc_error(), "The picture stopped."));
+    // R1-4: a saved error snapshot survives a writer clearing shared status.
+    {
+        const char *saved_error = bc_error();
+        bc_forget_error();
+        assert(!strcmp(saved_error, "The picture stopped."));
+        assert(!strcmp(bc_error(), ""));
+    }
     check_stopped_clean();
     cases++;
 
@@ -954,14 +983,52 @@ int main(void)
     }
     cases++;
 
-    // A helper that ignores the stop: the core closes on it after its timeout and is not stuck.
+    // R7-3: a helper that ignores the stop times out with the existing helper-stall error
+    // instead of silent cancellation, and the core closes on it without hanging.
     reset(H_DEAF);
     assert(bc_start() == 0);
     WAIT(!strcmp(bc_state(), "live"), 5000);
     bc_stop();
     WAIT(hs.stops == 1, 2000);
-    WAIT(!strcmp(bc_state(), "off"), 6000);
+    WAIT(!strcmp(bc_state(), "error"), 6000);
+    assert(!strcmp(bc_error(), "The capture helper stopped responding."));
+    WAIT(hs.saw_eof && stops_of_stream == 1 && alerts == 1, 2000);
+    assert(!strcmp(alert_text, "Go Live stopped: The capture helper stopped responding."));
     check_stopped_clean();
+    cases++;
+
+    // R7-3/R7-7: hold the worker at its committed STOP, before it can time out.
+    // A restart must be rejected, never accepted then cancelled by that timeout.
+    reset(H_DEAF);
+    pthread_mutex_lock(&stop_mu);
+    gate_stop = 1; stop_entered = release_stop = 0;
+    pthread_mutex_unlock(&stop_mu);
+    assert(bc_start() == 0);
+    WAIT(!strcmp(bc_state(), "live"), 5000);
+    bc_stop();
+    pthread_mutex_lock(&stop_mu);
+    wait_stop_flag(&stop_entered);
+    assert(bc_start() == -1);
+    assert(!strcmp(bc_error(), "Go Live is stopping, try again."));
+    assert(launches == 1 && stops_of_stream == 0 && alerts == 0);
+    release_stop = 1;
+    pthread_cond_broadcast(&stop_cv);
+    pthread_mutex_unlock(&stop_mu);
+    WAIT(hs.saw_eof && stops_of_stream == 1 && alerts == 1, 6000);
+    assert(!strcmp(bc_state(), "error"));
+    assert(!strcmp(bc_error(), "The capture helper stopped responding."));
+    check_stopped_clean();
+    pthread_mutex_lock(&stop_mu);
+    gate_stop = 0;
+    pthread_mutex_unlock(&stop_mu);
+    // Once old teardown finishes, a fresh start works and has no inherited failure.
+    reset(H_NORMAL);
+    WAIT(bc_start() == 0, 2000);
+    WAIT(!strcmp(bc_state(), "live"), 5000);
+    assert(launches == 1 && stops_of_stream == 0 && alerts == 0);
+    bc_stop();
+    check_stopped_clean();
+    assert(!strcmp(bc_state(), "off") && !bc_error()[0]);
     cases++;
 
     // Hardware encoder is mandatory. Saved method, USB and pairing never override it.

@@ -348,7 +348,7 @@ bool UsbHciTransport::sendAcl(const std::uint8_t* packet, std::uint32_t length, 
         }
         if (m_clock.nowMs() >= deadline)
         {
-            logLine("hci: ACL out still busy after %u ms", timeoutMs);
+            // BtStack logs busy diagnostics with queue and credit context.
             return false;
         }
         m_device.wait(10);

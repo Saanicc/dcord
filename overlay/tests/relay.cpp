@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include "../src/core/protocol.hpp"
 namespace relay_test {
@@ -54,7 +55,7 @@ static void hook_diagnostics(){
     last_upd_ms=0;logs.clear();
 }
 static unsigned personal_opens,main_opens,closes, mic_opens;
-static int mic_close_failures;
+static int mic_close_failures, mic_open_result = 23;
 static std::vector<std::uint8_t> sent;
 static int user_rc,foreground_user,personal_rc,main_rc;
 static int init(){return 0;}
@@ -102,13 +103,37 @@ static void ports(){
 }
 static int mic_open(int user,int type,int index,unsigned grain,unsigned rate,unsigned format){
     assert(user==foreground_user&&type==0&&index==0&&grain==256&&rate==48000&&format==1);
-    ++mic_opens;return 23;
+    ++mic_opens;return mic_open_result;
 }
 static int mic_close(int handle){
     assert(handle==23);++closes;
     if(mic_close_failures<0)return -1;
     if(mic_close_failures){--mic_close_failures;return -1;}
     return 0;
+}
+static int socket_error,connect_rc,connect_error,option_error,poll_calls;
+static bool cancel_connect;
+static int error_value;
+static int* get_error(){return &error_value;}
+static int control(int,int command,...){return command==F_GETFL?0:option_error;}
+static int connect(int,const sockaddr*,socklen_t){error_value=connect_error;return connect_rc;}
+static int poll(pollfd* p,nfds_t,int){++poll_calls;if(cancel_connect)relay_worker.stop=true;p->revents=POLLOUT;return 1;}
+static int get_option(int,int,int,void* value,socklen_t*){*static_cast<int*>(value)=socket_error;return 0;}
+static void bounded_connect(){
+    request.functions[RelayFcntl]=reinterpret_cast<std::uintptr_t>(control);
+    request.functions[RelayConnect]=reinterpret_cast<std::uintptr_t>(connect);
+    request.functions[RelayPoll]=reinterpret_cast<std::uintptr_t>(poll);
+    request.functions[RelayGetSockOpt]=reinterpret_cast<std::uintptr_t>(get_option);
+    request.functions[RelayError]=reinterpret_cast<std::uintptr_t>(get_error);
+    auto& r=relay_worker;r.fd=42;r.stop=false;
+    connect_rc=-1;connect_error=EINPROGRESS;socket_error=0;
+    assert(r.connect_socket(nullptr,0,now_ms()+2000)&&poll_calls==1);
+    socket_error=ECONNREFUSED;assert(!r.connect_socket(nullptr,0,now_ms()+2000));
+    socket_error=0;cancel_connect=true;assert(!r.connect_socket(nullptr,0,now_ms()+2000));
+    cancel_connect=false;r.stop=false;
+    assert(!r.connect_socket(nullptr,0,now_ms()));
+    option_error=-1;assert(!r.connect_socket(nullptr,0,now_ms()+2000));option_error=0;
+    r.fd=-1;
 }
 static void mic_ownership(){
     auto& r=relay_worker;r.fd=42;r.wanted=0;r.in=-1;r.out=-1;r.tx_len=0;
@@ -140,10 +165,42 @@ static void mic_ownership(){
     // Disconnect/teardown releases output too, even when all mic closes fail.
     r.in=23;r.out=18;before=closes;
     assert(r.close_audio()&&r.in==-1&&r.out==-1&&closes==before+4);
+    mic_close_failures=0;
+    // R14-3: failed availability is reannounced on the same socket after backoff.
+    r.unavailable=true;r.mic_retry_at=UINT64_MAX;sent.clear();
+    assert(r.update_audio()&&r.unavailable&&sent.empty());
+    r.mic_retry_at=0;assert(r.update_audio()&&!r.unavailable&&!sent.empty());
     r.mic_ack_pending=true;r.mic_generation=123;
     r.reset_link();sent.clear();
     assert(!r.mic_ack_pending&&!r.mic_generation&&r.update_audio()&&sent.empty());
+    // Real failed open reports unavailable; retry announces recovery on same link.
+    mic_open_result=-1;r.wanted=2;sent.clear();
+    assert(r.update_audio()&&r.unavailable&&r.in<0);
+    const unsigned failed_opens=mic_opens;
+    assert(!(r.wanted&2));
+    mic_open_result=23;r.mic_retry_at=0;
+    assert(r.update_audio()&&!r.unavailable&&r.in<0&&mic_opens==failed_opens);
+    assert(r.update_audio()&&r.in<0&&mic_opens==failed_opens);
+    assert(RelayWorker::frame(&r,'C',2,generation,4));
+    assert(r.update_audio()&&r.in==23&&mic_opens==failed_opens+1);
+    r.wanted=0;assert(r.update_audio()&&r.in<0);
     r.fd=-1;
+}
+static int join_calls,join_result;
+static int join(pthread_t,void**){++join_calls;return join_result;}
+static void teardown_result(){
+    RelayWorker worker;worker.started=true;worker.done=false;
+    request.functions[RelayThreadJoin]=reinterpret_cast<std::uintptr_t>(join);
+    assert(!worker.finish()&&worker.stop.load()&&!join_calls);
+    worker.done=true;join_result=-1;
+    assert(!worker.finish()&&join_calls==1&&worker.started);
+    join_result=0;assert(worker.finish()&&join_calls==2&&!worker.started);
+    // done means run() exited, including bounded retirement of a revoked handle.
+    RelayWorker exited;exited.stop=true;exited.in=23;
+    mic_close_failures=-1;const unsigned before=closes;
+    exited.run();
+    assert(exited.done.load()&&exited.in==-1&&closes==before+3);
+    mic_close_failures=0;
 }
 
 }
@@ -253,4 +310,4 @@ static void jitter(){
     }
     assert(played>1800&&primes==1);
 }
-int main(){relay_test::hook_diagnostics();relay_test::ports();relay_test::mic_ownership();framing();drift();priming();jitter();puts("PASS: relay MAIN-only safety, failure and reopen, fragmented/unknown/oversize frames, Q16 drift, phase continuity, queue cap, priming, jitter, dropout-only underruns");}
+int main(){relay_test::hook_diagnostics();relay_test::ports();relay_test::mic_ownership();relay_test::bounded_connect();relay_test::teardown_result();framing();drift();priming();jitter();puts("PASS: relay MAIN-only safety, failure and reopen, fragmented/unknown/oversize frames, Q16 drift, phase continuity, queue cap, priming, jitter, dropout-only underruns");}

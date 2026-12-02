@@ -31,6 +31,9 @@ void A2dpSession::listen()
 
 void A2dpSession::reset()
 {
+    m_delayReporting = false;
+    m_delayReport.store(-1);
+    m_sinkSeid = 0;
     m_sig.reset();
     m_media.reset();
     m_peerConfigured = false;
@@ -139,7 +142,7 @@ void A2dpSession::waitForPeerSetup(bool openedByUs)
 {
     const std::uint64_t began = m_clock.nowMs();
 
-    while (!m_bt.linkLost() && !m_peerConfigured)
+    while (!m_bt.cancelled() && !m_bt.linkLost() && !m_peerConfigured)
     {
         const std::uint64_t now = m_clock.nowMs();
         const std::uint64_t quietSince = m_peerLastCommand > began ? m_peerLastCommand : began;
@@ -161,6 +164,7 @@ bool A2dpSession::start(bool initiatedByUs)
         return false;
     }
     waitForPeerSetup(openedByUs);
+    if (m_bt.cancelled()) return false;
     return m_peerConfigured ? followPeer() : driveSetup();
 }
 

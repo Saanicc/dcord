@@ -122,6 +122,9 @@ void on_pad(std::uint32_t down,float lx,float ly,Builder& b);
 constexpr std::uint32_t kPadRepeat=0x80000000u;
 // Every rendered frame after build (UI thread). Keep it cheap.
 void on_tick(std::uint64_t frame,Builder& b);
+// Bounded background I/O step (worker thread only, never Mono UI thread).
+// Returns true if work was performed.
+bool pump_io();
 // Reset internal state; used by the host test harness.
 void reset();
 

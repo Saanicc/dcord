@@ -58,46 +58,53 @@ int main()
     assert(getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length) == 0);
     assert(listen(listener, 1) == 0);
     discord::Client client(ntohs(address.sin_port));
-    const auto exchange = [&](const std::string &body, int status, auto operation) {
-        std::thread server([&] {
-            pollfd pending{listener, POLLIN, 0};
-            assert(::poll(&pending, 1, 3000) == 1 && (pending.revents & POLLIN));
-            int peer = accept(listener, nullptr, nullptr);
-            assert(peer >= 0);
-            const timeval timeout{3, 0};
-            assert(setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) == 0);
-            assert(setsockopt(peer, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) == 0);
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-            constexpr std::size_t header_limit = 4096;
-            std::string request;
-            char buffer[1024];
-            while (request.find("\r\n\r\n") == std::string::npos) {
-                assert(std::chrono::steady_clock::now() < deadline);
-                const ssize_t n = recv(peer, buffer, sizeof buffer, 0);
-                assert(n > 0);
-                assert(static_cast<std::size_t>(n) <= header_limit - request.size());
-                request.append(buffer, static_cast<std::size_t>(n));
-            }
-            const std::string key_header = "\r\nX-Core-Key: " + hui::ps5::fixture_key + "\r\n";
-            assert(request.find(key_header) < request.find("\r\n\r\n"));
-            if (status == 0) // transport failure after receiving the request
-            {
-                close(peer);
-                return;
-            }
-            const std::string response = "HTTP/1.1 " + std::to_string(status) + " Fixture\r\nContent-Length: " +
-                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
-            std::size_t sent = 0;
-            while (sent < response.size()) {
-                assert(std::chrono::steady_clock::now() < deadline);
-                const ssize_t n = send(peer, response.data() + sent, response.size() - sent, 0);
-                assert(n > 0);
-                sent += static_cast<std::size_t>(n);
-            }
+    const auto serve_one = [&](const std::string &body, int status, std::string *seen_request = nullptr) {
+        pollfd pending{listener, POLLIN, 0};
+        assert(::poll(&pending, 1, 3000) == 1 && (pending.revents & POLLIN));
+        int peer = accept(listener, nullptr, nullptr);
+        assert(peer >= 0);
+        const timeval timeout{3, 0};
+        assert(setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) == 0);
+        assert(setsockopt(peer, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) == 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        constexpr std::size_t header_limit = 4096;
+        std::string request;
+        char buffer[1024];
+        while (request.find("\r\n\r\n") == std::string::npos) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            const ssize_t n = recv(peer, buffer, sizeof buffer, 0);
+            assert(n > 0);
+            assert(static_cast<std::size_t>(n) <= header_limit - request.size());
+            request.append(buffer, static_cast<std::size_t>(n));
+        }
+        const std::string key_header = "\r\nX-Core-Key: " + hui::ps5::fixture_key + "\r\n";
+        assert(request.find(key_header) < request.find("\r\n\r\n"));
+        if (seen_request)
+            *seen_request = request;
+        if (status == 0) // transport failure after receiving the request
+        {
             close(peer);
-        });
+            return;
+        }
+        const std::string response = "HTTP/1.1 " + std::to_string(status) + " Fixture\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        std::size_t sent = 0;
+        while (sent < response.size()) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            const ssize_t n = send(peer, response.data() + sent, response.size() - sent, 0);
+            assert(n > 0);
+            sent += static_cast<std::size_t>(n);
+        }
+        close(peer);
+    };
+    const auto exchange = [&](const std::string &body, int status, auto operation) {
+        std::thread server([&] { serve_one(body, status); });
         operation();
         server.join();
+    };
+    const auto no_connection = [&] {
+        pollfd pending{listener, POLLIN, 0};
+        assert(::poll(&pending, 1, 20) == 0); // no queued second /api/quit connection
     };
     const auto poll = [&](const char *state, const char *session) {
         const std::string body = std::string("{\"api_version\":5,\"state\":\"") + state + "\"" + session + "}";
@@ -210,5 +217,293 @@ int main()
     assert(client.version_ == voice_version);
     exchange(R"({"state":"idle"})", 200, [&] { client.poll_voice(); });
     assert(!client.snapshot_.voice.active() && client.snapshot_.voice.channel_id.empty());
+
+    // R10-9 (client side): Bluetooth Connect publishes acceptance + voice_seq only on HTTP 202.
+    {
+        const std::uint64_t seq_before = client.snapshot_.bt_connect.seq;
+        const std::uint64_t voice_before = client.snapshot_.voice_seq;
+        discord::Request bt_conn;
+        bt_conn.kind = discord::Request::Kind::bt;
+        bt_conn.content = "connect";
+        bt_conn.user_id = "aa:bb:cc:dd:ee:02";
+        exchange(R"({"error":"busy"})", 400, [&] { client.handle(bt_conn); });
+        assert(client.snapshot_.bt_connect.seq == seq_before + 1);
+        assert(!client.snapshot_.bt_connect.accepted);
+        assert(client.snapshot_.bt_connect.addr == "aa:bb:cc:dd:ee:02");
+
+        exchange(R"({"ok":true})", 202, [&] { client.handle(bt_conn); });
+        assert(client.snapshot_.bt_connect.seq == seq_before + 2);
+        assert(client.snapshot_.bt_connect.accepted);
+        assert(client.snapshot_.bt_connect.addr == "aa:bb:cc:dd:ee:02");
+        assert(client.snapshot_.bt_connect.voice_seq == voice_before);
+
+        exchange(R"({"state":"idle"})", 200, [&] { client.poll_voice(); });
+        assert(client.snapshot_.voice_seq == voice_before + 1);
+    }
+
+    // R10-8: banner freshness uses the monotonic clock (no wall clock / min-skew lockup).
+    {
+        static std::int64_t fake_mono = 1000;
+        client.steady_clock_ = []() -> std::int64_t { return fake_mono; };
+        client.events_next_ = -1;
+        client.banner_freshness_.reset();
+        client.snapshot_.notices.clear();
+        client.set_front(true);
+
+        auto sf = [](std::int64_t time_ms) {
+            return std::to_string(static_cast<std::uint64_t>(time_ms - discord::kDiscordEpochMs) << 22);
+        };
+        auto msg_event = [&](std::int64_t time_ms, const char *text) {
+            return std::string(R"({"t":"MESSAGE_CREATE","id":")") + sf(time_ms) +
+                   R"(","channel_id":"c1","guild_id":"","notify":3,"content":")" + text +
+                   R"(","author":{"id":"u2","username":"Friend"}})";
+        };
+
+        // First contact initializes monotonic poll baseline without emitting backlog.
+        exchange(R"({"next":10,"events":[]})", 200, [&] { assert(client.poll_events()); });
+        assert(client.events_next_ == 10 && client.snapshot_.notices.empty());
+
+        // Live message at a timestamp far from real wall clock still emits a banner.
+        const std::int64_t t0 = discord::kDiscordEpochMs + 100000000;
+        fake_mono = 2000;
+        exchange(R"({"next":11,"events":[)" + msg_event(t0, "first") + "]}", 200,
+                 [&] { assert(client.poll_events()); });
+        assert(client.snapshot_.notices.size() == 1 && client.snapshot_.notices.back().text == "first");
+
+        // Resume with only queued messages, while the monotonic clock advanced
+        // less than Discord's clock. No queued message may establish a new skew anchor.
+        fake_mono = 22000;
+        const std::size_t before_gap = client.snapshot_.notices.size();
+        exchange(R"({"next":12,"events":[)" + msg_event(t0 + 3600000, "resume-backlog") + "]}",
+                 200, [&] { assert(client.poll_events()); });
+        assert(client.snapshot_.notices.size() == before_gap);
+
+        // Subsequent live receives work immediately, regardless of Discord clock offset.
+        fake_mono += 1000;
+        exchange(R"({"next":13,"events":[)" + msg_event(t0 + 3601000, "live-after-resume") + "]}",
+                 200, [&] { assert(client.poll_events()); });
+        assert(client.snapshot_.notices.size() == before_gap + 1);
+        assert(client.snapshot_.notices.back().text == "live-after-resume");
+
+        // A late batch older than the last live receive cannot replay a channel banner.
+        fake_mono += 1000;
+        exchange(R"({"next":14,"events":[)" + msg_event(t0 + 3600000, "older-backlog") + "]}",
+                 200, [&] { assert(client.poll_events()); });
+        assert(client.snapshot_.notices.size() == before_gap + 1);
+
+        // Quiet interval: empty polls keep running, but Discord/app clocks drift by
+        // 20 s. No message-derived offset bucket may suppress the next live message.
+        for (int i = 0; i < 100; ++i)
+        {
+            fake_mono += 6000;
+            exchange(R"({"next":14,"events":[]})", 200, [&] { assert(client.poll_events()); });
+        }
+        fake_mono += 1000;
+        exchange(R"({"next":15,"events":[)" + msg_event(t0 + 4182000, "live-after-quiet") + "]}",
+                 200, [&] { assert(client.poll_events()); });
+        assert(client.snapshot_.notices.size() == before_gap + 2);
+        assert(client.snapshot_.notices.back().text == "live-after-quiet");
+
+        // Newest per channel wins even when batch order is reversed. Separate
+        // channels retain their own ordering; duplicate messages are not new receives.
+        fake_mono += 1000;
+        const std::size_t before_batch = client.snapshot_.notices.size();
+        exchange(R"({"next":17,"events":[)" + msg_event(t0 + 4184000, "newest") + "," +
+                     msg_event(t0 + 4183000, "older-in-batch") + "]}",
+                 200, [&] { assert(client.poll_events()); });
+        assert(client.snapshot_.notices.size() == before_batch + 1);
+        assert(client.snapshot_.notices.back().text == "newest");
+        fake_mono += 1000;
+        exchange(R"({"next":18,"events":[)" + msg_event(t0 + 4184000, "duplicate") + "]}",
+                 200, [&] { assert(client.poll_events()); });
+        assert(client.snapshot_.notices.size() == before_batch + 1);
+
+        // A newer non-notifying message cannot hide a notifying receive.
+        fake_mono += 1000;
+        std::string silent = msg_event(t0 + 4186000, "silent");
+        silent.replace(silent.find("\"notify\":3"), 10, "\"notify\":0");
+        exchange(R"({"next":20,"events":[)" + msg_event(t0 + 4185000, "notify-before-silent") +
+                     "," + silent + "]}", 200, [&] { assert(client.poll_events()); });
+        assert(client.snapshot_.notices.size() == before_batch + 2);
+        assert(client.snapshot_.notices.back().text == "notify-before-silent");
+
+        // Buffered empty reply spans suspension; next poll's backlog stays quiet.
+        static int clock_calls = 0;
+        clock_calls = 0;
+        client.steady_clock_ = []() -> std::int64_t {
+            if (++clock_calls == 2)
+                fake_mono += discord::BannerFreshness::kFreshMs;
+            return fake_mono;
+        };
+        exchange(R"({"next":20,"events":[]})", 200, [&] { assert(client.poll_events()); });
+        assert(!client.banner_freshness_.have_poll);
+        client.steady_clock_ = []() -> std::int64_t { return fake_mono; };
+        fake_mono += 100;
+        exchange(R"({"next":21,"events":[)" + msg_event(t0 + 4187000, "buffered-backlog") + "]}",
+                 200, [&] { assert(client.poll_events()); });
+        assert(client.snapshot_.notices.size() == before_batch + 2);
+        fake_mono += 100;
+        exchange(R"({"next":22,"events":[)" + msg_event(t0 + 4188000, "live-again") + "]}",
+                 200, [&] { assert(client.poll_events()); });
+        assert(client.snapshot_.notices.back().text == "live-again");
+
+        // Reset exactly after parsing, before taking mutex_: first/gap/normal
+        // replies must leave the new account's cursor and freshness untouched.
+        static discord::Client *reset_client = nullptr;
+        reset_client = &client;
+        for (long cursor : {-1L, 100L, 5L})
+        {
+            client.events_next_ = cursor;
+            clock_calls = 0;
+            client.steady_clock_ = []() -> std::int64_t {
+                if (++clock_calls == 2)
+                {
+                    std::lock_guard<std::mutex> lock(reset_client->mutex_);
+                    ++reset_client->account_;
+                    reset_client->events_next_ = -1;
+                    reset_client->banner_freshness_.reset();
+                }
+                return fake_mono;
+            };
+            exchange(R"({"next":23,"events":[]})", 200, [&] { assert(client.poll_events()); });
+            assert(client.events_next_ == -1);
+            assert(!client.banner_freshness_.have_poll && client.banner_freshness_.newest.empty());
+        }
+
+        discord::BannerFreshness bf;
+        bf.receive("c1", "100", 1000);
+        bf.receive("c2", "99", 1000);
+        assert(bf.is_fresh("c1", "100", 15999));
+        assert(!bf.is_fresh("c1", "100", 16000)); // exact receive-age cutoff
+        assert(!bf.is_fresh("c1", "100", 999));   // no negative ages
+        assert(bf.is_fresh("c2", "99", 1000));
+        bf.receive("c1", "99", 2000);
+        assert(!bf.is_fresh("c1", "99", 2000));
+        bf.receive("c1", "100", 2000); // duplicate cannot renew its receive age
+        assert(!bf.is_fresh("c1", "100", 16000));
+        bf.reset();
+        assert(!bf.is_fresh("c1", "100", 1000));
+
+        client.steady_clock_ = nullptr;
+    }
+
+    // R10-6: core replacement retries after a failed /api/quit, keeps the Updating screen during
+    // retries, and latches replaced_core_ only once /api/quit is accepted.
+    {
+        static std::int64_t rep_mono = 10000;
+        client.steady_clock_ = []() -> std::int64_t { return rep_mono; };
+        client.bundled_version_override_ = "0.7.0";
+        client.replaced_core_ = false;
+        client.replacing_core_ = false;
+        client.replaced_version_.clear();
+        client.replaced_ms_ = 0;
+        client.voice_known_ = true;
+        client.snapshot_.voice = discord::Voice{};
+        client.signing_out_ = false;
+
+        const std::string old_state = R"({"api_version":5,"version":"0.6.0","state":"ready","session":3})";
+        std::string req1, req2;
+
+        // First replacement attempt: /api/quit fails with 503 -> must NOT latch replaced_core_.
+        {
+            std::thread server([&] {
+                serve_one(old_state, 200, &req1);
+                serve_one("", 503, &req2);
+            });
+            client.poll_state();
+            server.join();
+        }
+        assert(req1.find("GET /api/state") == 0);
+        assert(req2.find("POST /api/quit") == 0);
+        assert(!client.replaced_core_ && client.replacing_core_);
+        assert(client.snapshot_.connection == discord::Connection::starting);
+        assert(client.snapshot_.waiting_title == "Updating…");
+
+        // Healthy polls inside backoff neither retry quit nor renew startup clock.
+        const auto started = client.replaced_ms_;
+        rep_mono += 200;
+        exchange(old_state, 200, [&] { client.poll_state(); });
+        no_connection();
+        assert(client.replaced_ms_ == started);
+        assert(!client.core_connection_.fast(rep_mono));
+
+        // Transient failed poll between retries keeps the Updating screen (not Reconnecting).
+        rep_mono += 1000;
+        exchange("", 0, [&] { client.poll_state(); });
+        assert(!client.replaced_core_ && client.replacing_core_);
+        assert(client.snapshot_.connection == discord::Connection::starting);
+        assert(client.snapshot_.waiting_title == "Updating…");
+
+        // Second replacement attempt: retries /api/quit and receives 200 OK -> latches replaced_core_.
+        req1.clear();
+        req2.clear();
+        rep_mono += 1000;
+        {
+            std::thread server([&] {
+                serve_one(old_state, 200, &req1);
+                serve_one(R"({"ok":true})", 200, &req2);
+            });
+            client.poll_state();
+            server.join();
+        }
+        assert(req1.find("GET /api/state") == 0);
+        assert(req2.find("POST /api/quit") == 0);
+        assert(client.replaced_core_ && !client.replacing_core_);
+        assert(client.replaced_version_ == "0.6.0");
+        assert(client.snapshot_.connection == discord::Connection::starting);
+        assert(client.snapshot_.waiting_title == "Updating…");
+
+        // Third poll while old core winds down: stays Updating, does NOT send another /api/quit.
+        rep_mono += 1000;
+        req1.clear();
+        exchange(old_state, 200, [&] { client.poll_state(); });
+        no_connection();
+        assert(client.replaced_core_);
+        assert(client.snapshot_.connection == discord::Connection::starting);
+        assert(client.snapshot_.waiting_title == "Updating…");
+
+        // Permanent refusals stop immediately; transient failures stop at 60 s.
+        for (int status : {401, 403, 404, 503})
+            for (bool compatible : {false, true})
+            {
+                client.replaced_core_ = client.replacing_core_ = client.replacement_abandoned_ = false;
+                client.replacement_retry_ms_ = 0;
+                const std::string state = compatible ? old_state :
+                    R"({"api_version":4,"version":"0.6.0","state":"ready","session":3})";
+                std::thread server([&] {
+                    serve_one(state, 200);
+                    serve_one("", status);
+                });
+                client.poll_state();
+                server.join();
+                const auto began = client.replaced_ms_;
+                if (status == 503)
+                {
+                    rep_mono += 2000;
+                    std::thread retry([&] {
+                        serve_one(state, 200);
+                        serve_one("", 503);
+                    });
+                    client.poll_state();
+                    retry.join();
+                    assert(client.replaced_ms_ == began);
+                    assert(!client.core_connection_.fast(rep_mono));
+                    rep_mono = began + 60000;
+                }
+                exchange(state, 200, [&] { client.poll_state(); });
+                no_connection();
+                assert(client.replacement_abandoned_ && !client.replacing_core_);
+                assert(client.snapshot_.waiting_title.empty());
+                assert(compatible ? client.snapshot_.connection == discord::Connection::ready :
+                       client.snapshot_.status_message.find("This app needs core API") == 0);
+                rep_mono += 10000;
+                exchange(state, 200, [&] { client.poll_state(); });
+                no_connection(); // abandonment survives later polls
+            }
+
+        client.steady_clock_ = nullptr;
+        client.bundled_version_override_.clear();
+    }
+
     close(listener);
 }

@@ -220,6 +220,7 @@ static void set_state_locked(enum vstate s)
     if (s == V_IDLE || s == V_ERROR)
         secure = ping_ms = 0; // the next call starts without the last one's
     state = s;
+    vau_call_intent(state != V_IDLE && state != V_ERROR && want_channel[0] ? call_serial : 0);
     if (s == V_IDLE || s == V_ERROR)
         console_retire_locked();
 }
@@ -560,6 +561,7 @@ void voice_leave(void)
 void voice_account_reset(void)
 {
     pthread_mutex_lock(&lock);
+    vau_call_intent(0);
     deaf = 0;
     refused[0] = 0;
     pthread_mutex_unlock(&lock);
@@ -669,6 +671,7 @@ void voice_on_state(cJSON *d)
         copy(want_guild, sizeof want_guild, gid);
         maybe_start_locked();
     }
+    vau_call_intent(state != V_IDLE && state != V_ERROR && want_channel[0] ? call_serial : 0);
     pthread_mutex_unlock(&lock);
     release_try();
 }
@@ -713,8 +716,8 @@ static void join_timeout_locked(void)
         // Discord never confirmed the channel (not a voice room, or no permission).
         copy(err_text, sizeof err_text, "Discord did not confirm the voice channel.");
         stop_locked();
-        guild[0] = channel[0] = 0;
         queue_leave_locked();
+        want_guild[0] = want_channel[0] = guild[0] = channel[0] = 0;
         set_state_locked(V_ERROR);
     }
 }
@@ -1332,6 +1335,13 @@ static void finish(vthread *t, enum vstate s, const char *msg, int rejoin)
 
 #ifndef __PROSPERO__
 // Exercise the actual terminal path without opening a transport.
+void voice_test_join_timeout(void)
+{
+    pthread_mutex_lock(&lock);
+    joined_ms = mono_ms() - JOIN_TIMEOUT_MS - 1;
+    join_timeout_locked();
+    pthread_mutex_unlock(&lock);
+}
 void voice_mute_test_finish(void) { finish(NULL, V_ERROR, "test transport ended", 0); }
 #endif
 
@@ -1438,12 +1448,19 @@ static void start_locked(void)
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&attr, 512 * 1024);
     pthread_t th;
-    if (pthread_create(&th, &attr, voice_main, t) == 0) {
+    int (*create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *) = pthread_create;
+#ifndef __PROSPERO__
+    extern int voice_test_thread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *)
+        __attribute__((weak));
+    if (voice_test_thread_create) create = voice_test_thread_create;
+#endif
+    if (create(&th, &attr, voice_main, t) == 0) {
         cur = t;
         set_state_locked(V_CONNECTING);
     } else {
         free(t);
         copy(err_text, sizeof err_text, "Could not start the voice connection.");
+        want_guild[0] = want_channel[0] = 0;
         set_state_locked(V_ERROR);
     }
     pthread_attr_destroy(&attr);

@@ -75,23 +75,11 @@ bool UgenDevice::open(const char* node, int transfers, int forceShort)
         return false;
     }
 
-    // HFP probe: the voice endpoints of an adapter need an alternate setting of
-    // interface 1, chosen before the transfer table exists (changing it later
-    // takes the table down). /data/bluev/hfp-alt overrides the default 1
-    // (transparent mSBC, one link: 63-byte packets in seven 9-byte frames, as
-    // Linux picks it; 2 is CVSD with 16-bit samples).
+    // Voice endpoints use interface 1, alternate setting 1.
     m_isoAlt = -1;
     if (std::strcmp(node, "ugen0.2") != 0)
     {
-        int alt = 1;
-        if (FILE* f = std::fopen("/data/bluev/hfp-alt", "r"))
-        {
-            if (std::fscanf(f, "%d", &alt) != 1)
-            {
-                alt = 1;
-            }
-            std::fclose(f);
-        }
+        const int alt = 1;
         usb_alt_interface ai;
         std::memset(&ai, 0, sizeof ai);
         ai.uai_interface_index = 1;

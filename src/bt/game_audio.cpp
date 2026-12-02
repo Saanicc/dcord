@@ -23,6 +23,7 @@ void gaTestTvCall();
 void gaTestTvOffWait();
 void gaTestTvDeferred();
 void gaTestTvInitFailed();
+void gaTestTvIdleWait(bool);
 #define GA_LOG(...) gaTestLog(__VA_ARGS__)
 extern "C" {
 int sceAudioOutInit(void);
@@ -100,6 +101,9 @@ struct Options
 
 class GameAudio
 {
+#ifdef GA_TEST
+    friend struct GameAudioTest;
+#endif
   public:
     // prepare: loads the capture library (true when ready; tried again on every open)
     GameAudio(bluev::IAvcap2& library, std::function<bool()> prepare, Options options = Options())
@@ -147,7 +151,8 @@ class GameAudio
         if (m_holders > 0)
         {
             // someone stays: the capture must still be delivering after what this one did
-            m_verifyAt = Clock::now() + std::chrono::milliseconds(m_options.verifyMs);
+            m_verifyAt = m_state == State::Open
+                ? Clock::now() + std::chrono::milliseconds(m_options.verifyMs) : Clock::time_point();
             m_verifySeen = m_records;
             return;
         }
@@ -196,11 +201,6 @@ class GameAudio
         {
             return m_state == State::Open ? 0 : -1;
         }
-        if (discontinuity)
-        {
-            *discontinuity = s.gap ? 1 : 0;
-            s.gap = false;
-        }
         Record& r = s.queue.front();
         const std::size_t have = r.data.size() - r.offset;                 // floats
         const std::size_t take = std::min<std::size_t>(have, (maxBytes / 8) * 2); // whole frames
@@ -208,6 +208,10 @@ class GameAudio
         {
             return 0;
         }
+        if (discontinuity)
+            *discontinuity = s.gap || (s.lastGeneration && s.lastGeneration != r.generation);
+        s.gap = false;
+        s.lastGeneration = r.generation;
         std::copy(r.data.begin() + static_cast<long>(r.offset), r.data.begin() + static_cast<long>(r.offset + take), pcm);
         r.offset += take;
         s.frames -= take / 2;
@@ -318,11 +322,6 @@ class GameAudio
             {
                 continue;
             }
-            if (s.lastGeneration != m_generation)
-            {
-                s.gap = s.lastGeneration != 0 || s.gap; // a reopened capture: not adjacent to the old sound
-                s.lastGeneration = m_generation;
-            }
             s.queue.push_back({std::vector<float>(data, data + floats), 0, Clock::now(), m_generation});
             s.frames += floats / 2;
             while (s.frames > kQueueFrames && s.queue.size() > 1)
@@ -388,12 +387,12 @@ class GameAudio
             m_tvMarkerRetryAt = Clock::time_point();
         }
         if (want && now < m_tvMarkerRetryAt) return;
-        if (want == m_tvMuted)
+        // A failed mute may still have muted the TV: unmute even though m_tvMuted says off.
+        if (want == m_tvMuted && (want || !m_tvMayMuted))
         {
             return;
         }
         if (!off && now < m_tvInitRetryAt) return;
-        m_tvMuted = want;
         lock.unlock(); // never hold the consumers' lock over a system call
 #ifdef GA_TEST
         gaTestTvCall(); // let tests queue both callers before the first completes
@@ -454,6 +453,11 @@ class GameAudio
                 GA_LOG("tv audio: marker removal failed");
             init = m_tvInit;
             lock.lock();
+            if (rc == 0) m_tvMuted = want;
+            else {
+                m_tvMuted = !want; // Leave transition pending, including uncertain failed mute.
+                m_tvInitRetryAt = Clock::now() + std::chrono::milliseconds(m_options.tvInitRetryMs);
+            }
             if (want) m_tvMayMuted = true; // even a failed call may have changed TV state
             if (!want && rc == 0) m_tvMayMuted = false;
             lock.unlock();
@@ -492,6 +496,7 @@ class GameAudio
             lock.lock();
         }
         m_state = State::Closed;
+        m_verifyAt = Clock::time_point();
         const int step = std::min(m_failures, 3);
         m_failures++;
         m_nextTry = Clock::now() + std::chrono::milliseconds(m_options.backoffMs[step]);
@@ -515,13 +520,18 @@ class GameAudio
                     m_capture.close(); // the one Terminate, when the last holder let go
                     lock.lock();
                     m_state = State::Closed;
+                    m_verifyAt = Clock::time_point();
                     GA_LOG("game audio: closed, nobody needs it");
                 }
                 m_failures = 0;
                 m_nextTry = Clock::time_point();
                 m_closed.notify_all();
                 tvMute(lock); // nobody left: never stay muted
-                if (m_tvMuted || m_tvRecover) // the delayed unmute still has to happen while nobody holds a reader
+                const bool retryTv = m_tvMuted || m_tvMayMuted || m_tvRecover;
+#ifdef GA_TEST
+                gaTestTvIdleWait(retryTv);
+#endif
+                if (retryTv) // the delayed unmute still has to happen while nobody holds a reader
                 {
                     const auto pollAt = Clock::now() + std::chrono::milliseconds(250);
                     m_wake.wait_until(lock, m_tvRecover ? std::min(pollAt, m_tvRecoverAt) : pollAt, [this] {
@@ -536,7 +546,7 @@ class GameAudio
             {
                 if (Clock::now() < m_nextTry)
                 {
-                    if (m_tvMuted || m_tvRecover) // muted: keep checking the delayed unmute during the backoff
+                    if (m_tvMuted || m_tvMayMuted || m_tvRecover) // muted: keep checking the delayed unmute during the backoff
                     {
                         m_wake.wait_until(lock, std::min(m_nextTry, Clock::now() + std::chrono::milliseconds(250)));
                         continue;

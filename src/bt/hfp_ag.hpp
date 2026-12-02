@@ -73,6 +73,8 @@ class HfpAg
     std::vector<std::uint8_t> m_sdpReply;
     std::uint32_t m_hfFeatures = 0;
     std::string m_codecs; // what AT+BAC listed
+    int m_offeredCodec = 0;
+    bool m_wideAvailable = false;
     int m_codec = 0;      // what AT+BCS confirmed
 };
 
@@ -90,6 +92,7 @@ class HfpVoice
     void play(const float* mono, int n);
     // Queues packets on the endpoint, about 30 ms ahead of the clock.
     void pump(bool output = true);
+    bool ready() const { return m_ready; }
     long frames() const
     {
         return m_frames;
@@ -98,6 +101,7 @@ class HfpVoice
   private:
     void packet(std::uint8_t* out); // the next 24 bytes to send
 
+    bool m_ready = true;
     bool m_wide;
     bool m_output = true;
     std::uint16_t m_handle;

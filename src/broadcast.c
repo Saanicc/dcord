@@ -65,7 +65,12 @@ const char *bc_state(void)
 
 const char *bc_error(void)
 {
-    return error;
+    static _Thread_local char out[sizeof error];
+    pthread_mutex_lock(&lock);
+    memcpy(out, error, sizeof out);
+    out[sizeof out - 1] = 0;
+    pthread_mutex_unlock(&lock);
+    return out;
 }
 
 // A call was joined or left: an earlier Go Live error no longer applies.
@@ -682,7 +687,9 @@ int bc_start(void)
         set_state("error", "Remote Play needs a DualSense connected by USB.");
         return -1;
     }
-    if (running && (exiting || user_changed)) { // a user-change teardown would drop this start
+    // Once stopped, the old worker can still report a cleanup failure or timeout and
+    // stop the Discord stream. Do not accept a replacement until that worker exits.
+    if (running && (!want || exiting || user_changed)) {
         pthread_mutex_unlock(&run_lock);
         set_state("error", "Go Live is stopping, try again.");
         return -1;

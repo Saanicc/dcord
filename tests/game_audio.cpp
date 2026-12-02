@@ -18,8 +18,9 @@ struct TvFake
     std::atomic<int> markerAttempts{0}, markerFailureLogs{0}, mutedLogs{0}, audioErrorLogs{0};
     std::atomic<bool> headset{false}, failMarker{false}, blockInit{false}, initBlocked{false};
     std::atomic<bool> holdInitCleanup{false}, initCleanupBlocked{false};
-    std::atomic<int> admitted{0}, offWaiting{0}, deferred{0};
+    std::atomic<int> admitted{0}, offWaiting{0}, deferred{0}, idleWait{0};
 } tv;
+void gaTestTvIdleWait(bool retry) { tv.idleWait = retry ? 2 : 1; }
 void gaTestTvCall() { ++tv.admitted; }
 void gaTestTvOffWait() { ++tv.offWaiting; }
 void gaTestTvDeferred() { ++tv.deferred; }
@@ -212,9 +213,83 @@ bool increasing(const std::vector<unsigned>& v)
 }
 } // namespace
 
+namespace {
+struct GameAudioTest
+{
+    static void holderless_uncertain_mute()
+    {
+        Fake lib;
+        tv.idleWait = 0;
+        GameAudio game(lib, [] { return true; }, quick());
+        assert(until([] { return tv.idleWait != 0; }));
+        std::unique_lock<std::mutex> lock(game.m_mutex);
+        game.m_tvDirectory = "test-data";
+        game.m_tvAppReady = true;
+        game.m_slot[0].used = game.m_slot[0].headset = true;
+        game.m_slot[0].active = Clock::now();
+        tv.headset = true;tv.muteRc = -1;
+        game.tvMute(lock);
+        assert(game.m_tvMayMuted && !game.m_tvMuted);
+        game.m_tvInitRetryAt = Clock::time_point::max(); // Freeze retry until explicitly advanced.
+        game.m_slot[0].used = false;
+        assert(game.m_holders == 0);
+        tv.headset = false;tv.idleWait = 0;
+        // Wake the initial indefinite wait using its existing recovery predicate.
+        game.m_tvRecover = true;
+        game.m_wake.notify_all();
+        lock.unlock();
+        assert(until([] { return tv.idleWait != 0; }));
+        lock.lock();
+        assert(tv.idleWait == 2 && game.m_tvMayMuted && !game.m_tvRecover);
+        // Advance retry explicitly and run the same restoration operation, still holderless.
+        game.m_tvInitRetryAt = Clock::time_point();
+        game.tvMute(lock);
+        assert(!game.m_tvMayMuted && !game.m_tvMuted && tv.marker == 0);
+        tv.muteRc = 0;
+    }
+    static void generation_and_verification()
+    {
+        Fake lib;GameAudio game(lib, [] { return true; }, quick());
+        std::unique_lock<std::mutex> lock(game.m_mutex);
+        auto& slot = game.m_slot[0];slot.used = true;
+        float samples[4] = {1,1,1,1};
+        game.m_generation = 1;game.fanOut(samples, 4);
+        lock.unlock();float out[4];int gap = -1;
+        assert(game.read(0, out, sizeof out, 0, &gap) == sizeof out && gap == 0);
+        lock.lock();game.fanOut(samples, 4); // Old generation still queued.
+        game.m_generation = 2;game.fanOut(samples, 4);
+        lock.unlock();
+        assert(game.read(0, out, 0, 0, &gap) == 0 && gap == 0); // Empty read cannot consume cut.
+        assert(game.read(0, out, sizeof out, 0, &gap) == sizeof out && gap == 0);
+        assert(game.read(0, out, sizeof out, 0, &gap) == sizeof out && gap == 1);
+        lock.lock();
+        game.m_verifyAt = Clock::now();game.m_verifySeen = game.m_records;
+        game.failed(lock, "test generation failure");
+        assert(game.m_verifyAt == Clock::time_point()); // R4-15: old timer cannot reach new opening.
+        slot.used = false;
+    }
+};
+}
+
 int main()
 {
+    GameAudioTest::holderless_uncertain_mute();
+    GameAudioTest::generation_and_verification();
     int cases = 0;
+    // R4-2: failed normal unmute retries without a new wanted-state transition.
+    {
+        Fake lib;Options options = quick();options.tvInitRetryMs = 10;
+        tv.marker = 1;tv.unmuteRc = -1;
+        const int failed = tv.failedUnmutes.load();
+        GameAudio game(lib, [] { return true; }, options);
+        game.tvStart("test-data");game.tvAppReady();
+        assert(until([&] { return tv.failedUnmutes > failed; }));
+        tv.unmuteRc = 0;
+        assert(until([] { return tv.marker == 0; }));
+        game.tvOff(true);
+        // Keep original fixture's absolute counters meaningful.
+        tv.inits = tv.calls = tv.muted = tv.unmuted = tv.failedUnmutes = 0;
+    }
     // No marker: startup and quit do not initialize or call sceAudioOut.
     {
         Fake lib;
@@ -434,6 +509,13 @@ int main()
             return tv.audioErrorLogs == errors + 1;
         }));
         assert(tv.mutedLogs == mutedLogs && tv.marker == 1);
+        // The failed mute may have muted the TV anyway: losing the headset must unmute it.
+        const int unmuted = tv.unmuted;
+        tv.headset = false;
+        assert(until([&] {
+            g.read(id, buf, sizeof buf);
+            return tv.unmuted > unmuted && tv.marker == 0;
+        }));
         g.tvOff(true);
         g.release(id);
         tv.headset = false;

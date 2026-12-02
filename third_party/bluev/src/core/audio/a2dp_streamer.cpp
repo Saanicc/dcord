@@ -326,7 +326,7 @@ bool StreamRun::run()
     m_waitUntil = m_capturing ? 0 : m_streamStart;
     m_lastStats = m_streamStart;
 
-    while (!m_bt.linkLost() && !m_media.closed && !m_session.stopRequested())
+    while (!m_bt.cancelled() && !m_bt.linkLost() && !m_media.closed && !m_session.stopRequested())
     {
         if (m_capturing)
         {

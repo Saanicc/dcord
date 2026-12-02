@@ -23,6 +23,7 @@ int fakeUsbIoctl(int, unsigned long, ...);
 #include "../third_party/bluev/src/core/bluetooth/usb_hci_transport.cpp"
 #include "../src/bt/hfp_ag.cpp"
 #include "../src/bt/aacp_mic.cpp"
+#include "../third_party/bluev/src/core/audio/a2dp_session.cpp"
 #define ioctl fakeUsbIoctl
 #include "../third_party/bluev/src/platform/ps5/ugen_device.cpp"
 #undef ioctl
@@ -30,9 +31,32 @@ int fakeUsbIoctl(int, unsigned long, ...);
 
 using namespace bluev;
 static int logs;
+static std::vector<std::string> messages;
+static int reopens;
+static int probeReads, selectedAlt;
+extern "C" int __wrap_open(const char* path, int, ...)
+{
+    assert(std::strcmp(path, "/dev/fake-bt") == 0);
+    return 123;
+}
+extern "C" int __wrap_close(int fd) { assert(fd == 123); return 0; }
+extern "C" FILE* __wrap_fopen(const char* path, const char*)
+{
+    assert(std::strcmp(path, "/data/bluev/hfp-alt") == 0);
+    ++probeReads;
+    FILE* file = std::tmpfile(); assert(file);
+    std::fputs("2", file); std::rewind(file); return file;
+}
 static int isoStartError = 0, isoStartFailures = 0, isoStarts = 0, isoStops = 0;
 int fakeUsbIoctl(int, unsigned long request, ...)
 {
+    if (request == USB_SET_ALTINTERFACE)
+    {
+        va_list args; va_start(args, request);
+        selectedAlt = va_arg(args, usb_alt_interface*)->uai_alt_index;
+        va_end(args); return 0;
+    }
+    if (request == USB_FS_INIT) return 0;
     if (request == USB_FS_START)
     {
         ++isoStarts;
@@ -44,7 +68,20 @@ int fakeUsbIoctl(int, unsigned long request, ...)
     return -1;
 }
 namespace bluev {
-void logLine(const char*, ...) { ++logs; }
+void logLine(const char* format, ...) {
+    ++logs; char text[512]; va_list args; va_start(args, format);
+    vsnprintf(text, sizeof text, format, args); va_end(args); messages.emplace_back(text);
+}
+// Link-loss recovery reports through notify as well as the ordinary log.
+// Keep the notification in the same captured host log (no console UI).
+void notify(const char* format, ...) {
+    char text[512]; va_list args; va_start(args, format);
+    vsnprintf(text, sizeof text, format, args); va_end(args);
+    logLine("%s", text);
+}
+bool BtStack::start() { ++reopens; return true; }
+void BtStack::setScan(int) {}
+
 void BtStack::onInquiryRecord(const std::uint8_t*, std::int32_t, const std::uint8_t*, int) {}
 void BtStack::onSyncConnectionComplete(const std::uint8_t*) {}
 }
@@ -53,7 +90,9 @@ struct Clock : IClock {
     std::uint64_t nowMs() override { return now; }
 };
 struct Transport : IHciTransport {
-    bool fatal = false, accept = true;
+    bool fatal = false, accept = true, busy = false;
+    bool aclOutBusy() const override { return busy; }
+    std::vector<unsigned> disconnects;
     std::function<void()> onPump;
     int pumps = 0;
     std::function<void()> event;
@@ -61,7 +100,10 @@ struct Transport : IHciTransport {
     void select(const char*, const HciLayout&) override {}
     bool open() override { return true; }
     void close() override {}
-    bool command(std::uint16_t, const std::uint8_t*, std::uint8_t) override { return true; }
+    bool command(std::uint16_t op, const std::uint8_t* p, std::uint8_t) override {
+        if (op == 0x0406) disconnects.push_back(getLe16(p));
+        return true;
+    }
     bool pump(std::uint32_t) override { ++pumps; if (onPump) onPump(); return false; }
     bool failed() const override { return fatal; }
     int nextEvent(std::uint8_t*, int) override {
@@ -106,6 +148,7 @@ struct Fixture {
     Firmware firmware;
     BtStack bt{transport, bonds, usb, firmware, clock};
     Fixture() {
+        bt.m_encOn = true;
         bt.m_connDone = true;
         bt.m_handle = 1;
         bt.m_credits = bt.m_creditsMax = 7;
@@ -176,6 +219,7 @@ static unsigned result(const Transport& transport)
 static void security()
 {
     Fixture f;
+    f.bt.m_encOn = false;
     L2Channel channel{"profile", 0x46};
     int dispatched = 0;
     f.bt.bindInbound(3, channel, [&](std::uint32_t, const std::uint8_t*, int) { ++dispatched; });
@@ -207,12 +251,14 @@ static void security()
     assert(!f.bt.openChannel(channel, 3, {})); // outbound cannot bypass security
 
     Fixture expired;
+    expired.bt.m_encOn = false;
     expired.bt.bindInbound(3, channel, {});
     expired.bt.onChannelRequest(9, request);
     expired.clock.now = 60000;
     expired.bt.servicePendingChannels();
     assert(result(expired.transport) == 3);
     Fixture sdp;
+    sdp.bt.m_encOn = false; // the SDP exception is about the unencrypted link
     const std::uint8_t sdpRequest[] = {1, 0, 0x41, 0};
     sdp.bt.onChannelRequest(1, sdpRequest);
     assert(sdp.bt.m_sdp.theirCid == 0x41); // SDP allowed before encryption
@@ -220,6 +266,7 @@ static void security()
     sdp.bt.onConfigureRequest(2, sdpConfigure, sizeof sdpConfigure);
     assert(sdp.bt.m_sdp.configured);
     Fixture failed;
+    failed.bt.m_encOn = false;
     failed.bt.bindInbound(3, channel, {});
     failed.bt.onChannelRequest(2, request);
     failed.bt.m_encStatus = 5;
@@ -286,6 +333,7 @@ static void pumpBounds()
 static void pendingRetryAndEarlyAcl()
 {
     Fixture f;
+    f.bt.m_encOn = false;
     L2Channel channel{"rfcomm", 0x46};
     f.bt.bindInbound(3, channel, {});
     const std::uint8_t first[] = {3, 0, 0x40, 0}, retry[] = {3, 0, 0x41, 0};
@@ -301,6 +349,7 @@ static void pendingRetryAndEarlyAcl()
     assert(getLe16(f.transport.sent[0].data() + 12) == 0x46);
 
     Fixture early;
+    early.bt.m_encOn = false;
     early.bt.m_connDone = false;
     early.bt.m_handle = 0;
     early.bt.bindInbound(3, channel, {});
@@ -490,8 +539,162 @@ static void aacpRestartCounters()
     mic.m_open = false; // The fixture has no real channel to close.
 }
 
+
+static void fixedVoiceAlternate()
+{
+    UgenDevice device;
+    probeReads = selectedAlt = 0;
+    assert(device.open("fake-bt", kUsbTransfers, 64));
+    assert(selectedAlt == 1 && probeReads == 0);
+    device.close();
+}
+static void wave3Stack()
+{
+    Fixture f;
+    L2Channel channel{"hfp", 0x46};
+    f.bt.bindInbound(3, channel, {});
+    f.bt.m_encOn = false;
+    const std::uint8_t old[] = {3, 0, 0x40, 0}, newer[] = {3, 0, 0x41, 0};
+    f.bt.onChannelRequest(1, old);
+    f.bt.m_encOn = true;
+    f.bt.onChannelRequest(2, newer);
+    f.bt.servicePendingChannels();
+    assert(channel.theirCid == 0x41); // older pending request cannot replace accepted request
+    f.bt.m_credits = 0;
+    const std::uint8_t byte = 1;
+    assert(f.bt.queueSend(channel.theirCid, &byte, 1));
+    const std::uint8_t off[] = {0, 1, 0, 0};
+    f.bt.onEncryptionChange(off);
+    assert(f.bt.m_outgoing.empty());
+    assert(!f.bt.queueSend(channel.theirCid, &byte, 1));
+
+    Fixture pressure;
+    L2Channel pending{"hfp", 0x46};
+    pressure.bt.bindInbound(3, pending, {});
+    pressure.bt.m_credits = 0;
+    for (int i = 0; i < 64; ++i) assert(pressure.bt.queueSend(0x49, &byte, 1));
+    pressure.bt.onChannelRequest(1, old);
+    assert(pending.theirCid == 0);
+    pressure.bt.m_outgoing.clear();
+    pressure.bt.servicePendingChannels();
+    assert(pending.theirCid == 0x40 && pressure.bt.m_outgoing.size() == 2);
+
+    f.bt.setCancel([] { return true; });
+    const int pumps = f.transport.pumps;
+    assert(!f.bt.wait([] { return false; }, 30000, false));
+    assert(f.transport.pumps == pumps);
+
+    Fixture identity;
+    identity.bt.m_explicitPeer = true;
+    identity.bt.m_target = {1, 2, 3, 4, 5, 6};
+    identity.bt.m_connDone = false;
+    const std::uint8_t foreign[] = {0, 9, 0, 6, 5, 4, 3, 2, 1, 1, 0};
+    identity.bt.onConnectionComplete(foreign);
+    assert(!identity.bt.m_connDone && identity.transport.disconnects.back() == 9);
+
+    A2dpSession session(f.bt, f.clock);
+    session.m_delayReporting = true; session.m_delayReport = 123; session.m_sinkSeid = 7;
+    session.reset();
+    assert(!session.m_delayReporting && session.delayReport() == -1 && session.m_sinkSeid == 0);
+    f.transport.onPump = [&] { f.clock.now += 1000; };
+    session.waitForPeerSetup(false);
+    assert(f.transport.pumps == pumps); // manual AVDTP wait also cancels before polling
+}
+static void incomingDuringDisconnect()
+{
+    Fixture f;
+    L2Channel channel{"rfcomm", 0x46};
+    f.bt.bindInbound(3, channel, {});
+    // Inject the new generation during the post-disconnect poll instead.
+    int pumps = 0;
+    f.transport.onPump = [&] {
+        f.clock.now += 100;
+        if (++pumps == 1) { const std::uint8_t closed[] = {0, 1, 0, 0x13}; f.bt.onDisconnectionComplete(closed); }
+        else if (pumps == 2)
+        {
+            const std::uint8_t connected[] = {0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0};
+            f.bt.onConnectionComplete(connected);
+            f.bt.m_encOn = true;
+            channel.accept(0x41); channel.up = channel.configured = true;
+        }
+    };
+    f.bt.disconnect();
+    assert(f.bt.linkUp() && channel.theirCid == 0x41 && channel.up && channel.configured);
+}
+static void restoreRefusal()
+{
+    Fixture f;
+    AacpMic mic(f.bt, [](const std::int16_t*, int) {});
+    mic.m_running = true; mic.m_ch.theirCid = 0x40;
+    f.bt.m_credits = 0;
+    const std::uint8_t byte = 0;
+    for (int i = 0; i < 64; ++i) assert(f.bt.queueSend(0x41, &byte, 1));
+    messages.clear(); mic.stop();
+    bool refused = false;
+    for (const auto& message : messages)
+    {
+        refused |= message.find("restore refused") != std::string::npos;
+        assert(message.find("restored to") == std::string::npos);
+    }
+    assert(refused);
+}
+
+static void busyDiagnostics()
+{
+    Fixture f;
+    f.transport.busy = true; f.transport.accept = false;
+    f.bt.m_ifCount = 1; f.bt.m_inflight[0] = 5; f.clock.now = 25;
+    const std::uint8_t byte = 0;
+    messages.clear();
+    assert(!f.bt.send(0x44, &byte, 1, 0));
+    assert(messages.size() == 1 && messages.back().find("in-flight=1 credits=7 oldest=20 ms queue=0") != std::string::npos);
+    f.bt.send(0x44, &byte, 1, 0); assert(messages.size() == 1);
+    f.clock.now = 1025; f.bt.send(0x44, &byte, 1, 0); assert(messages.size() == 2);
+    assert(f.bt.m_ifCount == 1 && f.bt.m_credits == 7); // diagnostics do not retire/credit
+    f.bt.m_credits = 0;
+    const std::uint8_t completed[] = {1, 1, 0, 1, 0};
+    f.bt.onCompletedPackets(completed, 7);
+    assert(messages.back().find("restored credits 0 -> 1") != std::string::npos);
+}
+static void trackedRecovery()
+{
+    Fixture f;
+    f.bt.m_lastLinkHandle = 0xabc; f.bt.m_target = f.bt.m_lastLinkPeer = {1, 2, 3, 4, 5, 6};
+    f.bt.m_connDone = false;
+    bool retired = false;
+    f.transport.onPump = [&] {
+        f.clock.now += 1000;
+        if (!f.transport.disconnects.empty() && !retired)
+        {
+            const std::uint8_t done[] = {0, 0xbc, 0x0a, 0x13};
+            f.bt.onDisconnectionComplete(done); retired = true;
+        }
+        else if (retired && !f.bt.m_disconnected)
+        {
+            const std::uint8_t connected[] = {0, 7, 0, 1, 2, 3, 4, 5, 6, 1, 0};
+            f.bt.onConnectionComplete(connected);
+        }
+    };
+    std::uint8_t request[13]{};
+    assert(f.bt.recoverExistingLink(request));
+    assert(f.transport.disconnects.size() == 1 && f.transport.disconnects[0] == 0xabc);
+    Fixture reopen;
+    reopen.bt.m_connDone = false; reopen.bt.m_external = true;
+    reopen.transport.onPump = [&] { reopen.clock.now += 1000; };
+    reopens = 0;
+    assert(!reopen.bt.recoverExistingLink(request) && reopens == 1);
+    assert(reopen.transport.disconnects.empty());
+    assert(!messages.empty() && messages.back() == "BlueV: turn the device off and on, then try again");
+}
+
 int main()
 {
+    fixedVoiceAlternate();
+    wave3Stack();
+    incomingDuringDisconnect();
+    restoreRefusal();
+    busyDiagnostics();
+    trackedRecovery();
     callbackSends();
     nestedPollAndFailure();
     security();
@@ -505,4 +708,5 @@ int main()
     aacpRestartCounters();
     securityBoundaryState();
     puts("PASS: callback queues, reentrancy, USB failure/deadline, L2CAP security");
+    return 0;
 }

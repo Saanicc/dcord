@@ -18,8 +18,13 @@ static unsigned opens, reads, closes, sleeps;
 static bool close_fails, close_always_fails, read_fails, stop_during_input;
 static std::atomic<bool> input_entered{false};
 static unsigned close_logs;
-static int fake_open(int, int, int, unsigned, unsigned, unsigned)
+static int foreground_user = 7, last_open_user;
+static bool switch_user_during_read, foreground_missing;
+static unsigned foreground_resolutions, reads_before_revoke = 1;
+static int fake_foreground(int *user) { *user = foreground_user; return 0; }
+static int fake_open(int user, int, int, unsigned, unsigned, unsigned)
 {
+    last_open_user = user;
     ++opens; return 17;
 }
 static int fake_input(int handle, void *buffer)
@@ -28,10 +33,11 @@ static int fake_input(int handle, void *buffer)
     ++reads;
     std::memset(buffer, 0, hui::ps5::VoiceAudio::kGrainFrames * 2);
     if (read_fails) return -1;
+    if (switch_user_during_read) { foreground_user = 9;switch_user_during_read = false;return 0; }
     if (stop_during_input) {
         input_entered.store(true);
         while (!active->stop_.load()) std::this_thread::yield();
-    } else active->mic_command_.store(std::uint64_t{3} << 32);
+    } else if (reads >= reads_before_revoke) active->mic_command_.store(std::uint64_t{3} << 32);
     return 0;
 }
 static int fake_close(int handle)
@@ -57,7 +63,11 @@ extern "C" int sceKernelDlsym(int, const char *name, void **address)
     return 0;
 }
 namespace hui::ps5 {
-std::uintptr_t core_dlsym(const char *, const char *) { return 0; }
+std::uintptr_t core_dlsym(const char *, const char *symbol) {
+    if (std::strcmp(symbol, "sceUserServiceGetForegroundUser")) return 0;
+    ++foreground_resolutions;
+    return foreground_missing ? 0 : reinterpret_cast<std::uintptr_t>(fake_foreground);
+}
 }
 static std::int64_t fake_now_us = 10000000;
 namespace hui::sys {
@@ -127,17 +137,49 @@ static void selected_input_meter()
 int main()
 {
     selected_input_meter();
+    // R6-4: framed playback-off discards old PCM, preserves PCM after boundary.
+    {
+        hui::ps5::VoiceAudio audio;
+        float before[4] = {1,1,1,1}, after[2] = {2,2}, out[4] = {};
+        assert(audio.playback_.write(before, 2) == 2);
+        std::size_t played = 0; const std::uint8_t generation[4] = {};
+        assert(audio.link_frame('C', 0, generation, 4, played));
+        assert(audio.playback_.write(after, 1) == 1);
+        assert(audio.playback_.read(out, 2) == 1 && out[0] == 2);
+    }
+
     hui::ps5::VoiceAudio mic;
     active = &mic;
     mic.want_mic_.store(true);
     mic.mic_run(); // User intent without core grant cannot open AudioIn.
-    assert(!opens && !reads && !closes && mic.mic_finished_.load());
+    assert(!opens && !reads && !closes && !foreground_resolutions && mic.mic_finished_.load());
     mic.stop_.store(false); mic.mic_finished_.store(false); sleeps = 0;
     mic.mic_command_.store(2);
     close_fails = true;
     mic.mic_run();
-    assert(opens == 1 && reads == 1 && closes == 2);
+    assert(opens == 1 && reads == 1 && closes == 2 && last_open_user == 7);
     assert(mic.mic_closed_.load() == (std::uint64_t{3} << 32) && mic.mic_finished_.load());
+    // R14-4: next capture uses current foreground user, never startup identity.
+    foreground_user = 9;
+    mic.stop_.store(false); mic.mic_finished_.store(false); mic.mic_closed_.store(256);
+    mic.mic_command_.store(2); opens = reads = closes = sleeps = 0;
+    mic.mic_run();
+    assert(last_open_user == 9 && opens == 1);
+    // Account switch during a blocking input closes old handle before reopening new user.
+    foreground_user = 7;switch_user_during_read = true;
+    mic.stop_.store(false);mic.mic_finished_.store(false);mic.mic_closed_.store(256);
+    mic.mic_command_.store(2);opens = reads = closes = sleeps = 0;
+    mic.mic_run();
+    assert(opens == 2 && reads == 2 && closes == 2 && last_open_user == 9);
+    // Missing foreground symbol: attempt once, then capture with startup user.
+    foreground_missing = true;foreground_resolutions = 0;reads_before_revoke = 4;
+    mic.user_ = 11;
+    mic.stop_.store(false);mic.mic_finished_.store(false);mic.mic_closed_.store(256);
+    mic.mic_command_.store(2);opens = reads = closes = sleeps = 0;
+    mic.mic_run();
+    assert(foreground_resolutions == 1 && last_open_user == 11 && opens == 1 && reads == 4);
+    assert(closes == 1 && mic.mic_closed_.load() == (std::uint64_t{3} << 32));
+    foreground_missing = false;reads_before_revoke = 1;
     // Persistent failures still acknowledge revoke after exactly three attempts.
     mic.stop_.store(false); mic.mic_finished_.store(false); mic.mic_closed_.store(256);
     mic.mic_command_.store(2); opens = reads = closes = sleeps = close_logs = 0;

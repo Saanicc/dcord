@@ -116,5 +116,80 @@ int main()
         assert(requests.size() == 1 && requests[0].kind == discord::Request::Kind::set_pref);
         assert(requests[0].content == (input_device ? "microphone" : "speaker") && requests[0].value == 1);
     }
-    puts("Call audio: panel/list back, input/output requests, USB ordering, hot unplug, reopen, relay dialog/ignore/directions/pending guard passed");
+
+    // R10-7: audio picker tracks focus by stable device identity across hotplug;
+    // when the focused device disappears, Confirm does nothing until navigation.
+    {
+        s.prefs.overlay = true;
+        s.prefs.speaker = s.prefs.microphone = 0;
+        s.overlay_pick = {};
+        s.bt.name.clear();
+        s.voice.usb_devices = {{1, 2, "USB DAC A", true, false, false, false, ""},
+                               {3, 4, "USB DAC B", true, false, false, false, ""}};
+        room.open("call");
+        move(hui::Direction::right); move(hui::Direction::right);
+        assert(press(hui::Action::confirm)); // Audio panel
+        move(hui::Direction::down);          // Output device row
+        assert(press(hui::Action::confirm)); // Output list: [Automatic, TV, DAC A, DAC B]
+        move(hui::Direction::down);          // TV
+        move(hui::Direction::down);          // DAC A
+        move(hui::Direction::down);          // DAC B (index 3)
+
+        // Hotplug removes DAC A above focused DAC B: focus follows DAC B to index 2.
+        s.voice.usb_devices.erase(s.voice.usb_devices.begin());
+        requests.clear();
+        assert(press(hui::Action::confirm));
+        assert(requests.size() == 3);
+        assert(requests[0].content == "usb_out_vid" && requests[0].value == 3);
+        assert(requests[1].content == "usb_out_pid" && requests[1].value == 4);
+        assert(requests[2].content == "speaker" && requests[2].value == 4);
+
+        // Hotplug inserts Bluetooth headset above focused USB device: focus stays on USB device.
+        s.prefs.speaker = 0;
+        s.voice.usb_devices = {{3, 4, "USB DAC B", true, false, false, false, ""}};
+        assert(press(hui::Action::confirm)); // Reopen Output list: [Automatic, TV, DAC B]
+        move(hui::Direction::down);          // TV
+        move(hui::Direction::down);          // DAC B (index 2)
+        s.bt.name = "AirPods";               // List becomes [Automatic, TV, AirPods, DAC B]
+        requests.clear();
+        assert(press(hui::Action::confirm));
+        assert(requests.size() == 3);
+        assert(requests[0].content == "usb_out_vid" && requests[0].value == 3);
+        assert(requests[1].content == "usb_out_pid" && requests[1].value == 4);
+        assert(requests[2].content == "speaker" && requests[2].value == 4);
+
+        // Focused USB device disappears: Confirm must do nothing on every frame until user navigates.
+        s.prefs.speaker = 0;
+        s.bt.name.clear();
+        s.voice.usb_devices = {{3, 4, "USB DAC B", true, false, false, false, ""}};
+        assert(press(hui::Action::confirm)); // Reopen Output list: [Automatic, TV, DAC B]
+        move(hui::Direction::down);          // TV
+        move(hui::Direction::down);          // DAC B
+        s.voice.usb_devices.clear();         // DAC B disappears; list is now [Automatic, TV]
+        requests.clear();
+        assert(press(hui::Action::confirm)); // First Confirm: ignored, list stays open
+        assert(requests.empty());
+        assert(press(hui::Action::confirm)); // Second Confirm without navigation: still ignored
+        assert(requests.empty());
+        move(hui::Direction::up);            // Navigate onto TV (previous live item)
+        assert(press(hui::Action::confirm)); // Now Confirm selects TV
+        assert(requests.size() == 1 && requests[0].content == "speaker" && requests[0].value == 1);
+
+        // Focused Bluetooth device disappears: Confirm ignored until navigation.
+        s.prefs.speaker = 0;
+        s.bt.name = "AirPods";
+        assert(press(hui::Action::confirm)); // Reopen Output list: [Automatic, TV, AirPods]
+        move(hui::Direction::down);          // TV
+        move(hui::Direction::down);          // AirPods
+        s.bt.name.clear();                   // AirPods disconnects
+        requests.clear();
+        assert(press(hui::Action::confirm));
+        assert(requests.empty());
+        assert(press(hui::Action::confirm));
+        assert(requests.empty());
+        move(hui::Direction::down);          // Navigate wraps to Automatic
+        assert(press(hui::Action::confirm));
+        assert(requests.size() == 1 && requests[0].content == "speaker" && requests[0].value == 0);
+    }
+    puts("Call audio: panel/list back, input/output requests, USB ordering, hot unplug, identity focus, reopen, relay dialog/ignore/directions/pending guard passed");
 }

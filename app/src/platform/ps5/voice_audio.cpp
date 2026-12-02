@@ -198,6 +198,10 @@ void *VoiceAudio::link_main(void *self)
 void VoiceAudio::mic_run()
 {
     int handle = -1;
+    int opened_user = -1;
+    using Foreground = int (*)(int *);
+    Foreground foreground = nullptr;
+    bool foreground_attempted = false;
     bool reported = false; // the first failure to open is logged, then only retried quietly
     std::int64_t retry_at = 0;
     std::int16_t grain[kGrainFrames];
@@ -216,6 +220,18 @@ void VoiceAudio::mic_run()
             sleep_ms(5);
             continue;
         }
+        if (!foreground_attempted) {
+            foreground_attempted = true;
+            const std::string path = std::string("/") + sceKernelGetFsSandboxRandomWord() +
+                                     "/common/lib/libSceUserService.sprx";
+            const int module = sceKernelLoadStartModule(path.c_str(), 0, nullptr, 0, nullptr, nullptr);
+            resolve(module, "libSceUserService.sprx", "sceUserServiceGetForegroundUser", foreground);
+        }
+        int user = user_;
+        if (foreground && foreground(&user) != 0) user = -1;
+        if (handle >= 0 && user != opened_user) {
+            close_mic(handle);
+        }
         if (handle < 0)
         {
             if (sys::monotonic_us() < retry_at)
@@ -224,8 +240,9 @@ void VoiceAudio::mic_run()
                 continue;
             }
             const MicApi &api = mic_api();
-            if (api.ok())
-                handle = api.open(user_, kPortType, 0, kGrainFrames, kFrequency, kFormatS16Mono);
+            if (api.ok() && user >= 0)
+                handle = api.open(user, kPortType, 0, kGrainFrames, kFrequency, kFormatS16Mono);
+            opened_user = user;
             if (handle < 0)
             {
                 if (!reported)
@@ -247,6 +264,8 @@ void VoiceAudio::mic_run()
             retry_at = sys::monotonic_us() + 1000000;
             continue;
         }
+        int current_user = -1;
+        if (foreground && (foreground(&current_user) != 0 || current_user != opened_user)) continue;
         double sum_sq = 0.0;
         for (const std::int16_t s : grain)
             sum_sq += static_cast<double>(s) * s;
@@ -277,6 +296,7 @@ int VoiceAudio::link_frame(std::uint8_t type, std::uint8_t flags, const std::uin
 {
     if (type == 'C') {
         if (n != 4) return 0;
+        if (!(flags & 1)) playback_.discard_buffered();
         mic_command_.store((std::uint64_t(mic_owner_unpack(data)) << 32) | (flags & 2),
                            std::memory_order_release);
     } else if (type == 'L') {

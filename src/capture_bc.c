@@ -384,6 +384,7 @@ const char *capture_run(const capture_params *p)
         }
         if (stopping && mono_ms() - stop_at > (uint64_t)stop_timeout_ms) {
             LOG("capture: the helper did not finish in %d ms; closing on it", stop_timeout_ms);
+            snprintf(why_text, sizeof why_text, "The capture helper stopped responding.");
             break;
         }
         if (!stopping && mono_ms() - media_at >= (uint64_t)(was_recovering ? recovery_ms :
@@ -502,8 +503,8 @@ const char *capture_run(const capture_params *p)
         }
     }
     free(in);
-    // An explicit helper error survives Stop (especially failed cleanup). Otherwise EOF
-    // after an intentional stop is normal.
+    // An explicit helper error or stop timeout survives Stop (especially failed cleanup).
+    // Otherwise EOF after an intentional stop is normal.
     result = why_text[0] ? why_text : stopping || !p->keep_going() ? NULL : "Capture stopped.";
 out:
     for (unsigned i = 0; i < HELLO_SLOTS; i++)

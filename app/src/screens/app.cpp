@@ -377,11 +377,13 @@ class DiscordApp final : public app::Concept
         // Asked after a call started with the overlay not loaded (the call connects anyway).
         if (overlay_prompt_)
         {
+            if (context_.snapshot.connection == discord::Connection::ready)
+                update_voice_wait(hui::InputFrame{}, dt, feedback, requests);
             if (input.is_pressed(Action::confirm))
             {
                 discord::Request r;
                 r.kind = discord::Request::Kind::overlay_reload;
-                context_.submit(r);
+                requests.push_back(r);
                 feedback.play(hui::audio::Cue::select);
                 overlay_prompt_ = false;
             }
@@ -390,6 +392,10 @@ class DiscordApp final : public app::Concept
                 feedback.play(hui::audio::Cue::modal_close);
                 overlay_prompt_ = false;
             }
+            fade_.target = 1.0f;
+            fade_.update(dt, 16.0f);
+            for (const discord::Request &request : requests)
+                context_.submit(request);
             return;
         }
         // The update card takes the input over any screen (not over a ring or the sign-in).
@@ -688,8 +694,8 @@ class DiscordApp final : public app::Concept
         frame.scene.pop_opacity();
         if (reconnecting && route_ != Route::settings) // over the screen that was up, dimmed
             draw_reconnecting(frame.scene, ink_, context_.snapshot, time_, reconnect_focus_);
-        if (const discord::Call *ring = discord::ringing_call(context_.snapshot);
-            ring && ring->channel_id != dismissed_ring_)
+        const discord::Call *ring = discord::ringing_call(context_.snapshot);
+        if (ring && ring->channel_id != dismissed_ring_)
             draw_incoming(frame.scene, ink_, context_.snapshot, *ring);
         if (quitting_)
             confirm_card(frame.scene, ink_, "Quit Dcord?", kQuitText, "Quit");
@@ -710,7 +716,8 @@ class DiscordApp final : public app::Concept
                          "The PS5 home screen restarts to load it. Your call stays connected and open games keep "
                          "running; reopen this app from the home screen.",
                          "Load", "Not now");
-        update_.draw(context_.snapshot, frame.scene);
+        else if (context_.snapshot.connection == discord::Connection::ready && !ring)
+            update_.draw(context_.snapshot, frame.scene);
     }
 
     std::span<const app::TourStep> tour() const override
