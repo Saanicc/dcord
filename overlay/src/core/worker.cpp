@@ -55,9 +55,10 @@ std::atomic<unsigned> scene_attempts{0},create_attempts{0},text_updates{0},share
 std::atomic<std::uint32_t> last_buttons{0};
 std::atomic<std::uint64_t> last_share_at{0};
 std::atomic<int> game_found{0},root_found{0},widgets_created{0},widget_removed{0};
-std::atomic<bool> gesture_requested{false},options_fired{false},recording_buttons{false},gesture_release{false};
+std::atomic<bool> gesture_requested{false},recording_buttons{false};
 std::atomic<std::uint32_t> opening_buttons{bit_options};
-std::atomic<std::uint64_t> options_since{0};
+std::atomic<std::uint64_t> options_since[8]{};
+std::atomic<bool> options_fired[8]{},gesture_release[8]{};
 // Capture (the app's panel is open): pad_hook ORs newly pressed buttons in and keeps the
 // left stick; the UI thread hands them to app::on_pad.
 std::atomic<bool> capture{false};
@@ -71,11 +72,23 @@ int pad_slot(int device){return device<0?0:device&7;}
 void clear_deferred_down(){
     for(auto& down:deferred_down)down.store(0,std::memory_order_release);
 }
+void set_gesture_release_all(){
+    for(auto& rel:gesture_release)rel.store(true,std::memory_order_release);
+}
 std::atomic<unsigned> pad_logged{0};
 std::uint64_t command_seq=0;                 // UI thread only
 // Holding the game while the panel is open (the system menu's way): the impose status set
 // and controller focus with the system. game_app is whose focus to give back.
-std::atomic<bool> holding{false};
+std::atomic<bool> holding{false},focus_held{false},impose_held{false};
+std::atomic_flag game_busy=ATOMIC_FLAG_INIT;
+unsigned release_attempts=0; // protected by game_busy; no blocking on ShellUI callbacks
+std::uint64_t next_release_ms=0,next_hold_ms=0; // also protected by game_busy
+std::atomic<unsigned> update_active{0},pad_active{0};
+struct ActiveGuard {
+    std::atomic<unsigned>& count;
+    explicit ActiveGuard(std::atomic<unsigned>& c):count(c){count.fetch_add(1,std::memory_order_seq_cst);}
+    ~ActiveGuard(){count.fetch_sub(1,std::memory_order_release);}
+};
 std::atomic<bool> repeat_reset{false}; // capture went on: no button counts as held from before
 std::atomic<int> game_app{-1};
 std::atomic<std::uint64_t> last_input_ms{0};
@@ -101,18 +114,79 @@ static_assert(std::atomic<Update>::is_always_lock_free&&std::atomic<PadCall>::is
 static_assert(sizeof(PadData)==36&&offsetof(PadData,buttons)==4&&offsetof(PadData,down)==12&&
     offsetof(PadData,lx)==20&&offsetof(PadData,ry)==32);
 template<class T>T fn(Function which){return reinterpret_cast<T>(request.functions[which]);}
+struct LogSlot {
+    std::atomic<int> state{0}; // 0 empty, 1 writing, 2 ready
+    char text[384]{};
+};
+constexpr unsigned log_slot_count=32;
+LogSlot log_slots[log_slot_count];
+std::atomic<unsigned> log_cursor{0},log_dropped{0};
+std::atomic_flag log_io_busy=ATOMIC_FLAG_INIT;
+void note_format_line(char* out,std::size_t cap,const char* format,va_list ap){
+    int n=std::snprintf(out,cap,"[overlay-worker pid=%d token=%llu ms=%llu] ",getpid(),
+        (unsigned long long)request.token,(unsigned long long)now_ms());
+    if(n>0&&std::size_t(n)<cap)std::vsnprintf(out+n,cap-std::size_t(n),format,ap);
+}
+void note_vqueue(const char* format,va_list ap){
+    char line[384]{};
+    note_format_line(line,sizeof line,format,ap);
+    const unsigned start=log_cursor.fetch_add(1,std::memory_order_relaxed);
+    for(unsigned i=0;i<log_slot_count;i++){
+        LogSlot& slot=log_slots[(start+i)%log_slot_count];
+        int expected=0;
+        if(slot.state.compare_exchange_strong(expected,1,std::memory_order_acquire,std::memory_order_relaxed)){
+            std::memcpy(slot.text,line,sizeof line);
+            slot.state.store(2,std::memory_order_release);
+            return;
+        }
+    }
+    log_dropped.fetch_add(1,std::memory_order_relaxed);
+}
+// Wait-free bounded enqueue for ShellUI hook paths: never spins or touches disk.
+void note_async(const char* format,...){
+    va_list ap;va_start(ap,format);note_vqueue(format,ap);va_end(ap);
+}
+void note_flush_locked(FILE* f){
+    for(auto& slot:log_slots){
+        if(slot.state.load(std::memory_order_acquire)!=2)continue;
+        if(f)std::fprintf(f,"%s\n",slot.text);
+        slot.state.store(0,std::memory_order_release);
+    }
+    const unsigned dropped=log_dropped.exchange(0,std::memory_order_relaxed);
+    if(dropped&&f)std::fprintf(f,"[overlay-worker pid=%d token=%llu ms=%llu] LOG dropped=%u\n",
+        getpid(),(unsigned long long)request.token,(unsigned long long)now_ms(),dropped);
+}
+void note_flush(){
+    bool pending=log_dropped.load(std::memory_order_relaxed)!=0;
+    for(unsigned i=0;!pending&&i<log_slot_count;i++)
+        if(log_slots[i].state.load(std::memory_order_acquire)==2)pending=true;
+    if(!pending||log_io_busy.test_and_set(std::memory_order_acquire))return;
+    char p[256];FILE* f=path(p,sizeof p,worker_logs,"overlay-worker.log")?std::fopen(p,"a"):nullptr;
+    if(f)f=rotate_log(f,p);
+    note_flush_locked(f);
+    if(f)std::fclose(f);
+    log_io_busy.clear(std::memory_order_release);
+}
 void note(const char* format,...){
-    // The relay thread and the UI/pad hooks log concurrently: one writer at a time, so two
-    // writers can't both rotate and replace the backup. Spin lock: the worker imports no pthread.
-    static std::atomic_flag busy=ATOMIC_FLAG_INIT;
-    while(busy.test_and_set(std::memory_order_acquire)){}
+    // Non-blocking try-lock: if another thread holds disk I/O, queue the line
+    // instead of spinning behind filesystem latency or rotation.
+    va_list ap;va_start(ap,format);
+    if(log_io_busy.test_and_set(std::memory_order_acquire)){
+        note_vqueue(format,ap);
+        va_end(ap);
+        return;
+    }
+    char line[384]{};
+    note_format_line(line,sizeof line,format,ap);
+    va_end(ap);
     char p[256];FILE* f=path(p,sizeof p,worker_logs,"overlay-worker.log")?std::fopen(p,"a"):nullptr;
     if(f)f=rotate_log(f,p);
     if(f){
-        std::fprintf(f,"[overlay-worker pid=%d token=%llu ms=%llu] ",getpid(),(unsigned long long)request.token,(unsigned long long)now_ms());
-        va_list ap;va_start(ap,format);std::vfprintf(f,format,ap);va_end(ap);std::fputc('\n',f);std::fclose(f);
+        note_flush_locked(f);
+        std::fprintf(f,"%s\n",line);
+        std::fclose(f);
     }
-    busy.clear(std::memory_order_release);
+    log_io_busy.clear(std::memory_order_release);
 }
 void* invoke(Method* method,void* instance,void** args,bool& ok){
     void* exception=nullptr;void* result=fn<void*(*)(void*,void*,void**,void**)>(RuntimeInvoke)(method,instance,args,&exception);
@@ -144,7 +218,7 @@ bool describe_exception(const char* what,void* exception){
     if(!exception)return true;
     void* type=fn<void*(*)(void*)>(ObjectClass)(exception);
     const char* name=type?fn<const char*(*)(void*)>(ClassNameGet)(type):nullptr;
-    note("EXC %s type=%s",what,name?name:"?");
+    note_async("EXC %s type=%s",what,name?name:"?");
     return false;
 }
 // value: for value-type parameters a pointer to the bytes; for reference
@@ -173,9 +247,9 @@ Method* method_taking(void* klass,const char* name,const char* param){
 bool prop_get_object(void* klass,void* obj,const char* name,void** out){
     if(!klass||!obj||!out)return false;
     void* prop=fn<void*(*)(void*,const char*)>(ClassProperty)(klass,name);
-    if(!prop){note("PROP miss get %s",name);return false;}
+    if(!prop){note_async("PROP miss get %s",name);return false;}
     Method* getter=fn<Method*(*)(void*)>(PropertyGetter)(prop);
-    if(!getter){note("PROP write-only %s",name);return false;}
+    if(!getter){note_async("PROP write-only %s",name);return false;}
     void* exception=nullptr;bool ok=false;
     void* result=invoke_ex(getter,obj,nullptr,ok,&exception);
     if(!ok){describe_exception(name,exception);return false;}
@@ -191,9 +265,9 @@ bool prop_get_bool(void* klass,void* obj,const char* name,bool* out){
 bool prop_set(void* klass,void* obj,const char* name,void* value){
     if(!klass||!obj)return false;
     void* prop=fn<void*(*)(void*,const char*)>(ClassProperty)(klass,name);
-    if(!prop){note("PROP miss %s",name);return false;}
+    if(!prop){note_async("PROP miss %s",name);return false;}
     Method* setter=fn<Method*(*)(void*)>(PropertySetter)(prop);
-    if(!setter){note("PROP read-only %s",name);return false;}
+    if(!setter){note_async("PROP read-only %s",name);return false;}
     void* args[1];args[0]=value;void* exception=nullptr;bool ok=false;
     invoke_ex(setter,obj,args,ok,&exception);
     if(!ok){describe_exception(name,exception);return false;}
@@ -204,9 +278,9 @@ bool prop_set_int(void* k,void* o,const char* n,int v){return prop_set(k,o,n,&v)
 bool prop_get_float(void* klass,void* obj,const char* name,float& out){
     if(!klass||!obj)return false;
     void* prop=fn<void*(*)(void*,const char*)>(ClassProperty)(klass,name);
-    if(!prop){note("PROP miss get %s",name);return false;}
+    if(!prop){note_async("PROP miss get %s",name);return false;}
     Method* getter=fn<Method*(*)(void*)>(PropertyGetter)(prop);
-    if(!getter){note("PROP write-only %s",name);return false;}
+    if(!getter){note_async("PROP write-only %s",name);return false;}
     void* exception=nullptr;bool ok=false;
     void* result=invoke_ex(getter,obj,nullptr,ok,&exception);
     if(!ok||!result){describe_exception(name,exception);return false;}
@@ -341,13 +415,13 @@ void* engine_add_panel(void*,const oui::Rect* r,const oui::Color* c){
        !prop_set_float(class_panel,panel,"Y",r->y)||
        !prop_set_float(class_panel,panel,"Width",r->w)||
        !prop_set_float(class_panel,panel,"Height",r->h)||
-       !prop_set_int(class_panel,panel,"Visible",shown)){note("UI panel props failed");return nullptr;}
+       !prop_set_int(class_panel,panel,"Visible",shown)){note_async("UI panel props failed");return nullptr;}
     // Alpha inside the colour (Opacity would fade the children too).
     no_skin(class_panel,panel);
     UiColor back=ui_color(*c);
     (void)prop_set(class_panel,panel,"BackgroundColor",&back);
     hook_diag::stage(hook_diag::add_panel,3); // attach
-    if(!append_child(root,panel)){note("UI panel attach failed");return nullptr;}
+    if(!append_child(root,panel)){note_async("UI panel attach failed");return nullptr;}
     std::uint32_t id=slot_store(panel,false);
     return id?reinterpret_cast<void*>(std::uintptr_t(id)):nullptr;}
 // Kabuki's 12.x label recipe (Font and TextColor were left out of the first 13.00 runs):
@@ -392,9 +466,9 @@ void* engine_add_label(void*,void* parent,const oui::Rect* r,const char* text){
        !prop_set_float(class_label,label,"Height",r->h)||
        !prop_set_int(class_label,label,"Visible",shown)||
        !prop_set(class_label,label,"Text",fn<void*(*)(void*,const char*)>(StringNew)(domain,text))){
-        note("UI label props failed");return nullptr;}
+        note_async("UI label props failed");return nullptr;}
     hook_diag::stage(hook_diag::add_label,3); // attach
-    if(!append_child(owner,label)){note("UI label attach failed");return nullptr;}
+    if(!append_child(owner,label)){note_async("UI label attach failed");return nullptr;}
     std::uint32_t id=slot_store(label,true);
     return id?reinterpret_cast<void*>(std::uintptr_t(id)):nullptr;}
 bool engine_set_text(void*,void* widget,const char* text){
@@ -425,36 +499,111 @@ float engine_screen_w(void*){
     hook_diag::Scope diagnostic(hook_diag::screen_w);return ui_screen_w;}
 float engine_screen_h(void*){
     hook_diag::Scope diagnostic(hook_diag::screen_h);return ui_screen_h;}
+bool release_game_locked(const char* why);
 void hold_game(){
-    if(holding.load()||!request.functions[SetControllerFocus])return;
-    int app=request.functions[RunningBigApp]?fn<int(*)()>(RunningBigApp)():-1;
-    int impose=request.functions[SetImposeStatus]?fn<int(*)(int)>(SetImposeStatus)(1):-1;
-    int focus=request.shell_app>0?fn<int(*)(int)>(SetControllerFocus)(request.shell_app):-1;
-    note("HOLD game=%x shell=%x impose=%x focus=%x",app,unsigned(request.shell_app),impose,focus);
-    game_app.store(app);last_input_ms.store(now_ms());holding.store(true);
+    if(teardown.load(std::memory_order_acquire)||!enabled.load(std::memory_order_acquire)||
+       !request.functions[SetControllerFocus]||!request.functions[RunningBigApp])return;
+    if(game_busy.test_and_set(std::memory_order_acquire))return;
+    const auto now=now_ms();
+    if(teardown.load(std::memory_order_acquire)||!enabled.load(std::memory_order_acquire)||
+       (request.shell_app>0?focus_held.load(std::memory_order_acquire):holding.load(std::memory_order_acquire))||now<next_hold_ms){
+        game_busy.clear(std::memory_order_release);return;
+    }
+    next_hold_ms=now+200;
+    const int app=fn<int(*)()>(RunningBigApp)();
+    if(app<=0){
+        note_async("HOLD skipped game=%x shell=%x",unsigned(app),unsigned(request.shell_app));
+        game_busy.clear(std::memory_order_release);return;
+    }
+    const int impose=impose_held.load(std::memory_order_acquire)?0:
+        (request.functions[SetImposeStatus]?fn<int(*)(int)>(SetImposeStatus)(1):-1);
+    const int focus=request.shell_app>0?fn<int(*)(int)>(SetControllerFocus)(request.shell_app):-1;
+    note_async("HOLD game=%x shell=%x impose=%x focus=%x",app,unsigned(request.shell_app),impose,focus);
+    const bool have_impose=request.functions[SetImposeStatus]&&impose>=0;
+    const bool have_focus=request.shell_app>0&&focus>=0;
+    if(!have_impose&&!have_focus){game_busy.clear(std::memory_order_release);return;}
+    // Publish every acquired resource before any rollback, including failed focus acquisition.
+    game_app.store(app,std::memory_order_release);
+    impose_held.store(have_impose,std::memory_order_release);
+    focus_held.store(have_focus,std::memory_order_release);
+    release_attempts=0;next_release_ms=0;
+    holding.store(have_impose||have_focus,std::memory_order_release);
+    // A callback may outlive the drain timeout. It must undo its own late acquisition.
+    if(teardown.load(std::memory_order_acquire)||!enabled.load(std::memory_order_acquire)){
+        capture.store(false,std::memory_order_release);
+        (void)release_game_locked("late hold");
+    }else if(request.shell_app>0&&!have_focus){
+        (void)release_game_locked("focus failed");
+        holding.store(false,std::memory_order_release); // allow a paced focus retry with impose still held
+    }
+    game_busy.clear(std::memory_order_release);
 }
-void release_game(const char* why){
-    if(!holding.exchange(false))return;
-    int app=game_app.load();
-    int focus=app>0?fn<int(*)(int)>(SetControllerFocus)(app):-1;
-    int impose=request.functions[SetImposeStatus]?fn<int(*)(int)>(SetImposeStatus)(0):-1;
-    note("RELEASE (%s) game=%x focus=%x impose=%x",why,app,focus,impose);
+bool release_game_locked(const char* why){
+    const auto now=now_ms();
+    const int app=game_app.load(std::memory_order_acquire);
+    int focus=0,impose=0;
+    bool final_attempt=false;
+    if(focus_held.load(std::memory_order_acquire)||impose_held.load(std::memory_order_acquire)){
+        if(now<next_release_ms)return false;
+        final_attempt=release_attempts==2;
+        if(release_attempts<3)++release_attempts;
+        next_release_ms=now+(release_attempts>=3?2000:200);
+        if(focus_held.load(std::memory_order_acquire)){
+            const bool gone=request.functions[RunningBigApp]&&fn<int(*)()>(RunningBigApp)()!=app;
+            focus=gone?-1:(app>0?fn<int(*)(int)>(SetControllerFocus)(app):-1);
+            if(focus>=0||gone||release_attempts>=3){
+                focus_held.store(false,std::memory_order_release);
+                if(focus<0){
+                    holding.store(false,std::memory_order_release);
+                    note_async("RELEASE dropping focus game=%x gone=%d attempts=%u",app,int(gone),release_attempts);
+                }
+            }
+        }
+        if(impose_held.load(std::memory_order_acquire)){
+            impose=request.functions[SetImposeStatus]?fn<int(*)(int)>(SetImposeStatus)(0):-1;
+            if(impose>=0)impose_held.store(false,std::memory_order_release);
+        }
+        if((focus>=0&&impose>=0)||release_attempts==1)
+            note_async("RELEASE (%s) game=%x focus=%x impose=%x",why,app,focus,impose);
+    }
+    const bool done=!focus_held.load(std::memory_order_acquire)&&!impose_held.load(std::memory_order_acquire);
+    if(done||release_attempts>=3){
+        holding.store(false,std::memory_order_release);
+        if(final_attempt&&!done)
+            note_async("RELEASE retry bound; unblocking pads game=%x",app);
+        if(done)game_app.store(-1,std::memory_order_release);
+    }
+    return done;
+}
+bool release_game(const char* why,bool retry=false,bool background=false){
+    if(game_busy.test_and_set(std::memory_order_acquire))return false;
+    // Re-check under the same lock as hold_game: the panel may have opened
+    // after a retry caller observed capture=false.
+    const bool skip=retry&&(capture.load(std::memory_order_acquire)||
+        (release_attempts>=3&&!background));
+    const bool done=!skip&&release_game_locked(why);
+    if(done)next_hold_ms=0; // a completed close permits an immediate new opening
+    game_busy.clear(std::memory_order_release);
+    return done;
 }
 bool engine_set_capture(void*,bool on){
     hook_diag::Scope diagnostic(hook_diag::set_capture);
     clear_deferred_down();
-    if(on)repeat_reset.store(true,std::memory_order_release);
+    if(on){
+        repeat_reset.store(true,std::memory_order_release);
+        last_input_ms.store(now_ms(),std::memory_order_release);
+    }
     if(on&&!capture.load(std::memory_order_relaxed))pending_down.store(0,std::memory_order_relaxed);
     capture.store(on,std::memory_order_release);
     hook_diag::stage(hook_diag::set_capture,2); // focus / impose
-    if(on)hold_game();else release_game("closed");
+    if(on)hold_game();else(void)release_game("closed");
     return true;}
 bool engine_send(void*,const char* text){
     hook_diag::Scope diagnostic(hook_diag::send);
     if(!text)return false;
     Command c;c.seq=now_ms()*64+(++command_seq%64); // grows across runs too
     std::snprintf(c.text,sizeof c.text,"%s",text);
-    note("COMMAND %s",c.text);
+    note_async("COMMAND %s",c.text);
     hook_diag::stage(hook_diag::send,2); // existing command write
     return write_file(worker_dir,"cmd.bin",c);}
 // A label's text width in px (PUI lays it out from the font), or -1 when it cannot say.
@@ -466,7 +615,7 @@ float engine_text_width(void*,void* widget){
     if(!ok){describe_exception("GetTextWidth",exception);return -1;}
     void* v=boxed?fn<void*(*)(void*)>(ObjectUnbox)(boxed):nullptr;
     float w=-1;if(v)std::memcpy(&w,v,4);
-    static int logged=0;if(logged<8){logged++;note("TEXT width=%.1f",w);}
+    static int logged=0;if(logged<8){logged++;note_async("TEXT width=%.1f",w);}
     return w;}
 bool engine_send_text(void*,const char* text,const char* channel){
     hook_diag::Scope diagnostic(hook_diag::send_text);
@@ -476,7 +625,7 @@ bool engine_send_text(void*,const char* text,const char* channel){
     box.seq=now_ms()*64+(++command_seq%64);box.len=std::uint32_t(n);
     std::memset(box.channel,0,sizeof box.channel);if(c)std::memcpy(box.channel,channel,c);
     std::memset(box.text,0,sizeof box.text);std::memcpy(box.text,text,n);
-    note("SEND %u bytes",box.len);
+    note_async("SEND %u bytes",box.len);
     hook_diag::stage(hook_diag::send_text,2); // existing outbox write
     return write_file(worker_dir,"send.bin",box);}
 // Kabuki's picture recipe: an ImageBox whose Image is an ImageAsset made from "file://path".
@@ -513,14 +662,14 @@ void* engine_add_image(void*,const oui::Rect* r,const char* path){
     if(!prop_set_int(class_image,box,"Focusable",no)||
        !prop_set_float(class_image,box,"X",r->x)||!prop_set_float(class_image,box,"Y",r->y)||
        !prop_set_float(class_image,box,"Width",r->w)||!prop_set_float(class_image,box,"Height",r->h)||
-       !prop_set_int(class_image,box,"Visible",shown)){note("UI image props failed");return nullptr;}
+       !prop_set_int(class_image,box,"Visible",shown)){note_async("UI image props failed");return nullptr;}
     (void)prop_set_int(class_image,box,"DisposeImageOutOfScreen",no);
     (void)prop_set_int(class_image,box,"ImageScaleType",stretch);
     no_skin(class_image,box);
-    if(!append_child(root,box)){note("UI image attach failed");return nullptr;}
+    if(!append_child(root,box)){note_async("UI image attach failed");return nullptr;}
     std::uint32_t id=slot_store(box,false);
     void* widget=id?reinterpret_cast<void*>(std::uintptr_t(id)):nullptr;
-    if(widget&&path&&path[0]&&!engine_set_image(nullptr,widget,path))note("UI image %s not shown",path);
+    if(widget&&path&&path[0]&&!engine_set_image(nullptr,widget,path))note_async("UI image %s not shown",path);
     return widget;}
 bool engine_set_tint(void*,void* widget,const oui::Color* c){
     hook_diag::Scope diagnostic(hook_diag::set_tint);
@@ -560,13 +709,13 @@ bool engine_set_hold(void*,int ms){
 bool engine_set_open(void*,int mode,std::uint32_t combo){
     hook_diag::Scope diagnostic(hook_diag::set_open);
     const auto mask=oui::open_buttons(mode,combo);
-    if(opening_buttons.exchange(mask)!=mask)gesture_release.store(true);
+    if(opening_buttons.exchange(mask)!=mask)set_gesture_release_all();
     return true;}
 bool engine_set_recording(void*,bool on){
     hook_diag::Scope diagnostic(hook_diag::set_recording);
     clear_deferred_down();
     recording_buttons.store(on,std::memory_order_release);
-    gesture_release.store(true,std::memory_order_release);
+    set_gesture_release_all();
     gesture_requested.store(false,std::memory_order_release);
     pending_down.store(0,std::memory_order_release);
     return true;}
@@ -609,27 +758,27 @@ bool try_create(){
     // Kabuki-proven layer: our OWN scene added to Application.RootScene with
     // ScreenRenderOverlay - the Game container scene never renders our widgets.
     void* app=app_handle?fn<void*(*)(std::uint32_t)>(GcTarget)(app_handle):nullptr;
-    if(!app){note("WIDGET no application instance yet");return false;}
+    if(!app){note_async("WIDGET no application instance yet");return false;}
     void* root_scene=nullptr;
-    if(!prop_get_object(class_application,app,"RootScene",&root_scene)){note("WIDGET RootScene missing");return false;}
+    if(!prop_get_object(class_application,app,"RootScene",&root_scene)){note_async("WIDGET RootScene missing");return false;}
     std::uint32_t root_pin=fn<std::uint32_t(*)(void*,int)>(GcNew)(root_scene,1);
-    if(!root_pin){note("WIDGET root scene pin failed");return false;}
+    if(!root_pin){note_async("WIDGET root scene pin failed");return false;}
     void* scene=fn<void*(*)(void*,void*)>(ObjectNew)(domain,class_scene);
-    if(!scene){note("WIDGET scene allocation failed");free_handle(root_pin);return false;}
+    if(!scene){note_async("WIDGET scene allocation failed");free_handle(root_pin);return false;}
     fn<void(*)(void*)>(ObjectInit)(scene);
     std::uint32_t scene_pin=fn<std::uint32_t(*)(void*,int)>(GcNew)(scene,1);
-    if(!scene_pin){note("WIDGET scene pin failed");free_handle(root_pin);return false;}
+    if(!scene_pin){note_async("WIDGET scene pin failed");free_handle(root_pin);return false;}
     int yes=1,no=0;
     if(!prop_set_int(class_scene,scene,"Focusable",no)||
        !prop_set_int(class_scene,scene,"ScreenFixedTransform",yes)||
        !prop_set_int(class_scene,scene,"ScreenRenderOverlay",yes)){
-        note("WIDGET scene flags failed");free_handle(scene_pin);free_handle(root_pin);return false;}
+        note_async("WIDGET scene flags failed");free_handle(scene_pin);free_handle(root_pin);return false;}
     void* root=nullptr;
     if(!prop_get_object(class_scene,scene,"RootWidget",&root)){
-        note("WIDGET scene RootWidget missing");free_handle(scene_pin);free_handle(root_pin);return false;}
+        note_async("WIDGET scene RootWidget missing");free_handle(scene_pin);free_handle(root_pin);return false;}
     std::uint32_t root_widget_pin=fn<std::uint32_t(*)(void*,int)>(GcNew)(root,1);
     if(!root_widget_pin){
-        note("WIDGET root widget pin failed");free_handle(scene_pin);free_handle(root_pin);return false;}
+        note_async("WIDGET root widget pin failed");free_handle(scene_pin);free_handle(root_pin);return false;}
     float screen=0;if(!prop_get_float(class_widget,root,"Width",screen)||screen<=1)screen=1920;
     ui_screen_w=screen;ui_screen_h=1080;
     // Transfer pin ownership to the globals before app::build: engine_add_*
@@ -645,7 +794,7 @@ bool try_create(){
     bool built;
     {hook_diag::Scope callback(hook_diag::build);built=oui::app::build(builder);}
     if(!built){
-        note("WIDGET app build refused");
+        note_async("WIDGET app build refused");
         release_scene_handles(); // the half-built scene was never added to RootScene
         widgets_created.store(-1,std::memory_order_release);
         return false;}
@@ -653,20 +802,20 @@ bool try_create(){
     // object (inherited), exactly like the reference.
     void* root_class=fn<void*(*)(void*)>(ObjectClass)(root_scene);
     Method* add_scene=method_inherited(root_class,"AddScene",1);
-    if(!add_scene){note("WIDGET AddScene method missing");
+    if(!add_scene){note_async("WIDGET AddScene method missing");
         release_scene_handles();
         widgets_created.store(-1,std::memory_order_release);
         return false;}
     void* scene_args[1];scene_args[0]=scene;void* exception=nullptr;bool ok_invoke=false;
     invoke_ex(add_scene,root_scene,scene_args,ok_invoke,&exception);
-    if(!ok_invoke){describe_exception("AddScene",exception);note("WIDGET AddScene failed");
+    if(!ok_invoke){describe_exception("AddScene",exception);note_async("WIDGET AddScene failed");
         release_scene_handles();
         widgets_created.store(-1,std::memory_order_release);
         return false;}
     removal_requested=false;
     bool appended=false;(void)prop_get_bool(class_scene,scene,"IsAppended",&appended);
     widgets_created.store(1,std::memory_order_release);
-    note("WIDGET scene added screen=%.0f appended=%d",screen,appended);
+    note_async("WIDGET scene added screen=%.0f appended=%d",screen,appended);
     return true;}
 // 0 pending (scene removal queued / still appended), 1 done, -1 error.
 // The reference tears the whole scene down via RemoveFromSuperScene and polls
@@ -677,22 +826,22 @@ int remove_widgets(){
         const bool had_scene=scene_handle!=0;
         release_scene_handles();
         free_handle(app_handle);
-        note("WIDGET removed (no scene)");
+        note_async("WIDGET removed (no scene)");
         return had_scene?-1:1;}
     bool appended=false;
-    if(!prop_get_bool(class_scene,scene,"IsAppended",&appended)){note("WIDGET IsAppended unreadable");return 0;}
+    if(!prop_get_bool(class_scene,scene,"IsAppended",&appended)){note_async("WIDGET IsAppended unreadable");return 0;}
     if(appended){
         if(!removal_requested){
             Method* remove=method_inherited(class_scene,"RemoveFromSuperScene",0);
-            if(!remove){note("WIDGET RemoveFromSuperScene missing");return -1;}
+            if(!remove){note_async("WIDGET RemoveFromSuperScene missing");return -1;}
             void* exception=nullptr;bool ok_invoke=false;
             invoke_ex(remove,scene,nullptr,ok_invoke,&exception);
             if(!ok_invoke){describe_exception("RemoveFromSuperScene",exception);return -1;}
-            removal_requested=true;note("WIDGET scene removal requested");}
+            removal_requested=true;note_async("WIDGET scene removal requested");}
         return 0;} // still appended: next UI callback re-checks
     release_scene_handles();
     free_handle(app_handle);
-    note("WIDGET scene removed and handles freed");
+    note_async("WIDGET scene removed and handles freed");
     return 1;
 }
 void update_hook(Object* instance){
@@ -700,7 +849,8 @@ void update_hook(Object* instance){
     hook_diag::stage(hook_diag::upd,2); // original Update
     Update prior=original.load(std::memory_order_acquire);if(prior)prior(instance);
     hook_diag::stage(hook_diag::upd,3); // original returned
-    if(!enabled.load(std::memory_order_acquire))return;
+    ActiveGuard active(update_active);
+    if(!enabled.load(std::memory_order_seq_cst))return;
     auto tick=updates.fetch_add(1,std::memory_order_relaxed)+1;
     hook_diag::stage(hook_diag::upd,4); // scene probe
     if(!root_found.load(std::memory_order_acquire)&&scene_attempts.load()<3&&(tick==1||tick==61||tick==121))observe_scene();
@@ -739,18 +889,23 @@ void update_hook(Object* instance){
     if((tick%text_period_ticks)==0)refresh_text();
     hook_diag::stage(hook_diag::upd,12); // feeds returned / idle watchdog
     oui::Builder builder=ui_builder();
+    if(capture.load(std::memory_order_acquire)&&
+       (request.shell_app>0?!focus_held.load(std::memory_order_acquire):!holding.load(std::memory_order_acquire))&&
+       !teardown.load(std::memory_order_acquire))hold_game();
+    if(!capture.load(std::memory_order_acquire)&&(focus_held.load(std::memory_order_acquire)||impose_held.load(std::memory_order_acquire)))
+        (void)release_game("retry",true);
     bool forced_close=false;
 #ifndef OVERLAY_APP_LAB
-    if(holding.load()&&[&]{
+    if((holding.load(std::memory_order_acquire)||capture.load(std::memory_order_acquire))&&[&]{
         const auto now=now_ms(); // reuse this existing clock read only
         hook_diag::last_upd_ms.store(now,std::memory_order_relaxed);
         // The pad thread can store a newer clock than ours: future input is fresh, not a wrap.
-        const auto last=last_input_ms.load();
+        const auto last=last_input_ms.load(std::memory_order_acquire);
         return now>last&&now-last>hold_idle_ms;
     }()){
         // Nothing reached us for a while: maybe ShellUI sees no pad without focus. Close.
         forced_close=true;
-        release_game("idle");
+        (void)release_game("idle");
         builder.set_recording(false); // discard queued gestures/input before app callbacks
         builder.set_capture(false);
         {hook_diag::Scope callback(hook_diag::gesture);oui::app::on_gesture(oui::Gesture::ForcedClose,builder);}}
@@ -760,7 +915,7 @@ void update_hook(Object* instance){
     hook_diag::stage(hook_diag::upd,14); // tick returned / gesture
     if(gesture_requested.exchange(false,std::memory_order_acq_rel)&&!forced_close){
         {hook_diag::Scope callback(hook_diag::gesture);oui::app::on_gesture(oui::Gesture::Chord,builder);}
-        note("GESTURE chords=%u",chords.load());}
+        note_async("GESTURE chords=%u",chords.load());}
     hook_diag::stage(hook_diag::upd,15); // pad dispatch
     if(capture.load(std::memory_order_acquire)){
         float x=0,y=0;std::uint32_t bx=stick_x.load(std::memory_order_relaxed),by=stick_y.load(std::memory_order_relaxed);
@@ -774,7 +929,7 @@ void note_share(std::uint64_t at){
     unsigned n=share_events.fetch_add(1,std::memory_order_relaxed)+1;
     if(prior&&at>=prior&&at-prior<=350)double_presses.fetch_add(1,std::memory_order_relaxed);
     last_share_at.store(at,std::memory_order_relaxed);
-    if(n<=5||n%50==0)note("SHARE n=%u delta=%lldms buttons=%x",n,(long long)(prior?at-prior:0),
+    if(n<=5||n%50==0)note_async("SHARE n=%u delta=%lldms buttons=%x",n,(long long)(prior?at-prior:0),
         last_buttons.load(std::memory_order_relaxed));
 }
 // Runs on the pad thread; timestamps are explicit for deterministic host tests.
@@ -782,18 +937,26 @@ void poll_open_gesture(std::uint32_t buttons,std::uint64_t now,int device=0){
     const int d=pad_slot(device);
     consumed_buttons[d].fetch_and(buttons,std::memory_order_relaxed);
     const auto mask=opening_buttons.load(std::memory_order_relaxed);
-    if(recording_buttons.load(std::memory_order_acquire)||gesture_release.load(std::memory_order_acquire)){
-        options_since.store(0);options_fired.store(false);
-        if(!buttons&&!recording_buttons.load())gesture_release.store(false);
+    if(recording_buttons.load(std::memory_order_acquire)||gesture_release[d].load(std::memory_order_acquire)){
+        options_since[d].store(0,std::memory_order_relaxed);
+        options_fired[d].store(false,std::memory_order_relaxed);
+        if(!buttons&&!recording_buttons.load(std::memory_order_acquire))
+            gesture_release[d].store(false,std::memory_order_release);
         return;}
     if((buttons&mask)==mask){
-        if(!options_since.load())options_since.store(now);
-        else if(now-options_since.load()>=options_hold_ms.load()&&!options_fired.exchange(true)){
-            if(capture.load()&&mask!=bit_options){
-                deferred_down[d].store(0);consumed_buttons[d].store(mask);
+        const std::uint64_t since=options_since[d].load(std::memory_order_relaxed);
+        if(!since)options_since[d].store(now,std::memory_order_relaxed);
+        else if(now>=since&&now-since>=options_hold_ms.load(std::memory_order_relaxed)&&
+                !options_fired[d].exchange(true,std::memory_order_acq_rel)){
+            if(capture.load(std::memory_order_acquire)&&mask!=bit_options){
+                deferred_down[d].store(0,std::memory_order_release);
+                consumed_buttons[d].store(mask,std::memory_order_release);
             }
-            chords.fetch_add(1);gesture_requested.store(true,std::memory_order_release);}}
-    else{options_since.store(0);options_fired.store(false);}
+            chords.fetch_add(1,std::memory_order_relaxed);
+            gesture_requested.store(true,std::memory_order_release);}}
+    else{
+        options_since[d].store(0,std::memory_order_relaxed);
+        options_fired[d].store(false,std::memory_order_relaxed);}
 }
 PadData pad_hook(int device){
     hook_diag::Scope diagnostic(hook_diag::pad);
@@ -802,7 +965,8 @@ PadData pad_hook(int device){
     PadData data{};
     if(prior)data=prior(device);
     hook_diag::stage(hook_diag::pad,3); // pad read returned
-    if(!input_enabled.load(std::memory_order_acquire))return data;
+    ActiveGuard active(pad_active);
+    if(!input_enabled.load(std::memory_order_seq_cst))return data;
     pad_polls.fetch_add(1,std::memory_order_relaxed);
     // Intercepted is PSM metadata, not a held physical button.
     std::uint32_t buttons=data.buttons&0x7fffffffu;
@@ -815,7 +979,7 @@ PadData pad_hook(int device){
     if(capture.load(std::memory_order_acquire)){
         std::uint32_t down=data.down&~(bit_l3|bit_r3);
         const auto mask=opening_buttons.load(std::memory_order_relaxed);
-        const bool defer=mask!=bit_options&&!recording_buttons.load()&&!gesture_release.load();
+        const bool defer=mask!=bit_options&&!recording_buttons.load(std::memory_order_acquire)&&!gesture_release[d].load(std::memory_order_acquire);
         if(defer){
             down&=~consumed_buttons[d].load();
             deferred_down[d].fetch_or(down&mask&buttons);
@@ -837,11 +1001,11 @@ PadData pad_hook(int device){
             last_input_ms.store(now_ms(),std::memory_order_relaxed);
             pending_down.fetch_or(down,std::memory_order_acq_rel);
             // Calibration evidence: which bit each button is (only Cross, L3, R3 are known).
-            if(pad_logged.fetch_add(1,std::memory_order_relaxed)<200)note("PAD down=%x",down);}
+            if(pad_logged.fetch_add(1,std::memory_order_relaxed)<200)note_async("PAD down=%x",down);}
         std::uint32_t x,y;std::memcpy(&x,&data.lx,4);std::memcpy(&y,&data.ly,4);
         stick_x.store(x,std::memory_order_relaxed);stick_y.store(y,std::memory_order_relaxed);}
     hook_diag::stage(hook_diag::pad,6); // capture returned / quiet pad
-    if(holding.load(std::memory_order_acquire)){
+    if(holding.load(std::memory_order_acquire)||capture.load(std::memory_order_acquire)){
         // ShellUI has the controller for our panel: its own menus get a quiet pad (Kabuki
         // swallows these events too). We read the presses above.
         PadData quiet{};quiet.skip=data.skip;return quiet;}
@@ -894,7 +1058,7 @@ bool resolve_update_methods(){
            !signature(method_append,true,1,kind_void)||!signature(font_ctor,true,3,kind_void)||
            !signature(remove_scene,true,0,kind_void)){
             note("REFUSED widget methods/signature missing append=%p find=%p detach=%p font_ctor=%p",
-                method_append,method_find,font_ctor);return false;}}
+                method_append,method_find,remove_scene,font_ctor);return false;}}
     void* entry=fn<void*(*)(void*)>(CompileMethod)(update);
     note("RESOLVED Update=%p FindContainerSceneByPath=%p RootWidget=%p",entry,find_scene,root_getter);
     if(entry){ // log-only evidence for the hook stage. Never read code bytes:
@@ -1038,6 +1202,12 @@ State run_audio_probe(){
     note("AUDIOPROBE final state=%d (output API result; inspect mic metrics and listen for tone)",int(result));return result;
 }
 #include "relay_worker.inc"
+void drain_callbacks(){
+    enabled.store(false,std::memory_order_seq_cst);
+    input_enabled.store(false,std::memory_order_seq_cst);
+    for(unsigned wait=0;wait<200&&(update_active.load(std::memory_order_acquire)||pad_active.load(std::memory_order_acquire));wait++)
+        usleep(10000);
+}
 State run(){
     if(request.mode==Mode::AudioProbe)return run_audio_probe();
     domain=fn<void*(*)()>(RootDomain)();if(!domain){note("REFUSED root domain missing");return State::Refused;}
@@ -1052,9 +1222,11 @@ State run(){
             if(!resolve_update_methods()||!(entry=resolved_update_entry))break;
             if(request.mode==Mode::Resolve){result=State::Resolved;break;}
             if(!prepare_update_hook(entry))break;
-            enabled.store(true,std::memory_order_release);
-            if(draws(request.mode)&&install_pad_hook())
+            if(draws(request.mode)){
+                if(!install_pad_hook())break;
                 input_enabled.store(true,std::memory_order_release);
+            }
+            enabled.store(true,std::memory_order_release);
             note("OBSERVING Update%s for %s; %s",
                 draws(request.mode)?" plus the app's widgets":"",
                 request.mode==Mode::Service?"as long as the loader's keepalive is fresh":
@@ -1075,13 +1247,20 @@ State run(){
                     k.token==request.token&&k.at_ms<=now+1000&&(k.at_ms>now||now-k.at_ms<keepalive_stale_ms);
                 if(!fresh&&now-began>2*keepalive_stale_ms){note("SERVICE keepalive stale; tearing down");break;}
             } else if(now_ms()>=deadline)break;
-            publish(State::Observing);usleep(200000);
+            publish(State::Observing);
+            for(unsigned slice=0;slice<10;slice++){
+                if(!capture.load(std::memory_order_acquire)&&(focus_held.load(std::memory_order_acquire)||impose_held.load(std::memory_order_acquire)))
+                    (void)release_game("background retry",true,true);
+                if(draws(request.mode))oui::app::pump_io();
+                note_flush();
+                usleep(20000);
+            }
         }
-        if(request.mode==Mode::Service)relay_worker.finish();
+        const bool relay_stopped=request.mode!=Mode::Service||relay_worker.finish();
         if(draws(request.mode)){
             teardown.store(true,std::memory_order_release);
             for(unsigned wait=0;wait<100&&widget_removed.load(std::memory_order_acquire)==0;wait++){
-                publish(State::Observing);usleep(20000);}
+                publish(State::Observing);note_flush();usleep(20000);}
             // CAS so a removal completing on the UI thread in this window is
             // never overwritten by the timeout verdict.
             int stalled=0;
@@ -1095,10 +1274,13 @@ State run(){
         } else {
             result=updates.load()>0&&root_found.load()?State::Passed:State::Failed;
         }
+        if(!relay_stopped)result=State::Failed;
     }while(false);
-    enabled.store(false,std::memory_order_release);
-    input_enabled.store(false,std::memory_order_release);
-    capture.store(false);release_game("teardown"); // never leave the game without its controller
+    drain_callbacks();
+    capture.store(false,std::memory_order_release);
+    // ~3 s covers the 2 s impose backoff after three failed attempts (CodeRabbit #58).
+    for(unsigned attempt=0;attempt<15&&!release_game("teardown",false,true);attempt++)
+        usleep(200000); // pace teardown attempts too; never leave the game without its controller
     auto query=fn<ProtectionQuery>(QueryProtection);
     // Every installed hook gets its removal attempted; a failed one must not
     // short-circuit the rest.
@@ -1110,6 +1292,7 @@ State run(){
     // A pending callback may still use Mono and our trampolines. The module and
     // trampolines stay mapped; widget handles were freed after tree removal.
     fn<void(*)(void*)>(ThreadDetach)(thread);
+    note_flush();
     note("RESULT state=%d updates=%llu pad_polls=%llu share=%u chords=%u doubles=%u game=%d root=%d widgets=%d removed=%d",
         int(result),(unsigned long long)updates.load(),(unsigned long long)pad_polls.load(),share_events.load(),chords.load(),
         double_presses.load(),game_found.load(),root_found.load(),widgets_created.load(),removed);

@@ -116,6 +116,8 @@ class BtStack
     // (unless `stopOnLinkLoss` is off).
     bool wait(const std::function<bool()>& done, std::uint32_t timeoutMs, bool stopOnLinkLoss = true);
     // called about once a second from poll()
+    void setCancel(std::function<bool()> cancel) { m_cancel = std::move(cancel); }
+    bool cancelled() const { return m_cancel && m_cancel(); }
     void setTick(std::function<void()> tick)
     {
         m_tick = std::move(tick);
@@ -295,7 +297,7 @@ class BtStack
     void pushInFlight(std::uint64_t sentAt);   // a packet went out
     void popInFlight();                        // the oldest packet is accounted for
     void sendDisconnect(std::uint16_t handle); // "remote user terminated"
-    void dropAllLinks(std::uint32_t pauseMs);  // Disconnect for every handle a controller could hold
+    void dropAllLinks(std::uint32_t pauseMs);  // Retire the last observed handle, waiting for confirmation
 
     // L2CAP
     void signaling(const std::uint8_t* cmd, int length);
@@ -334,6 +336,7 @@ class BtStack
     FirmwareFamily m_family = FirmwareFamily::Unknown; // for the "scan found nothing" hint
     BdAddr m_local{};
     bool m_localKnown = false;
+    std::function<bool()> m_cancel;
     std::function<void()> m_tick;
     std::uint64_t m_lastTick = 0;
 
@@ -355,6 +358,10 @@ class BtStack
 
     // the link
     BdAddr m_target{};
+    bool m_explicitPeer = false;
+    BdAddr m_lastLinkPeer{};
+    std::uint16_t m_lastLinkHandle = 0;
+    bool m_retired = false;
     BondKey m_key;
     std::string m_peerName;
     std::string m_peerMac;
@@ -385,6 +392,8 @@ class BtStack
     static constexpr int kInFlightSlots = 64;
     std::uint64_t m_inflight[kInFlightSlots] = {};
     int m_ifHead = 0, m_ifCount = 0;
+    bool m_busyLogged = false;
+    std::uint64_t m_busyLogAt = 0;
 
     // L2CAP
     static constexpr int kMaxChannels = 8;

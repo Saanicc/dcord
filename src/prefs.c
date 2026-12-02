@@ -56,6 +56,7 @@ static pref prefs[] = {
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static char file[220];
+static uint64_t overlay_revision, overlay_preview;
 
 static pref *find(const char *key)
 {
@@ -75,6 +76,8 @@ int prefs_loaded(void)
 void prefs_load(const char *data_dir, int32_t user)
 {
     pthread_mutex_lock(&lock);
+    overlay_preview = 0;
+    ++overlay_revision;
     snprintf(file, sizeof file, "%s/prefs-%08x", data_dir, (unsigned)user);
     for (int i = 0; i < COUNT; i++)
         prefs[i].value = prefs[i].def;
@@ -106,6 +109,7 @@ void prefs_load(const char *data_dir, int32_t user)
 // Keep saved integers and accepted ranges for compatibility with older clients.
 static int effective_value(const pref *p)
 {
+    if (!strcmp(p->key, "overlay") && overlay_preview) return 1;
     if (!strcmp(p->key, "golive_method") || !strcmp(p->key, "controller_audio")) return 0;
     if ((!strcmp(p->key, "speaker") || !strcmp(p->key, "microphone")) && p->value == 2) return 1;
     return p->value;
@@ -120,13 +124,8 @@ int prefs_get(const char *key)
     return value;
 }
 
-int prefs_set(const char *key, int value)
+static void save_locked(void)
 {
-    pref *p = find(key);
-    if (!p || value < p->min || value > p->max)
-        return -1;
-    pthread_mutex_lock(&lock);
-    p->value = value;
     char tmp[240];
     snprintf(tmp, sizeof tmp, "%s.tmp", file);
     FILE *f = fopen(tmp, "w");
@@ -139,8 +138,47 @@ int prefs_set(const char *key, int value)
         remove(tmp);
         LOG("prefs: could not save %s", file);
     }
+}
+
+int prefs_set(const char *key, int value)
+{
+    pref *p = find(key);
+    if (!p || value < p->min || value > p->max) return -1;
+    pthread_mutex_lock(&lock);
+    // An explicit overlay or route choice supersedes a pending relay pick.
+    if (!strcmp(key, "overlay") || !strcmp(key, "speaker") || !strcmp(key, "microphone")) {
+        ++overlay_revision;
+        overlay_preview = 0;
+    }
+    p->value = value;
+    save_locked();
     pthread_mutex_unlock(&lock);
     return 0;
+}
+
+uint64_t prefs_overlay_preview(void)
+{
+    pthread_mutex_lock(&lock);
+    overlay_preview = ++overlay_revision;
+    uint64_t token = overlay_preview;
+    pthread_mutex_unlock(&lock);
+    return token;
+}
+
+int prefs_overlay_finish(uint64_t token, const char *route)
+{
+    pthread_mutex_lock(&lock);
+    int owned = token && overlay_preview == token;
+    if (owned) {
+        overlay_preview = 0;
+        if (route) {
+            find("overlay")->value = 1;
+            find(route)->value = 1;
+            save_locked();
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return owned;
 }
 
 cJSON *prefs_json(void)

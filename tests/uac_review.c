@@ -95,9 +95,113 @@ static void clock_dag(void)
 
 }
 
+static int accept_clock_11(const struct uac_format *f, void *ctx)
+{
+    unsigned *calls = (unsigned *)ctx;
+    (*calls)++;
+    return f->clock_source == 11;
+}
+
+static int reject_all_clocks(const struct uac_format *f, void *ctx)
+{
+    (void)f;
+    (*(unsigned *)ctx)++;
+    return 0;
+}
+
+static void playback_feature_bypass(void)
+{
+    // UAC1 topology with IT 1 (USB playback), IT 7 (mic), FU 2 (qualifying),
+    // FU 5 (no volume), Mixer 6 (2 pins), OT 3 (headphones -> FU 2), OT 4 (aux).
+    uint8_t desc[] = {
+        9, 2, 0, 0, 2, 1, 0, 0x80, 50,
+        IFACE(0, 0, 0, 1, 0),
+        9, 0x24, 1, 0, 1, 0, 0, 1, 1,
+        12, 0x24, 2, 1, 1, 1, 0, 2, 3, 0, 0, 0,
+        12, 0x24, 2, 7, 1, 2, 0, 1, 0, 0, 0, 0,
+        10, 0x24, 6, 2, 1, 1, 3, 0, 0, 0,
+        10, 0x24, 6, 5, 1, 1, 0, 0, 0, 0,
+        12, 0x24, 4, 6, 2, 7, 7, 2, 3, 0, 0, 0,
+        9, 0x24, 3, 3, 2, 3, 0, 2, 0,
+        9, 0x24, 3, 4, 1, 3, 0, 7, 0,
+        IFACE(1, 0, 0, 2, 0), IFACE(1, 1, 1, 2, 0),
+        7, 0x24, 1, 1, 1, 1, 0,
+        11, 0x24, 2, 1, 2, 2, 16, 1, 0x80, 0xbb, 0,
+        9, 5, 2, 9, 192, 0, 1, 0, 0,
+    };
+    desc[2] = (uint8_t)(sizeof desc & 0xffu);
+    desc[3] = (uint8_t)(sizeof desc >> 8);
+    // Find Mixer 6 pin 2 offset and OT 4 bSourceID offset.
+    size_t mixer_pin2 = 0, ot4_src = 0;
+    for (size_t off = 9; off < sizeof desc; off += desc[off]) {
+        if (desc[off + 1] == 0x24 && desc[off + 2] == 4 && desc[off + 3] == 6)
+            mixer_pin2 = off + 6;
+        if (desc[off + 1] == 0x24 && desc[off + 2] == 3 && desc[off + 3] == 4)
+            ot4_src = off + 7;
+    }
+    assert(mixer_pin2 && ot4_src);
+
+    struct uac_device dev;
+    assert(uac_parse(desc, sizeof desc, &dev) == 1 && dev.playback.present);
+    // Unrelated OT 4 sourced from mic IT 7: hardware gain on FU 2 is valid.
+    struct uac_feature f = uac_playback_feature(desc, sizeof desc, &dev.playback);
+    assert(f.id == 2 && f.volume_mask == 1 && f.mute == 1);
+
+    // Direct bypass: OT 4 -> IT 1 without FU must disable hardware gain.
+    desc[ot4_src] = 1;
+    assert(uac_playback_feature(desc, sizeof desc, &dev.playback).id == 0);
+
+    // Non-qualifying FU bypass: OT 4 -> FU 5 (no volume) -> IT 1 must disable hardware gain.
+    desc[ot4_src] = 5;
+    assert(uac_playback_feature(desc, sizeof desc, &dev.playback).id == 0);
+
+    // Mixer unrelated to playback (OT 4 -> Mixer 6 -> IT 7 only): still valid.
+    desc[ot4_src] = 6;
+    desc[mixer_pin2] = 7;
+    f = uac_playback_feature(desc, sizeof desc, &dev.playback);
+    assert(f.id == 2);
+
+    // Mixer bypass (OT 4 -> Mixer 6 -> {IT 7, IT 1}): playback leaks past FU 2 -> reject.
+    desc[mixer_pin2] = 1;
+    assert(uac_playback_feature(desc, sizeof desc, &dev.playback).id == 0);
+}
+
+static void clock_select_fallback(void)
+{
+    uint8_t desc[] = {
+        9, 2, 0, 0, 2, 1, 0, 0x80, 50,
+        IFACE(0, 0, 0, 1, 0x20),
+        9, 0x24, 1, 0, 2, 1, 0, 0, 0,
+        8, 0x24, 0x0a, 10, 3, 7, 0, 0,
+        8, 0x24, 0x0a, 11, 3, 7, 0, 0,
+        9, 0x24, 0x0b, 20, 2, 10, 11, 3, 0,
+        17, 0x24, 2, 1, 1, 1, 0, 20, 2, 3, 0, 0, 0, 0, 0, 0, 0,
+        IFACE(1, 0, 0, 2, 0x20), IFACE(1, 1, 1, 2, 0x20),
+        16, 0x24, 1, 1, 0, 1, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0,
+        6, 0x24, 2, 1, 2, 16,
+        7, 5, 1, 0x0d, 192, 0, 1,
+    };
+    desc[2] = (uint8_t)(sizeof desc & 0xffu);
+    desc[3] = (uint8_t)(sizeof desc >> 8);
+    struct uac_device dev;
+    assert(uac_parse(desc, sizeof desc, &dev) == 1 && dev.playback.present);
+    assert(dev.playback.clock_source == 10 && dev.playback.selectors == 1 &&
+           dev.playback.selector_id[0] == 20 && dev.playback.selector_pin[0] == 1);
+
+    unsigned calls = 0;
+    assert(uac_clock_select(desc, sizeof desc, &dev.playback, accept_clock_11, &calls));
+    assert(calls == 2 && dev.playback.clock_source == 11 && dev.playback.selector_pin[0] == 2);
+
+    calls = 0;
+    assert(!uac_clock_select(desc, sizeof desc, &dev.playback, reject_all_clocks, &calls));
+    assert(calls == 2 && dev.playback.clock_source == 11 && dev.playback.selector_pin[0] == 2);
+}
+
 int main(void)
 {
     duplicate_headers();
     clock_dag();
+    playback_feature_bypass();
+    clock_select_fallback();
     return 0;
 }

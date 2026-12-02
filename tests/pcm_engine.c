@@ -11,42 +11,97 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <time.h>
 
 static int fake_level_clock;
-static int64_t fake_level_ms;
+static int64_t fake_level_ms, fake_clock_advance;
 static int engine_clock_gettime(clockid_t clock, struct timespec *t)
 {
     if (!fake_level_clock) return clock_gettime(clock, t);
     t->tv_sec = fake_level_ms / 1000;
     t->tv_nsec = (fake_level_ms % 1000) * 1000000;
+    fake_level_ms += fake_clock_advance; fake_clock_advance = 0;
     return 0;
 }
 
 // Include the real engine to exercise its parser/routing and force partial writes.
 // Deterministic checks run before vau_init() starts the engine thread.
+static ssize_t engine_recv(int fd, void *bytes, size_t count, int flags);
 static ssize_t engine_send(int fd, const void *bytes, size_t count, int flags);
 static int engine_encode(OpusEncoder *encoder, const opus_int16 *pcm, int frames,
                          unsigned char *data, opus_int32 max_bytes);
+#define prefs_overlay_preview engine_prefs_overlay_preview
+#define prefs_overlay_finish engine_prefs_overlay_finish
 #define notify_call_audio engine_notify_call_audio
 #define overlay_reload engine_overlay_reload
 #define overlay_state engine_overlay_state
+#define recv engine_recv
 #define send engine_send
 #define opus_encode engine_encode
 #define clock_gettime engine_clock_gettime
 #include "../src/voice_audio.c"
 #undef clock_gettime
 #undef opus_encode
+#undef recv
 #undef send
 #undef overlay_reload
 #undef overlay_state
+#undef prefs_overlay_preview
+#undef prefs_overlay_finish
 #undef notify_call_audio
+static int check_unarmed_preview, check_unarmed_reload;
+uint64_t prefs_overlay_preview(void);
+uint64_t engine_prefs_overlay_preview(void) {
+    if (check_unarmed_preview) {
+        assert(relay_pick.pending && relay_pick.preference_token == 0);
+        relay_service_check();
+        assert(relay_pick.pending && !strcmp(relay_pick.result, "pending"));
+        check_unarmed_preview = 0;
+    }
+    return prefs_overlay_preview();
+}
+int prefs_overlay_finish(uint64_t token, const char *route);
+int engine_prefs_overlay_finish(uint64_t token, const char *route) {
+    assert(pthread_mutex_trylock(&mu) == 0);pthread_mutex_unlock(&mu);
+    return prefs_overlay_finish(token, route);
+}
 static int reload_result, reload_calls, call_audio_notices;
-void engine_notify_call_audio(void) { ++call_audio_notices; }
+static char last_call_audio_notice[200];
+void engine_notify_call_audio(const char *text)
+{
+    ++call_audio_notices;
+    snprintf(last_call_audio_notice, sizeof last_call_audio_notice, "%s", text ? text : "");
+}
 static const char *test_overlay_state = "reloading";
-int engine_overlay_reload(void) { ++reload_calls; return reload_result; }
-const char *engine_overlay_state(void) { return test_overlay_state; }
+int engine_overlay_reload(void) {
+    assert(pthread_mutex_trylock(&mu) == 0);pthread_mutex_unlock(&mu);
+    if (check_unarmed_reload) {
+        assert(relay_pick.pending && relay_pick.preference_token == 0);
+        relay_service_check();
+        assert(relay_pick.pending && !strcmp(relay_pick.result, "pending"));
+        check_unarmed_reload = 0;
+    }
+    ++reload_calls;return reload_result;
+}
+static int pick_during_overlay_read;
+const char *engine_overlay_state(void) {
+    const char *observed = test_overlay_state;
+    if (pick_during_overlay_read) {
+        pick_during_overlay_read = 0;
+        assert(vau_relay_pick(1) == 0);
+    }
+    return observed;
+}
+
+static int fail_voice_thread_create, voice_thread_create_failures;
+int voice_test_thread_create(pthread_t *thread, const pthread_attr_t *attr,
+                             void *(*entry)(void *), void *context)
+{
+    if (fail_voice_thread_create) { ++voice_thread_create_failures; return EAGAIN; }
+    return pthread_create(thread, attr, entry, context);
+}
 
 static int failed_fd = -1;
 static int partial_fd = -1;
@@ -65,10 +120,17 @@ static int engine_encode(OpusEncoder *encoder, const opus_int16 *pcm, int frames
     return opus_encode(encoder, pcm, frames, data, max_bytes);
 }
 
+static ssize_t engine_recv(int fd, void *bytes, size_t count, int flags)
+{
+    if (fd == udp && fd >= 0) assert(flags & MSG_DONTWAIT);
+    return recv(fd, bytes, count, flags);
+}
+
 static ssize_t engine_send(int fd, const void *bytes, size_t count, int flags)
 {
     if (fd == failed_fd && failed_fd >= 0) { errno = ETIMEDOUT; return -1; }
     if (fd == capture_fd && capture_fd >= 0) {
+        assert(flags & MSG_DONTWAIT);
         uint8_t plain[VAU_MAX_PKT];
         size_t n = voice_gcm_open(key, bytes, count, plain, sizeof plain);
         assert(packet_count < 64 && n > 0);
@@ -215,6 +277,15 @@ static void speech_onsets(void)
     assert(!pre_count && !vad.hang);
     encoded_count = packet_count = 0;
 
+    // R6-16: a timely send stays valid when lock acquisition is delayed past deadline.
+    fake_level_clock = 1;fake_level_ms = 10000;
+    onset_frame(1000);ticket = take_start();
+    fake_level_ms += VAU_SPEAK_WAIT_MS - 1;fake_clock_advance = 2000;
+    vau_speaking_sent(ticket);assert(audio_ok && !start_ticket);
+    fake_clock_advance = 0;fake_level_clock = 0;
+    vau_attach(fds[0], transport_key, 42, "self", 0);
+    encoded_count = packet_count = 0;
+
     // No pre-roll yet: preserve the first VAU_PENDING_FRAMES pending frames; overflow stays bounded.
     for (int i = 0; i < VAU_PENDING_FRAMES + 4; i++) {
         onset_frame(1000 + i);
@@ -325,15 +396,25 @@ static void speaking_wakeup(void)
     close(fds[1]);
 }
 
+static void peer_receive_timeout(int fd)
+{
+    const struct timeval timeout = {.tv_sec = 1};
+    assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) == 0);
+    struct timeval actual = {0};socklen_t size = sizeof actual;
+    assert(getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &actual, &size) == 0);
+    assert(actual.tv_sec == 1 && actual.tv_usec == 0);
+}
+
 static int accept_pair(int usb)
 {
     int fds[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
-    assert(pending_fd == -1);
-    pending_fd = fds[0];
-    pending_ms = now_ms(); // Framed hello needs a second read; start its deadline.
+    peer_receive_timeout(fds[1]);
+    assert(pending_slots[0].fd == -1);
+    pending_slots[0].fd = fds[0];
+    pending_slots[0].at = now_ms(); // Framed hello needs a second read; start its deadline.
     int framed = usb == 3;
-    pending_usb = framed ? 0 : usb;
+    pending_slots[0].role = framed ? 0 : usb;
     char key[CORE_KEY_LEN + 1];
     memset(key, '0', sizeof key);
     if (framed) key[0] = '@';
@@ -341,7 +422,7 @@ static int accept_pair(int usb)
     assert(send(fds[1], key, key_len, 0) == (ssize_t)key_len);
     check_pending();
     if (framed) check_pending();
-    assert(pending_fd == -1);
+    assert(pending_slots[0].fd == -1);
     if (framed) assert(app_framed && audio_clients.app.fd == fds[0]);
     if (usb && !framed && (usb != 2 || relay_client.fd == fds[0])) {
         char ack[2];
@@ -668,11 +749,11 @@ static void route_fallbacks(void)
 {
     for (int choice = 1; choice <= 4; ++choice) {
         route_picks(choice, choice);
-        route_status(choice, "app", 1, choice, "app", 1);
+        route_status(choice, "app", choice != 1 && choice != 2, choice, "app", 1);
     }
     (void)vau_ext_acquire(VAU_EXT_BT);
     route_picks(1, 3); // Explicit app is unavailable, but the BT mic stays explicit.
-    route_status(1, "bluetooth", 1, 3, "bluetooth", 0);
+    route_status(1, "app", 0, 3, "bluetooth", 0);
     int app = accept_pair(0);
     route_status(1, "app", 0, 3, "bluetooth", 0);
     (void)vau_ext_acquire(VAU_EXT_USB);
@@ -734,7 +815,7 @@ static void route_fallbacks(void)
     route_status(1, "app", 0, 3, "bluetooth", 0);
     close(app);
     read_mic();
-    route_status(1, "usb_headset", 1, 3, "bluetooth", 0);
+    route_status(1, "app", 0, 3, "bluetooth", 0);
     vau_ext_release(VAU_EXT_USB);
     vau_ext_release(VAU_EXT_BT);
     route_picks(0, 0);
@@ -917,14 +998,14 @@ static void refused_usb(void)
 {
     int fds[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
-    assert(pending_fd == -1);
-    pending_fd = fds[0];
-    pending_usb = 1;
+    assert(pending_slots[0].fd == -1);
+    pending_slots[0].fd = fds[0];
+    pending_slots[0].role = 1;
     char key[CORE_KEY_LEN];
     memset(key, '0', sizeof key);
     assert(send(fds[1], key, sizeof key, 0) == sizeof key);
     check_pending();
-    assert(pending_fd == -1 && !vau_usb_connected());
+    assert(pending_slots[0].fd == -1 && !vau_usb_connected());
     char ack[2];
     assert(recv(fds[1], ack, sizeof ack, MSG_DONTWAIT) == 0); // No OK/admission.
     close(fds[1]);
@@ -956,21 +1037,21 @@ static void remote_play_reservation(void)
     int usb = accept_pair(1);
     int late[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, late) == 0);
-    pending_fd = late[0];
-    pending_usb = 1;
-    pending_ms = now_ms();
+    pending_slots[0].fd = late[0];
+    pending_slots[0].role = 1;
+    pending_slots[0].at = now_ms();
     char key[CORE_KEY_LEN];
     memset(key, '0', sizeof key);
     assert(send(late[1], key, sizeof key / 2, 0) == sizeof key / 2);
     check_pending();
-    assert(pending_fd == late[0]); // Authentication began before the reservation.
+    assert(pending_slots[0].fd == late[0]); // Authentication began before the reservation.
     assert(vau_remote_play_reserve());
     assert(vau_remote_play_reserved() && vau_usb_blocked());
     assert(!vau_usb_connected() && vau_app_connected());
     assert(!vau_remote_play_reserve()); // Another session cannot steal this lifetime.
     assert(send(late[1], key + sizeof key / 2, sizeof key / 2, 0) == sizeof key / 2);
     check_pending();
-    assert(pending_fd == -1 && !vau_usb_connected());
+    assert(pending_slots[0].fd == -1 && !vau_usb_connected());
     char ack[2];
     assert(recv(late[1], ack, sizeof ack, MSG_DONTWAIT) == 0);
     close(late[1]);
@@ -1105,7 +1186,7 @@ static void relay_transports(void)
     int app = accept_pair(3);
     app_controls();
     uint8_t command[8];
-    assert(recv(app, command, 8, MSG_WAITALL) == 8 && command[0] == 'C' && command[1] == 2);
+    assert(recv(app, command, 8, MSG_WAITALL) == 8 && command[0] == 'C' && (command[1] & 2) == 2);
     // Automatic must clear both staged and wholly unsent framed app playback.
     out_push(pcm);
     assert(app_queue('P', 0, pcm, sizeof pcm) && app_tx_len == sizeof pcm + 4);
@@ -1118,7 +1199,7 @@ static void relay_transports(void)
     int extra = accept_pair(2);
     assert(recv(extra, wire, sizeof wire, MSG_DONTWAIT) == 0); close(extra);
     app_controls();
-    assert(recv(app, command, 8, MSG_WAITALL) == 8 && command[0] == 'C' && command[1] == 0);
+    assert(recv(app, command, 8, MSG_WAITALL) == 8 && command[0] == 'C' && (command[1] & 2) == 0);
     const uint32_t generation = console_mic.generation;
     // App stays connected but suspended. Repeated ticks cannot create overlap.
     for (int i = 0; i < 100; ++i) { app_controls(); relay_controls(); }
@@ -1220,10 +1301,10 @@ static void relay_transports(void)
     relay_controls(); relay_flush();
     assert(recv(relay, wire, 8, MSG_WAITALL) == 8 && wire[1] == 3);
     app = accept_pair(3); app_controls();
-    assert(recv(app, command, 8, MSG_WAITALL) == 8 && command[1] == 0);
+    assert(recv(app, command, 8, MSG_WAITALL) == 8 && (command[1] & 2) == 0);
     close(relay); relay_read(); app_controls();
     assert(relay_client.fd == -1 && input_fd == audio_clients.app.fd && output_fd == audio_clients.app.fd);
-    assert(recv(app, command, 8, MSG_WAITALL) == 8 && command[1] == 2);
+    assert(recv(app, command, 8, MSG_WAITALL) == 8 && (command[1] & 2) == 2);
     unsigned before = st_out_bytes;
     out_push(pcm); out_flush();
     assert(st_out_bytes == before + sizeof pcm);
@@ -1320,7 +1401,7 @@ static void external_mic_handoff(void)
         attached = 1; mute = deaf = system_mute = 0; route_picks(1, 1);
         int app = accept_pair(3); app_controls();
         uint8_t command[8];
-        assert(recv(app, command, 8, MSG_WAITALL) == 8 && command[1] == 2);
+        assert(recv(app, command, 8, MSG_WAITALL) == 8 && (command[1] & 2) == 2);
         (void)vau_ext_acquire(owner); route_picks(1, (int)choice);
         assert(input_owner == (int)owner && console_mic.waiting == MIC_APP);
         int relay = accept_pair(2);
@@ -1348,16 +1429,18 @@ static void relay_picks(void)
     reload_result = 0; test_overlay_state = "reloading";
     assert(vau_relay_pick(1) == 0 && reload_calls == 1 && prefs_get("overlay") == 1);
     assert(vau_relay_pick(0) == -1 && reload_calls == 1);
+    relay_pick_service();
     vau_relay_status status; vau_relay_snapshot(&status);
     assert(status.seq == 1 && status.input && !strcmp(status.result, "pending"));
     int relay = accept_pair(2);
+    relay_pick_service();
     vau_relay_snapshot(&status);
     assert(status.connected && !strcmp(status.result, "ok") && prefs_get("microphone") == 1);
     assert(prefs_get("speaker") == 3);
     close(relay); relay_read();
     assert(prefs_set("overlay", 0) == 0);
     assert(vau_relay_pick(0) == 0);
-    relay_pick.deadline = now_ms() - 1; relay_tick();
+    relay_pick.deadline = now_ms() - 1; relay_tick(); relay_pick_service();
     vau_relay_snapshot(&status);
     assert(status.seq == 2 && !strcmp(status.result, "failed"));
     assert(prefs_get("overlay") == 0 && prefs_get("speaker") == 3 && prefs_get("microphone") == 1);
@@ -1367,8 +1450,28 @@ static void relay_picks(void)
     assert(vau_relay_pick(0) == 0);
     test_overlay_state = "stopped"; relay_tick(); // a slow start is not a failure
     assert(!strcmp(relay_pick.result, "pending") && prefs_get("overlay") == 1);
-    relay_pick.deadline = now_ms() - 1; relay_tick();
+    relay_pick.deadline = now_ms() - 1; relay_tick(); relay_pick_service();
     assert(!strcmp(relay_pick.result, "failed") && prefs_get("overlay") == 0);
+    // The off observation predates the new pick created inside overlay_state().
+    test_overlay_state = "off";
+    pick_during_overlay_read = 1;
+    unsigned old_seq = relay_pick.seq;
+    relay_service_check();
+    assert(relay_pick.seq == old_seq + 1 && relay_pick.pending);
+    assert(!strcmp(relay_pick.result, "pending"));
+    relay_service_check(); // Same sequence: off must still cancel it.
+    assert(!relay_pick.pending && !strcmp(relay_pick.result, "failed"));
+    relay_pick_service();
+    // Reuse leaves an old token: both pre-preview and reload observations stay unarmed.
+    assert(relay_pick.preference_token != 0);
+    check_unarmed_preview = check_unarmed_reload = 1;
+    assert(vau_relay_pick(0) == 0);
+    assert(!check_unarmed_preview && !check_unarmed_reload && relay_pick.pending);
+    assert(relay_pick.preference_token != 0);
+    relay_service_check();
+    assert(!relay_pick.pending && !strcmp(relay_pick.result, "failed"));
+    relay_pick_service();
+    test_overlay_state = "reloading";
     route_picks(0, 0);
 }
 
@@ -1536,6 +1639,7 @@ static void universal_mute(void)
 {
     int fds[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    peer_receive_timeout(fds[1]);
     relay_client.fd = fds[0];
     relay_control = -1;
     input_owner = output_owner = ROUTE_APP;
@@ -2337,45 +2441,337 @@ static void parked_controller_routes(void)
     assert(prefs_set("controller_audio", 0) == 0);
 }
 
+// Publish intent explicitly; virtual service times below do not advance the host clock.
+static void relay_test_call(unsigned call, int64_t start)
+{
+    vau_call_intent(call);
+    if (call) relay_call_deadline = start + 90000;
+}
+
 static void relay_call_notices(void)
 {
     const int64_t start = now_ms();
-    output_owner = input_owner = ROUTE_APP;
-    relay_notice_tick(0, start);
-    test_overlay_state = "running";
+    relay_test_call(0, start);route_picks(1, 1);
     int before = call_audio_notices;
-    relay_notice_tick(1, start);
-    relay_notice_tick(1, start + 89999);
+    relay_test_call(1, start);
+    relay_notice_tick(1, start, "running");
+    relay_notice_tick(1, start + 89999, "running");
     assert(call_audio_notices == before);
-    relay_notice_tick(1, start + 90000);
-    relay_notice_tick(1, start + 100000);
-    assert(call_audio_notices == before + 1); // Deadline fires once despite repeated ticks.
-    test_overlay_state = "off";
-    relay_notice_tick(2, start + 100002); // Direct call switch, no idle engine tick between calls.
-    relay_notice_tick(2, start + 200000);
-    assert(call_audio_notices == before + 2); // Next call can warn again.
-    for (const char **state = (const char *[]){"failed", "error", "off", NULL}; *state; ++state) {
-        relay_notice_tick(0, start);
-        test_overlay_state = *state;
-        output_owner = input_owner = VAU_EXT_BT;
-        relay_notice_tick(1, start);
-        assert(call_audio_notices == before + 2);
-        input_owner = ROUTE_APP; // Either direction using TV / Controller is enough.
-        relay_notice_tick(1, start + 1);
-        relay_notice_tick(1, start + 2);
-        assert(call_audio_notices == before + 3);
-        ++before;
-    }
-    relay_notice_tick(0, start);
-    test_overlay_state = "running";
-    relay_client.fd = 123; // Connected once: the "never connected" deadline no longer applies.
-    relay_notice_tick(1, start);
-    relay_client.fd = -1;
-    relay_notice_tick(1, start + 90000);
+    relay_notice_tick(1, start + 90000, "running");
+    relay_notice_tick(1, start + 100000, "running");
+    assert(call_audio_notices == before + 1);
+    relay_test_call(2, start + 100002); // Direct replacement, no idle service poll.
+    relay_notice_tick(2, start + 100002, "off");
+    relay_notice_tick(2, start + 200000, "off");
     assert(call_audio_notices == before + 2);
-    relay_notice_tick(0, start);
-    test_overlay_state = "reloading";
-    output_owner = input_owner = ROUTE_APP;
+
+    int app = accept_pair(0);(void)vau_ext_acquire(VAU_EXT_BT);
+    for (const char **state = (const char *[]){"failed", "error", "off", NULL}; *state; ++state) {
+        relay_test_call(0, start);route_picks(3, 3);
+        relay_test_call(1, start);before = call_audio_notices;
+        relay_notice_tick(1, start, *state);
+        assert(call_audio_notices == before); // Neither direction uses the console.
+        route_picks(3, 1); // An available console mic keeps its own warning.
+        relay_notice_tick(1, start + 1000, *state);
+        relay_notice_tick(1, start + 2000, *state);
+        assert(call_audio_notices == before + 1);
+    }
+    relay_test_call(0, start);vau_ext_release(VAU_EXT_BT);route_picks(1, 1);
+    // A relay seen earlier does not suppress fallback evaluation after it drops.
+    int relay = accept_pair(2);relay_test_call(1, start);before = call_audio_notices;
+    relay_notice_tick(1, start, "running");
+    close(relay);relay_read();
+    relay_notice_tick(1, relay_call_deadline, "running");
+    assert(call_audio_notices == before + 1);
+    relay_test_call(0, start);close(app);read_mic();route_picks(0, 0);
+}
+
+static void relay_output_fallbacks(void)
+{
+    const int64_t start = now_ms();
+    relay_test_call(0, start);route_picks(1, 1);
+    (void)vau_ext_acquire(VAU_EXT_BT);(void)vau_ext_acquire(VAU_EXT_USB);
+    // Output's idle display stays explicit; input still falls back without a socket.
+    route_status(1, "app", 0, 1, "usb_headset", 1);
+    int before = call_audio_notices;
+    relay_test_call(1, start);
+    relay_notice_tick(1, start, "running");
+    relay_notice_tick(1, start + 89999, "running");
+    assert(call_audio_notices == before);
+    route_status(1, "app", 0, 1, "usb_headset", 1);
+    relay_notice_tick(1, start + 91000, "running");
+    assert(call_audio_notices == before + 1 && strstr(last_call_audio_notice, "switched"));
+    assert(prefs_get("speaker") == 1 && prefs_get("microphone") == 1);
+    route_status(1, "usb_headset", 1, 1, "usb_headset", 1);
+    vau_ext_app_speaker(VAU_EXT_USB, 1);
+    route_status(1, "bluetooth", 1, 1, "usb_headset", 1); // Output-only change.
+    vau_ext_release(VAU_EXT_USB);
+
+    int relay = accept_pair(2);
+    route_status(1, "app", 0, 1, "app", 0);
+    assert(output_fd == relay_client.fd);
+    close(relay);relay_read();
+    // Relay died after the first notice: reselect BT after fresh grace, without another notice.
+    relay_notice_tick(1, relay_call_deadline, "running");
+    route_status(1, "bluetooth", 1, 1, "bluetooth", 1);
+    assert(call_audio_notices == before + 1);
+
+    relay_test_call(0, start + 92000);
+    route_status(1, "app", 0, 1, "bluetooth", 1);
+    before = call_audio_notices;
+    relay_test_call(2, start + 93000);relay_notice_tick(2, start + 93000, "off");
+    assert(call_audio_notices == before + 1 && strstr(last_call_audio_notice, "switched"));
+    assert(prefs_get("speaker") == 1);
+    route_status(1, "bluetooth", 1, 1, "bluetooth", 1);
+    relay_test_call(0, start + 94000);vau_ext_release(VAU_EXT_BT);
+
+    (void)vau_ext_acquire(VAU_EXT_USB);vau_ext_app_speaker(VAU_EXT_USB, 1);
+    before = call_audio_notices;
+    relay_test_call(3, start + 95000);relay_notice_tick(3, start + 95000, "off");
+    assert(call_audio_notices == before + 1 && strstr(last_call_audio_notice, "Load it"));
+    assert(prefs_get("speaker") == 1);
+    route_status(1, "app", 0, 1, "usb_headset", 1);
+    (void)vau_ext_acquire(VAU_EXT_BT);
+    route_status(1, "bluetooth", 1, 1, "usb_headset", 1);
+    relay_notice_tick(3, start + 97000, "off");
+    assert(call_audio_notices == before + 1);
+    relay_test_call(0, start + 98000);
+    route_status(1, "app", 0, 1, "usb_headset", 1);
+
+    route_picks(3, 3);before = call_audio_notices;
+    relay_test_call(5, start + 98500);relay_notice_tick(5, start + 98500, "off");
+    assert(!relay_output_fallback && call_audio_notices == before);
+    route_picks(1, 3);route_status(1, "app", 0, 3, "bluetooth", 0);
+    assert(!relay_output_fallback); // No inherited headset-only failure flag.
+    relay_test_call(0, start + 98500);
+
+    int app = accept_pair(0);route_picks(3, 1);before = call_audio_notices;
+    relay_test_call(4, start + 99000);relay_notice_tick(4, start + 99000, "off");
+    assert(call_audio_notices == before + 1 && strstr(last_call_audio_notice, "console mic"));
+    assert(!relay_output_fallback); // Mic-only console route cannot arm output fallback.
+    relay_test_call(0, start + 100000);close(app);read_mic();
+    vau_ext_release(VAU_EXT_BT);vau_ext_release(VAU_EXT_USB);route_picks(0, 0);
+    console_mic = (mic_owner){0};
+}
+
+static void relay_reconnect_grace(void)
+{
+    assert(!fake_level_clock);fake_level_clock = 1;
+    (void)vau_ext_acquire(VAU_EXT_BT);route_picks(1, 3);
+    const char *transient[] = {"reloading", "stopped", "running"};
+    for (unsigned i = 0; i < 3; ++i) {
+        fake_level_ms = 1000000 + i * 1000000;
+        relay_test_call(10 + i, fake_level_ms);
+        int relay = accept_pair(2);
+        // A long established call must receive a fresh full grace on actual drop.
+        fake_level_ms += 200000;
+        int before = call_audio_notices;
+        close(relay);relay_read();
+        int64_t deadline = relay_call_deadline;
+        assert(deadline == fake_level_ms + RELAY_GRACE_MS);
+        relay_notice_tick(10 + i, fake_level_ms, transient[i]);
+        relay_notice_tick(10 + i, deadline - 1000, transient[i]);
+        route_status(1, "app", 0, 3, "bluetooth", 0);
+        assert(!relay_output_fallback && call_audio_notices == before);
+        relay_notice_tick(10 + i, deadline, transient[i]);
+        assert(relay_output_fallback && call_audio_notices == before + 1);
+        route_status(1, "bluetooth", 1, 3, "bluetooth", 0);
+        relay_test_call(0, fake_level_ms);
+    }
+    const char *terminal[] = {"failed", "error", "off"};
+    for (unsigned i = 0; i < 3; ++i) {
+        fake_level_ms = 5000000 + i * 1000000;
+        relay_test_call(20 + i, fake_level_ms);
+        int relay = accept_pair(2);fake_level_ms += 200000;
+        close(relay);relay_read();int before = call_audio_notices;
+        relay_notice_tick(20 + i, fake_level_ms, "reloading");
+        assert(!relay_output_fallback && call_audio_notices == before);
+        // Terminal states bypass both fresh grace and the ordinary check throttle.
+        relay_notice_tick(20 + i, fake_level_ms, terminal[i]);
+        assert(relay_output_fallback && call_audio_notices == before + 1);
+        relay_test_call(0, fake_level_ms);
+    }
+    vau_ext_release(VAU_EXT_BT);route_picks(0, 0);fake_level_clock = 0;
+}
+
+static void relay_call_lifecycle(void)
+{
+    // Real voice_join owns console mute obligations too. Keep a working user
+    // model installed until they are released; otherwise default user 0 leaks
+    // failed-release retries into threaded_mute's two-user model and shutdown.
+    int (*saved_fg)(int32_t *) = system_mute_fg_hook;
+    int (*saved_get)(int32_t, int *) = system_mute_get_user_hook;
+    int (*saved_switch)(int32_t, int) = system_mute_switch_user_hook;
+    int32_t saved_user = sim_fg_user;
+    assert(!voice_wanted() && !sim_user_muted[0] && !sim_user_fail_mask);
+    sim_fg_user = 0x10000001;
+    system_mute_fg_hook = sim_fg;
+    system_mute_get_user_hook = sim_get_user;
+    system_mute_switch_user_hook = sim_switch_user;
+    int switches = sim_user_switches[0];
+    (void)vau_ext_acquire(VAU_EXT_BT);route_picks(1, 3);
+    voice_join(NULL, "fallback-first");
+    assert(sim_user_muted[0] && sim_user_switches[0] == switches + 1);
+    unsigned first = voice_call_id();assert(first && relay_call_active == first);
+    relay_notice_tick(first, now_ms(), "off");
+    assert(relay_output_fallback && speaker_fallback && output_owner == VAU_EXT_BT);
+    int before = call_audio_notices;
+    int64_t deadline = relay_call_deadline;
+    // Transport churn within this call must not clear fallback or its notice budget.
+    vau_detach();assert(relay_call_active == first && relay_output_fallback);
+    const uint8_t transport_key[32] = {0};
+    vau_attach(-1, transport_key, 42, "self", 0);
+    assert(relay_call_active == first && relay_output_fallback && relay_call_deadline == deadline);
+    vau_detach();
+
+    voice_leave_deferred(); // No service poll between leave and join.
+    assert(!relay_call_active && !relay_output_fallback);
+    route_status(1, "app", 0, 3, "bluetooth", 0);
+    relay_notice_tick(first, now_ms() + 100000, "off"); // Old sample after leave.
+    assert(call_audio_notices == before && !relay_output_fallback);
+    voice_join(NULL, "fallback-second");
+    unsigned second = voice_call_id();assert(second && second != first);
+    assert(relay_call_active == second && !relay_output_fallback && !relay_call_notified);
+    relay_notice_tick(first, now_ms() + 100000, "off"); // Old sample after rejoin.
+    relay_notice_tick(second, now_ms(), "running");
+    assert(call_audio_notices == before && !relay_output_fallback);
+    route_status(1, "app", 0, 3, "bluetooth", 0);
+
+    relay_notice_tick(second, relay_call_deadline, "running");
+    assert(relay_output_fallback && call_audio_notices == before + 1);
+    voice_join(NULL, "fallback-replacement"); // Replacement without leave also clears it.
+    unsigned replacement = voice_call_id();assert(replacement != second);
+    assert(relay_call_active == replacement && !relay_output_fallback);
+    before = call_audio_notices;
+    relay_notice_tick(second, now_ms() + 200000, "off");
+    assert(call_audio_notices == before && !relay_output_fallback);
+    relay_notice_tick(replacement, now_ms(), "off");assert(relay_output_fallback);
+    voice_set_self("r14-self");
+    cJSON *moved = cJSON_Parse("{\"user_id\":\"r14-self\",\"channel_id\":\"fallback-moved\",\"session_id\":\"move-session\"}");
+    assert(moved);voice_on_state(moved);cJSON_Delete(moved);
+    unsigned moved_call = voice_call_id();
+    assert(moved_call != replacement && relay_call_active == moved_call && !relay_output_fallback);
+    before = call_audio_notices;
+    relay_notice_tick(replacement, now_ms() + 200000, "off");
+    assert(call_audio_notices == before && !relay_output_fallback);
+    relay_notice_tick(moved_call, now_ms(), "off");assert(relay_output_fallback);
+    voice_account_reset();assert(!relay_call_active && !relay_output_fallback);
+    before = call_audio_notices;
+    relay_notice_tick(replacement, now_ms() + 200000, "off");
+    assert(call_audio_notices == before && !relay_output_fallback);
+    voice_join("guild", "thread-fail");
+    cJSON *joining = cJSON_Parse("{\"user_id\":\"r14-self\",\"guild_id\":\"guild\",\"channel_id\":\"thread-fail\",\"session_id\":\"fail-session\"}");
+    assert(joining);voice_on_state(joining);cJSON_Delete(joining);
+    unsigned failed_call = voice_call_id();assert(failed_call && relay_call_active == failed_call);
+    fail_voice_thread_create = 1;int failures = voice_thread_create_failures;
+    cJSON *server = cJSON_Parse("{\"token\":\"test\",\"endpoint\":\"never-connect.invalid\"}");
+    assert(server);voice_on_server(server);cJSON_Delete(server);
+    fail_voice_thread_create = 0;
+    assert(voice_thread_create_failures == failures + 1);
+    assert(!voice_wanted() && !relay_call_active && !relay_output_fallback);
+    char *json = voice_state_json();cJSON *state = cJSON_Parse(json);free(json);
+    assert(state && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(state, "state")), "error"));
+    cJSON_Delete(state);
+    // A late state event may fill desired IDs while V_ERROR stays terminal.
+    cJSON *late = cJSON_Parse("{\"user_id\":\"r14-self\",\"channel_id\":\"late-channel\",\"session_id\":\"late-session\"}");
+    assert(late);voice_on_state(late);cJSON_Delete(late);
+    assert(voice_call_id() && !relay_call_active);
+    json = voice_state_json();state = cJSON_Parse(json);free(json);
+    assert(state && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(state, "state")), "error"));
+    cJSON_Delete(state);before = call_audio_notices;
+    relay_notice_tick(failed_call, now_ms() + 200000, "off");
+    assert(!relay_output_fallback && call_audio_notices == before);
+    // Keep the no-poll deferred-leave cases above, but finish this fixture with
+    // a confirmed release before restoring its console hooks or changing users.
+    voice_leave();
+    assert(!voice_wanted() && !sim_user_muted[0] && sim_user_switches[0] == switches + 2);
+    system_mute_fg_hook = saved_fg;
+    system_mute_get_user_hook = saved_get;
+    system_mute_switch_user_hook = saved_switch;
+    sim_fg_user = saved_user;
+    vau_ext_release(VAU_EXT_BT);route_picks(0, 0);
+    voice_op4 request;(void)voice_take_request(&request);
+}
+
+// Wave 3: real engine paths, with no running engine thread or device access.
+static void wave3_audio_lifetime(void)
+{
+    console_mic = (mic_owner){0};
+    route_picks(1, 1);
+    (void)vau_ext_acquire(VAU_EXT_BT);
+    route_status(1, "app", 0, 1, "bluetooth", 1); // R6-3: input availability is unchanged.
+    vau_ext_release(VAU_EXT_BT);
+    int fds[2];assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    peer_receive_timeout(fds[1]);
+    relay_client.fd = fds[0];external_select();
+    attached = 1;mute = 1;deaf = 0;
+    int16_t pcm[2 * VAU_FRAME];memset(pcm, 0x11, sizeof pcm);
+    peers[0].used = 1;peers[0].fifo.primed = 1;vau_fifo_push(&peers[0].fifo, pcm);
+    play();
+    uint8_t wire[4 + sizeof pcm];
+    assert(recv(fds[1], wire, sizeof wire, MSG_WAITALL) == sizeof wire && wire[0] == 'P');
+    for (int gap = 0; gap < 20; ++gap) {
+        play(); // R17-1: every 20 ms gap sends exactly one silent frame.
+        assert(recv(fds[1], wire, sizeof wire, MSG_DONTWAIT) == sizeof wire);
+        assert(wire[0] == 'P');
+        for (size_t i = 4; i < sizeof wire; ++i) assert(wire[i] == 0);
+    }
+    peers[0].fifo.primed = 1;vau_fifo_push(&peers[0].fifo, pcm);play();
+    assert(recv(fds[1], wire, sizeof wire, MSG_WAITALL) == sizeof wire);
+    assert(wire[4] || wire[5]); // Next onset has no new priming gate in the core.
+    const uint8_t telemetry[12] = {1,0,0,0,2,0,0,0,3,0,0,0};
+    assert(relay_frame(NULL, 'T', 0, telemetry, 12));
+    assert(!relay_frame(NULL, 'T', 0, telemetry, 11));
+    // R6-4: deafen clears queued output and peer PCM without losing SSRC mapping.
+    partial_fd = fds[0];partial_left = 0;
+    out_push(pcm);out_flush();out_push(pcm);
+    peers[0].ssrc = 42;vau_fifo_push(&peers[0].fifo, pcm);
+    ext_out.count = 10;
+    vau_set_flags(1, 1);
+    assert(!out_len && !ext_out.count && !peers[0].fifo.count);
+    assert(peers[0].used && peers[0].ssrc == 42);
+    assert(relay_tx_len == 8 && relay_tx[0] == 'C' && !(relay_tx[1] & 1));
+    vau_set_flags(1, 0);
+    const uint8_t key_bytes[32] = {};
+    ext_mic_count = 5;ext_mic_head = 7;
+    vau_attach(-1, key_bytes, 42, "self", 0); // R6-15: same-route attach drops old external PCM.
+    assert(!ext_mic_count && !ext_mic_head);
+    out_push(pcm);ext_out.count = 10;
+    vau_detach();assert(!out_len && !ext_out.count);
+    partial_fd = -1;close(fds[1]);relay_drop();
+    console_mic = (mic_owner){0};route_picks(0, 0);
+}
+
+static void wave3_admission(void)
+{
+    int stalled[2], relay[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, stalled) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, relay) == 0);
+    pending_slots[0] = (audio_pending){.fd=stalled[0], .at=now_ms()};
+    pending_slots[2] = (audio_pending){.fd=relay[0], .role=2, .at=now_ms()};
+    char key_bytes[CORE_KEY_LEN];memset(key_bytes, '0', sizeof key_bytes);
+    assert(send(relay[1], key_bytes, sizeof key_bytes, 0) == sizeof key_bytes);
+    check_pending();
+    assert(pending_slots[0].fd == stalled[0] && relay_client.fd == relay[0]);
+    // Absolute deadline applies even if a complete key arrives after expiry.
+    pending_slots[0].at = now_ms() - 2001;
+    assert(send(stalled[1], key_bytes, sizeof key_bytes, 0) == sizeof key_bytes);
+    check_pending();assert(pending_slots[0].fd == -1 && audio_clients.app.fd == -1);
+    close(stalled[1]);close(relay[1]);relay_drop();console_mic = (mic_owner){0};
+}
+
+// Normal app exit during relay takeover must not strand the revoke barrier.
+static void app_exit_handoff(void)
+{
+    attached = 1;mute = deaf = system_mute = 0;route_picks(1, 1);
+    int app = accept_pair(3);app_controls();
+    assert(mic_owner_granted(&console_mic, MIC_APP));
+    int relay = accept_pair(2);
+    assert(console_mic.waiting == MIC_APP && !mic_owner_granted(&console_mic, MIC_RELAY));
+    close(app);read_mic();relay_controls();
+    assert(!console_mic.waiting && mic_owner_granted(&console_mic, MIC_RELAY));
+    assert(relay_control & 2);
+    close(relay);relay_read();attached = 0;route_picks(0, 0);
 }
 
 int main(void)
@@ -2385,6 +2781,9 @@ int main(void)
     const unsigned char raw[32] = {0};
     assert(core_key_make(directory, raw) == 0);
     prefs_load(directory, 1);
+    wave3_audio_lifetime();
+    wave3_admission();
+    app_exit_handoff();
     selected_input_levels();
     universal_mute();
     speech_onsets();
@@ -2400,6 +2799,9 @@ int main(void)
     }
     parked_controller_routes();
     relay_call_notices();
+    relay_output_fallbacks();
+    relay_reconnect_grace();
+    relay_call_lifecycle();
     partial_playback();
     split_routes();
     route_fallbacks();
@@ -2410,13 +2812,11 @@ int main(void)
     external_mic_handoff();
     relay_picks();
     threaded_mute();
-    int bad = connect_role(VAU_USB_PORT, 0);
-    closed(bad);
+    assert(usb_listen_fd < 0);
     assert(!vau_usb_connected());
     int app = connect_role(VAU_PORT, 1);
     wait_flag(0, 1);
-    int usb = connect_role(VAU_USB_PORT, 1);
-    closed(usb); // Parked bridge never receives an OK or owns the USB interface.
+    // Parked bridge has no listener and cannot own the USB interface.
     wait_flag(1, 0);
     alive(app);
     int replacement = connect_role(VAU_PORT, 1);

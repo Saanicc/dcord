@@ -10,8 +10,10 @@
 #define USB_AUDIO_FRAMES 384u // 8 ms at 48 kHz, at either bus speed
 #define USB_AUDIO_TRANSFERS 4u // per direction: 32 ms queued, 16 ms more than double buffering
 #define USB_AUDIO_PRIME_FRAMES 2400u // 50 ms of game audio
+#define USB_AUDIO_STALE_MS 100u // discard older retained game-audio records
 #define USB_AUDIO_SETTLE_MS 10000u
 #define USB_AUDIO_FADE_FRAMES 240u // 5 ms after startup or a gap
+#define USB_AUDIO_MAX_STREAMS 8u // global cap including active, idle-leased, and closing streams
 
 enum usb_audio_speed { USB_AUDIO_UNKNOWN, USB_AUDIO_FULL, USB_AUDIO_HIGH };
 struct usb_audio_geometry { unsigned packets, samples, bytes; };
@@ -36,13 +38,13 @@ static inline int usb_audio_geometry(const struct uac_format *f, enum usb_audio_
            g->samples * g->packets <= USB_AUDIO_FRAMES;
 }
 
-// Filter before scoring, including when bus speed is not measured yet. Capture
-// retains its existing selection; runtime still checks its geometry and clocks.
+// Filter both playback and capture before scoring, including when bus speed is
+// not measured yet. Asynchronous feedback exclusion applies to output only.
 static inline int usb_audio_playback_usable(const struct uac_format *f, void *context)
 {
     enum usb_audio_speed speed = *(const enum usb_audio_speed *)context;
     struct usb_audio_geometry g;
-    if (f->sync_type == 1 && f->feedback_endpoint) return 0;
+    if (!(f->endpoint & 0x80) && f->sync_type == 1 && f->feedback_endpoint) return 0;
     return speed == USB_AUDIO_UNKNOWN
         ? usb_audio_geometry(f, USB_AUDIO_FULL, &g) || usb_audio_geometry(f, USB_AUDIO_HIGH, &g)
         : usb_audio_geometry(f, speed, &g);
@@ -120,6 +122,36 @@ static inline enum usb_audio_speed usb_audio_measured_speed(unsigned interval, u
     return high == full ? USB_AUDIO_UNKNOWN : high ? USB_AUDIO_HIGH : USB_AUDIO_FULL;
 }
 
+// Resolve ambiguous interval-4 timing (~1000 us/packet) when the format's
+// geometry is supported only at High Speed (never Full Speed).
+static inline enum usb_audio_speed usb_audio_resolve_speed(const struct uac_format *f,
+                                                           uint64_t us, unsigned packets)
+{
+    if (!f) return USB_AUDIO_UNKNOWN;
+    enum usb_audio_speed s = usb_audio_measured_speed(f->interval, us, packets);
+    if (s != USB_AUDIO_UNKNOWN) return s;
+    if (f->interval == 4 && packets >= 16) {
+        double average = (double)us / packets;
+        struct usb_audio_geometry g;
+        if (average >= 600.0 && average <= 1225.0 &&
+            usb_audio_geometry(f, USB_AUDIO_HIGH, &g) &&
+            !usb_audio_geometry(f, USB_AUDIO_FULL, &g))
+            return USB_AUDIO_HIGH;
+    }
+    return USB_AUDIO_UNKNOWN;
+}
+
+// Confirm measured speed across two consecutive pipelined transfers so a
+// userspace collection stall on the first cannot misclassify HS as FS.
+static inline enum usb_audio_speed usb_audio_confirm_speed(const struct uac_format *f,
+                                                           uint64_t first_us, uint64_t second_us,
+                                                           unsigned packets)
+{
+    enum usb_audio_speed a = usb_audio_resolve_speed(f, first_us, packets);
+    enum usb_audio_speed b = usb_audio_resolve_speed(f, second_us, packets);
+    return a != USB_AUDIO_UNKNOWN && a == b ? a : USB_AUDIO_UNKNOWN;
+}
+
 enum usb_audio_mode { USB_AUDIO_AUTOMATIC, USB_AUDIO_ALWAYS, USB_AUDIO_MANUAL, USB_AUDIO_OFF };
 
 // Saved identity is preferred among eligible devices in every enabled mode.
@@ -146,6 +178,29 @@ static inline size_t usb_audio_pick(int mode, int saved_vid, int saved_pid,
 }
 
 struct usb_audio_choices { int out_vid, out_pid, in_vid, in_pid; };
+// Saved directional USB IDs only apply while that direction is set to USB audio (4).
+static inline struct usb_audio_choices usb_audio_active_choices(int speaker, int microphone,
+    int out_vid, int out_pid, int in_vid, int in_pid)
+{
+    struct usb_audio_choices c = {0, 0, 0, 0};
+    if (speaker == 4) { c.out_vid = out_vid; c.out_pid = out_pid; }
+    if (microphone == 4) { c.in_vid = in_vid; c.in_pid = in_pid; }
+    return c;
+}
+static inline int usb_audio_can_open_stream(size_t active_streams)
+{
+    return active_streams < USB_AUDIO_MAX_STREAMS;
+}
+// First 4 busy retries wait 1 s; later retries back off exponentially up to 30 s
+// instead of permanently suppressing a node temporarily held by another opener.
+static inline uint64_t usb_audio_busy_backoff_ms(unsigned tries)
+{
+    if (tries < 5) return 1000u;
+    unsigned shift = tries - 5;
+    if (shift > 4) shift = 4;
+    uint64_t ms = (uint64_t)5000u << shift;
+    return ms > 30000u ? 30000u : ms;
+}
 static inline int usb_audio_matches(int vid, int pid, int other_vid, int other_pid)
 {
     return (vid || pid) && vid == other_vid && pid == other_pid;
@@ -213,14 +268,20 @@ static inline int usb_audio_volume_value(int step, int min, int max, int resolut
     return value;
 }
 
+static inline int usb_audio_is_sony(uint16_t vid)
+{
+    return vid == 0x054c;
+}
+
 static inline int usb_audio_is_dualsense(uint16_t vid, uint16_t pid)
 {
-    return vid == 0x054c && (pid == 0x0ce6 || pid == 0x0df2);
+    return usb_audio_is_sony(vid) && (pid == 0x0ce6 || pid == 0x0df2);
 }
 
 static inline int usb_audio_inventory_visible(uint16_t vid, uint16_t pid)
 {
-    return !usb_audio_is_dualsense(vid, pid);
+    (void)pid;
+    return !usb_audio_is_sony(vid);
 }
 
 enum usb_audio_lease_action { USB_AUDIO_LEAVE, USB_AUDIO_TAKE, USB_AUDIO_RELEASE };
@@ -295,7 +356,7 @@ static inline const char *usb_audio_policy_reason(int mode, uint16_t saved_vid, 
                                                   uint16_t vid, uint16_t pid,
                                                   const struct uac_device *d, int kernel)
 {
-    if (usb_audio_is_dualsense(vid, pid)) return "Console handles controller audio";
+    if (usb_audio_is_sony(vid)) return "Handled by the console";
     if (kernel < 0) return "Cannot check PS5 ownership";
     const char *reason = usb_audio_reason(d);
     if (*reason) return reason;

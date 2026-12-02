@@ -36,6 +36,11 @@
 #define MAX_UNPACKED (1ull << 30)
 
 static char app_dir[256], work[256], bad_file[256], sandbox_dir[64] = "/mnt/sandbox";
+#ifdef __PROSPERO__
+static char legacy_bad_file[256] = "/data/ps5-discord/update-bad";
+#else
+static char legacy_bad_file[256];
+#endif
 static const char *registered[] = {"/user/appmeta/PPSA99072", "/user/app/PPSA99072/sce_sys"};
 // The keys a release must be signed by: the tests put their own in.
 static const unsigned char (*keys)[65] = update_keys;
@@ -278,6 +283,36 @@ static int exists(const char *path)
     return lstat(path, &st) == 0;
 }
 
+static int is_reg(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+// Keep a backup of a regular file without removing 'from' first, so atomic rename-over
+// never leaves a power-cut gap where eboot.bin or version.txt is absent.
+static int backup_file(const char *from, const char *to)
+{
+    if (link(from, to) == 0)
+        return 0;
+    char tmp[620];
+    snprintf(tmp, sizeof tmp, "%s.tmp", to);
+    struct stat st;
+    if (stat(from, &st) != 0 || copy_file(from, tmp) != 0 || chmod(tmp, st.st_mode & 0777) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    int fd = open(tmp, O_RDONLY);
+    int ok = fd >= 0 && fsync(fd) == 0;
+    if (fd >= 0 && close(fd) != 0)
+        ok = 0;
+    if (!ok || rename(tmp, to) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
 // Moves the staged entries in; the replaced ones go to previous/, and the names that had
 // none are listed in "added" (a restore moves those out). Undone on any failure. finish:
 // a swap cut short, carried on (an entry is either still staged or in place).
@@ -288,42 +323,80 @@ static int swap_in(int finish)
     snprintf(previous, sizeof previous, "%s/previous", work);
     snprintf(added, sizeof added, "%s/added", work);
     mkdir(previous, 0777);
-    char **list;
-    int n = entries(staged, &list), done = 0, r = n >= 0 ? 0 : -1;
+    char **list = NULL;
+    int n = entries(staged, &list), done = 0, moved = 0, r = n >= 0 ? 0 : -1;
     if (n < 0 && finish && errno == ENOENT) // the swap ended before the journal said so
         n = 0, r = 0, list = NULL;
-    FILE *add = r == 0 ? fopen(added, "a") : NULL;
+    FILE *add = (r == 0 && n > 0) ? fopen(added, "a") : NULL;
+    if (r == 0 && n > 0 && !add)
+        r = -1;
+    // Publish previous/ and the log before their contents can be needed on reboot.
+    if (r == 0 && n > 0 && sync_dir(work) != 0)
+        r = -1;
     for (; r == 0 && done < n; done++) {
         char from[600], to[600], keep[600];
         snprintf(from, sizeof from, "%s/%s", staged, list[done]);
         snprintf(to, sizeof to, "%s/%s", app_dir, list[done]);
         snprintf(keep, sizeof keep, "%s/%s", previous, list[done]);
-        if (exists(to) && !exists(keep)) {
-            if (rename(to, keep) != 0)
+        int made_keep = 0;
+        const int had_to = exists(to);
+        const int had_keep = exists(keep);
+        const int atomic_reg = had_to && is_reg(from) && is_reg(to);
+        if (had_to && !had_keep) {
+            if (atomic_reg) {
+                if (backup_file(to, keep) != 0 || sync_dir(previous) != 0)
+                    r = -1;
+                else
+                    made_keep = 1;
+            } else if (rename(to, keep) != 0) {
                 r = -1;
-        } else if (!exists(to) && !exists(keep) && add) {
-            fprintf(add, "%s\n", list[done]);
+            } else {
+                made_keep = 1;
+            }
+        } else if (!had_to && !had_keep) {
+            if (fprintf(add, "%s\n", list[done]) <= 0 || fflush(add) != 0 || fsync(fileno(add)) != 0 ||
+                sync_dir(work) != 0)
+                r = -1;
         }
-        if (r == 0 && rename(from, to) != 0) {
-            if (exists(keep) && !exists(to))
-                rename(keep, to);
+        if (r == 0) {
+            if (rename(from, to) != 0) {
+                r = -1;
+                if (made_keep) {
+                    if (atomic_reg)
+                        unlink(keep);
+                    else if (exists(keep) && !exists(to) && rename(keep, to) != 0)
+                        r = -2;
+                }
+            } else {
+                moved = done + 1;
+            }
+        }
+        if (r == 0 && (sync_dir(app_dir) != 0 || sync_dir(previous) != 0 || sync_dir(staged) != 0)) {
+            LOG("update: fsync after %s failed", list[done]);
             r = -1;
         }
-        if (r == 0 && (sync_dir(app_dir) != 0 || sync_dir(previous) != 0))
-            LOG("update: fsync after %s failed", list[done]);
     }
-    if (add)
-        fclose(add);
-    if (r != 0 && !finish) // back as it was: each moved entry to staged/, its old one back
-        for (int i = done - 2; i >= 0; i--) {
+    if (add && fclose(add) != 0)
+        r = -1;
+    if (r != 0 && !finish) { // back as it was: each moved entry to staged/, its old one back
+        for (int i = moved - 1; i >= 0; i--) {
             char from[600], to[600], keep[600];
             snprintf(from, sizeof from, "%s/%s", staged, list[i]);
             snprintf(to, sizeof to, "%s/%s", app_dir, list[i]);
             snprintf(keep, sizeof keep, "%s/%s", previous, list[i]);
-            rename(to, from);
-            if (exists(keep))
-                rename(keep, to);
+            if (exists(keep) && is_reg(keep) && is_reg(to)) {
+                if (backup_file(to, from) != 0 || rename(keep, to) != 0)
+                    r = -2;
+                continue;
+            }
+            if (rename(to, from) != 0 || (exists(keep) && rename(keep, to) != 0))
+                r = -2;
         }
+        if (sync_dir(app_dir) != 0 || sync_dir(previous) != 0 || sync_dir(staged) != 0)
+            r = -2;
+        // Keep added even after an undo: replaying its names is harmless, and an
+        // incomplete undo still needs them for crash recovery.
+    }
     if (r != 0)
         LOG("update: swap failed at %s (%s)", done && done <= n ? list[done - 1] : "?", strerror(errno));
     if (n > 0)
@@ -367,8 +440,12 @@ static int restore(void)
         snprintf(from, sizeof from, "%s/%s", previous, list[i]);
         snprintf(to, sizeof to, "%s/%s", app_dir, list[i]);
         snprintf(out, sizeof out, "%s/%s.new", discard, list[i]);
-        if ((exists(to) && rename(to, out) != 0) || rename(from, to) != 0)
+        if (exists(to) && is_reg(from) && is_reg(to)) {
+            if (backup_file(from, out) != 0 || rename(out, to) != 0)
+                r = -1;
+        } else if ((exists(to) && rename(to, out) != 0) || rename(from, to) != 0) {
             r = -1;
+        }
     }
     if (n > 0)
         free_entries(list, n);
@@ -580,8 +657,13 @@ static void check(int force)
     snprintf(u.check_error, sizeof u.check_error, "%s", why);
     if (!why[0])
         u.checked = time(NULL);
-    if (found != 0) // a list without a newer release ends an offer; a staged update stays
+    if (found != 0) { // a list without a newer release ends an offer; a staged update stays
         u.state = why[0] || strcmp(keep, "ready") == 0 ? keep : "none";
+        if (strcmp(u.state, "none") == 0) {
+            memset(&u.manifest, 0, sizeof u.manifest);
+            u.zip_url[0] = 0;
+        }
+    }
     pthread_mutex_unlock(&lock);
     if (why[0])
         LOG("update: check: %s", why);
@@ -746,8 +828,11 @@ static void apply(void)
     snprintf(staged, sizeof staged, "%s/staged", work);
     if (open_modes(staged, 1) != 0 || journal_write("swapping", version, from) != 0)
         return set_state("failed", "Staged files are not ready");
-    if (swap_in(0) != 0) {
-        journal_write("staged", version, from);
+    int swapped = swap_in(0);
+    if (swapped != 0) {
+        // An incomplete undo must retain "swapping" for startup recovery.
+        if (swapped == -1)
+            journal_write("staged", version, from);
         return set_state("failed", "Could not replace the app's files; nothing changed");
     }
     journal_write("done", version, from);
@@ -755,6 +840,8 @@ static void apply(void)
     pthread_mutex_lock(&lock);
     snprintf(u.previous, sizeof u.previous, "%s", strcmp(from, "-") ? from : "");
     snprintf(u.installed, sizeof u.installed, "%s", version);
+    memset(&u.manifest, 0, sizeof u.manifest);
+    u.zip_url[0] = 0;
     pthread_mutex_unlock(&lock);
     set_state("none", NULL);
     LOG("update: %s in place", version);
@@ -763,17 +850,51 @@ static void apply(void)
     notify_system("Dcord", text, NULL);
 }
 
+static void append_bad(const char *path, const char *sha_hex, const char *version, int require_parent_dir)
+{
+    if (!path || !path[0])
+        return;
+    char parent[256] = "";
+    const char *slash = strrchr(path, '/');
+    if (slash && slash != path) {
+        size_t len = (size_t)(slash - path);
+        if (len < sizeof parent) {
+            memcpy(parent, path, len);
+            parent[len] = 0;
+        }
+    }
+    if (require_parent_dir) {
+        struct stat st;
+        if (!parent[0] || lstat(parent, &st) != 0 || !S_ISDIR(st.st_mode))
+            return;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
+    if (fd < 0)
+        return;
+    FILE *f = fdopen(fd, "a");
+    if (!f) {
+        close(fd);
+        return;
+    }
+    if (fprintf(f, "%s %s\n", sha_hex, version) > 0 && fflush(f) == 0)
+        fsync(fd);
+    fclose(f);
+    if (parent[0])
+        sync_dir(parent);
+}
+
 // The zip of a version put back, not its number, is kept off the launch check: a fixed one
-// may come under a new tag.
+// may come under a new tag. Also mirror to the legacy rollback data directory when present
+// so rolling back to an older core does not re-offer the rejected release.
 static void mark_bad(const char *version)
 {
     char sha_hex[80] = "", path[300];
     snprintf(path, sizeof path, "%s/sha256", work);
-    FILE *f = read_line(path, sha_hex, sizeof sha_hex) == 0 && strlen(sha_hex) == 64 ? fopen(bad_file, "a") : NULL;
-    if (f) {
-        fprintf(f, "%s %s\n", sha_hex, version);
-        fclose(f);
-    }
+    if (read_line(path, sha_hex, sizeof sha_hex) != 0 || strlen(sha_hex) != 64)
+        return;
+    append_bad(bad_file, sha_hex, version, 0);
+    if (legacy_bad_file[0] && strcmp(legacy_bad_file, bad_file) != 0)
+        append_bad(legacy_bad_file, sha_hex, version, 1);
 }
 
 static int finish_restore(const char *version, const char *from)
@@ -817,6 +938,8 @@ static void go_back(void)
     pthread_mutex_lock(&lock);
     u.previous[0] = 0;
     snprintf(u.installed, sizeof u.installed, "%s", from);
+    memset(&u.manifest, 0, sizeof u.manifest);
+    u.zip_url[0] = 0;
     pthread_mutex_unlock(&lock);
     set_state("none", NULL);
     LOG("update: back to %s from %s", from, version);
@@ -881,6 +1004,8 @@ static int recover_restore(void)
     pthread_mutex_lock(&lock);
     u.previous[0] = 0;
     snprintf(u.installed, sizeof u.installed, "%s", from);
+    memset(&u.manifest, 0, sizeof u.manifest);
+    u.zip_url[0] = 0;
     pthread_mutex_unlock(&lock);
     set_state("none", NULL);
     return 0;
@@ -976,22 +1101,51 @@ int update_start(char *why, size_t cap)
 {
     struct statvfs fs;
     const char *no = NULL;
+    uint64_t size = 0;
+    update_manifest manifest = {0};
+    const char *state = NULL;
+    char url[sizeof u.zip_url] = "";
     pthread_mutex_lock(&lock);
-    uint64_t size = u.manifest.size;
-    if ((strcmp(u.state, "available") != 0 && strcmp(u.state, "failed") != 0) || !size)
+    if ((strcmp(u.state, "available") != 0 && strcmp(u.state, "failed") != 0) ||
+        !u.manifest.size || !u.zip_url[0]) {
         no = "No update to start";
+    } else {
+        state = u.state;
+        size = u.manifest.size;
+        manifest = u.manifest;
+        snprintf(url, sizeof url, "%s", u.zip_url);
+    }
     pthread_mutex_unlock(&lock);
-    if (!no && statvfs(app_dir, &fs) == 0 && (uint64_t)fs.f_bavail * fs.f_frsize < 3 * size)
-        no = "Not enough free space";
+    if (!no) {
+        if (size > UINT64_MAX / 3) {
+            no = "Not enough free space";
+        } else if (statvfs(app_dir, &fs) == 0) {
+            if (fs.f_frsize && (uint64_t)fs.f_bavail <= UINT64_MAX / fs.f_frsize &&
+                (uint64_t)fs.f_bavail * fs.f_frsize < 3 * size)
+                no = "Not enough free space";
+        }
+    }
     if (no) {
         snprintf(why, cap, "%s", no);
         return -1;
     }
     pthread_mutex_lock(&lock);
-    u.want_start = 1;
-    u.state = "downloading";
-    pthread_cond_signal(&wake);
+    if ((strcmp(u.state, "available") != 0 && strcmp(u.state, "failed") != 0) ||
+        !u.manifest.size || !u.zip_url[0] || strcmp(u.state, state) != 0 || u.manifest.size != size ||
+        strcmp(u.manifest.version, manifest.version) != 0 || strcmp(u.manifest.asset, manifest.asset) != 0 ||
+        strcmp(u.manifest.min_from, manifest.min_from) != 0 ||
+        memcmp(u.manifest.sha256, manifest.sha256, sizeof manifest.sha256) != 0 || strcmp(u.zip_url, url) != 0) {
+        no = "No update to start";
+    } else {
+        u.want_start = 1;
+        u.state = "downloading";
+        pthread_cond_signal(&wake);
+    }
     pthread_mutex_unlock(&lock);
+    if (no) {
+        snprintf(why, cap, "%s", no);
+        return -1;
+    }
     return 0;
 }
 

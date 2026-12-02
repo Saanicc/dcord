@@ -8,7 +8,9 @@
 
 #include <arpa/inet.h>
 #include <csignal>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -199,49 +201,123 @@ Reply failed(Reply reply, const char *stage, int fd = -1)
     return reply;
 }
 
-std::atomic<bool> g_fallback{false}; // a compatible fallback answered this launch
-bool g_fallback_sent = false; // a complete fallback upload awaits a usable state
-std::string g_fallback_version; // bind retention to the version that answered
-std::chrono::steady_clock::time_point g_last_start{};
+constexpr std::size_t kCoreElfMax = 64u << 20;
+constexpr std::int64_t kCoreUploadTimeoutMs = 10000;
+constexpr std::int64_t kCoreStartCooldownMs = 20000;
 
-// The core ships inside the app: when nothing answers on its port, hand the
-// bundled payload to elfldr on this console. A core that finds the port taken
-// exits, so a retry while one is starting does no harm. The fourth send in a row with
-// no answer between is the previous version's core (if the update left one): the new
-// one does not run. Once confirmed compatible, keep using it for this launch,
-// including retries after a disconnect. An explicit update restarts the app.
-static int sends = 0; // since a core last answered
-void start_core()
+bool read_bounded(FILE *f, std::size_t max_bytes, std::string &out)
 {
-    auto &last = g_last_start;
-    const auto now = std::chrono::steady_clock::now();
-    if (last != std::chrono::steady_clock::time_point{} && now - last < std::chrono::seconds(20))
-        return;
-    last = now;
-    FILE *f = nullptr;
-    if (++sends >= 4 || g_fallback) {
-        f = std::fopen("/app0/assets/dcord.prev.elf", "rb");
-        // ponytail: a pre-Dcord fallback core runs without overlay or Go Live (it asks for the old
-        // asset names); it only has to get the user back in to update or roll back.
-        if (!f) // Updaters through v0.6.0-alpha.2 keep the old core under this name.
-            f = std::fopen("/app0/assets/ps5-discord.prev.elf", "rb");
-    }
-    const bool fallback = f != nullptr;
-    g_fallback_sent = false;
-    if (!f)
-        f = std::fopen("/app0/assets/dcord.elf", "rb");
-    if (!f) // An older package or a partially swapped assets directory.
-        f = std::fopen("/app0/assets/ps5-discord.elf", "rb");
-    if (!f)
-        return; // a host build, or an app packaged without the core
-    std::string elf;
+    out.clear();
+    if (!f || max_bytes == 0)
+        return false;
     char buf[65536];
-    for (std::size_t r; (r = std::fread(buf, 1, sizeof buf, f)) > 0;)
-        elf.append(buf, r);
+    for (;;)
+    {
+        const std::size_t room = max_bytes - out.size();
+        const std::size_t want = room == 0 ? 1 : std::min(sizeof buf, room);
+        const std::size_t r = std::fread(buf, 1, want, f);
+        if (r == 0)
+            return !std::ferror(f) && !out.empty();
+        if (room == 0)
+        {
+            out.clear(); // file exceeds max_bytes
+            return false;
+        }
+        out.append(buf, r);
+    }
+}
+
+bool read_core_elf(const char *path, std::size_t max_bytes, std::string &out)
+{
+    FILE *f = std::fopen(path, "rb");
+    if (!f)
+        return false;
+    const bool ok = read_bounded(f, max_bytes, out);
     std::fclose(f);
+    if (!ok)
+        hui::sys::log("[CLIENT] core %s rejected (empty, unreadable, or over %zu MiB)", path, max_bytes >> 20);
+    return ok;
+}
+
+template <class Ops>
+std::size_t upload_core_bytes(const char *data, std::size_t size, std::int64_t deadline_ms, Ops &&ops)
+{
+    if (!data || size == 0 || ops.now_ms() >= deadline_ms)
+        return 0;
+    int err = 0;
+    const int conn = ops.connect_nb(err);
+    if (conn < 0)
+    {
+        if (err != EINPROGRESS && err != EWOULDBLOCK && err != EAGAIN)
+            return 0;
+        for (;;)
+        {
+            const std::int64_t remaining = deadline_ms - ops.now_ms();
+            if (remaining <= 0)
+                return 0;
+            short revents = 0;
+            err = 0;
+            const int ready = ops.poll_out(remaining, revents, err);
+            if (ready < 0)
+            {
+                if (err == EINTR)
+                    continue;
+                return 0;
+            }
+            if (ready == 0 || (revents & (POLLERR | POLLHUP | POLLNVAL)))
+                return 0;
+            if (ops.socket_error() != 0)
+                return 0;
+            break;
+        }
+    }
+    std::size_t sent = 0;
+    while (sent < size)
+    {
+        const std::int64_t remaining = deadline_ms - ops.now_ms();
+        if (remaining <= 0)
+            break;
+        short revents = 0;
+        err = 0;
+        const int ready = ops.poll_out(remaining, revents, err);
+        if (ready < 0)
+        {
+            if (err == EINTR)
+                continue;
+            break;
+        }
+        if (ready == 0 || (revents & (POLLERR | POLLHUP | POLLNVAL)))
+            break;
+        if (ops.now_ms() >= deadline_ms)
+            break;
+        err = 0;
+        const ssize_t w = ops.send_nb(data + sent, size - sent, err);
+        if (w > 0)
+            sent += static_cast<std::size_t>(w);
+        else if (w < 0 && (err == EAGAIN || err == EWOULDBLOCK || err == EINTR))
+            continue;
+        else
+            break;
+    }
+    return sent;
+}
+
+std::size_t upload_core_elf(const std::string &elf, std::int64_t deadline_ms)
+{
+    const std::int64_t initial_remaining = deadline_ms - steady_ms();
+    if (elf.empty() || initial_remaining <= 0)
+        return 0;
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
-        return;
+        return 0;
+    const int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0)
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    timeval tv{static_cast<decltype(timeval::tv_sec)>(initial_remaining / 1000),
+               static_cast<decltype(timeval::tv_usec)>((initial_remaining % 1000) * 1000)};
+    if (tv.tv_sec == 0 && tv.tv_usec == 0)
+        tv.tv_usec = 1000;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     sockaddr_in to{};
 #ifndef __linux__
     to.sin_len = sizeof to;
@@ -249,14 +325,197 @@ void start_core()
     to.sin_family = AF_INET;
     to.sin_port = htons(9021); // elfldr
     to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    std::size_t sent = 0;
-    if (connect(fd, reinterpret_cast<sockaddr *>(&to), sizeof to) == 0)
-        for (ssize_t w; sent < elf.size() && (w = send(fd, elf.data() + sent, elf.size() - sent, 0)) > 0;)
-            sent += static_cast<std::size_t>(w);
+    struct PosixOps
+    {
+        int fd;
+        const sockaddr_in &to;
+        std::int64_t now_ms() const { return steady_ms(); }
+        int connect_nb(int &err) const
+        {
+            const int rc = connect(fd, reinterpret_cast<const sockaddr *>(&to), sizeof to);
+            err = rc < 0 ? errno : 0;
+            return rc;
+        }
+        int poll_out(std::int64_t remaining_ms, short &revents, int &err) const
+        {
+            pollfd pfd{fd, POLLOUT, 0};
+            const int wait_ms = static_cast<int>(std::min<std::int64_t>(remaining_ms, std::numeric_limits<int>::max()));
+            const int rc = poll(&pfd, 1, wait_ms);
+            revents = pfd.revents;
+            err = rc < 0 ? errno : 0;
+            return rc;
+        }
+        int socket_error() const
+        {
+            int err = 0;
+            socklen_t len = sizeof err;
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0)
+                return errno ? errno : EIO;
+            return err;
+        }
+        ssize_t send_nb(const char *p, std::size_t n, int &err) const
+        {
+            int send_flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+            send_flags |= MSG_NOSIGNAL;
+#endif
+            const ssize_t w = send(fd, p, n, send_flags);
+            err = w < 0 ? errno : 0;
+            return w;
+        }
+    };
+    const std::size_t sent = upload_core_bytes(elf.data(), elf.size(), deadline_ms, PosixOps{fd, to});
     close(fd);
-    g_fallback_sent = fallback && !elf.empty() && sent == elf.size();
-    hui::sys::log("[CLIENT] core not answering: sent the %s core to elfldr (%zu of %zu bytes)",
-                  fallback ? "previous (fallback)" : "bundled", sent, elf.size());
+    return sent;
+}
+
+struct CoreCandidate
+{
+    const char *path;
+    bool fallback;
+};
+
+constexpr CoreCandidate kPrimaryCoreCandidates[] = {
+    {"/app0/assets/dcord.elf", false},
+    {"/app0/assets/ps5-discord.elf", false}, // an older package or partially swapped assets dir
+};
+constexpr CoreCandidate kFallbackCoreCandidates[] = {
+    {"/app0/assets/dcord.prev.elf", true},
+    // ponytail: a pre-Dcord fallback core runs without overlay or Go Live (it asks for the old
+    // asset names); it only has to get the user back in to update or roll back.
+    {"/app0/assets/ps5-discord.prev.elf", true}, // updaters through v0.6.0-alpha.2
+    {"/app0/assets/dcord.elf", false},
+    {"/app0/assets/ps5-discord.elf", false},
+};
+
+struct CoreLauncher
+{
+    int sends = 0; // consecutive sends since a core last answered
+    std::size_t fallback_cursor = 0; // rotates among fallback/legacy/bundled candidates on failure
+    bool unconfirmed_candidate = false; // a complete upload has not produced compatible state
+    bool has_last_start = false;
+    std::int64_t last_start_ms = 0;
+    std::string pending_fallback_path; // a complete fallback upload awaiting a usable compatible state
+    std::string confirmed_fallback_path; // compatible fallback retained for this launch
+    std::string confirmed_fallback_version;
+
+    void reset() { *this = CoreLauncher{}; }
+    void note_core_answered() { sends = 0; }
+
+    bool observe_state(bool api_ok, const std::string &theirs, const std::string &bundled)
+    {
+        if (!pending_fallback_path.empty() && api_ok && !theirs.empty() && theirs != bundled)
+        {
+            confirmed_fallback_path = pending_fallback_path;
+            confirmed_fallback_version = theirs;
+        }
+        pending_fallback_path.clear();
+        if (api_ok)
+            unconfirmed_candidate = false;
+        if (!confirmed_fallback_path.empty() && (!api_ok || theirs != confirmed_fallback_version))
+        {
+            confirmed_fallback_path.clear();
+            confirmed_fallback_version.clear();
+        }
+        return !confirmed_fallback_path.empty() && api_ok && theirs == confirmed_fallback_version;
+    }
+
+    template <class Clock, class ReadElf, class Upload>
+    bool launch(std::int64_t budget_ms, Clock &&now_fn, ReadElf &&read_elf, Upload &&upload,
+                std::string *chosen_path = nullptr, bool *chosen_fallback = nullptr,
+                std::size_t *sent_bytes = nullptr, std::size_t *total_bytes = nullptr)
+    {
+        const std::int64_t start_now = now_fn();
+        if (has_last_start && start_now - last_start_ms < kCoreStartCooldownMs)
+            return false;
+        const std::int64_t budget_deadline = start_now + std::max<std::int64_t>(0, budget_ms);
+        if (budget_deadline <= start_now)
+            return false;
+        has_last_start = true;
+        last_start_ms = start_now;
+        pending_fallback_path.clear();
+
+        const int attempt = ++sends;
+        std::string elf;
+        std::string path;
+        bool is_fallback = false;
+        bool loaded = false;
+
+        if (!confirmed_fallback_path.empty() && read_elf(confirmed_fallback_path.c_str(), kCoreElfMax, elf))
+        {
+            path = confirmed_fallback_path;
+            is_fallback = true;
+            loaded = true;
+        }
+        if (!loaded && (attempt >= 4 || !confirmed_fallback_path.empty()))
+        {
+            constexpr std::size_t kCount = sizeof kFallbackCoreCandidates / sizeof *kFallbackCoreCandidates;
+            for (std::size_t step = 0; step < kCount; ++step)
+            {
+                const std::size_t idx = (fallback_cursor + step) % kCount;
+                const CoreCandidate &c = kFallbackCoreCandidates[idx];
+                if (read_elf(c.path, kCoreElfMax, elf))
+                {
+                    path = c.path;
+                    is_fallback = c.fallback;
+                    fallback_cursor = (idx + 1) % kCount;
+                    loaded = true;
+                    break;
+                }
+            }
+        }
+        if (!loaded)
+        {
+            for (const CoreCandidate &c : kPrimaryCoreCandidates)
+            {
+                if (read_elf(c.path, kCoreElfMax, elf))
+                {
+                    path = c.path;
+                    is_fallback = false;
+                    loaded = true;
+                    break;
+                }
+            }
+        }
+        if (!loaded)
+            return false;
+
+        const std::int64_t upload_deadline = std::min(budget_deadline, now_fn() + kCoreUploadTimeoutMs);
+        const std::size_t sent = upload_deadline > now_fn() ? upload(elf, upload_deadline) : 0;
+        const bool complete = !elf.empty() && sent == elf.size();
+        if (complete)
+            unconfirmed_candidate = true;
+        if (is_fallback && complete)
+            pending_fallback_path = path;
+        if (chosen_path)
+            *chosen_path = path;
+        if (chosen_fallback)
+            *chosen_fallback = is_fallback;
+        if (sent_bytes)
+            *sent_bytes = sent;
+        if (total_bytes)
+            *total_bytes = elf.size();
+        return sent == elf.size() && !elf.empty();
+    }
+};
+
+CoreLauncher g_core_launcher;
+
+// The core ships inside the app: when nothing answers on its port, hand the
+// bundled payload to elfldr on this console. A core that finds the port taken
+// exits, so a retry while one is starting does no harm. The fourth send in a row with
+// no answer between rotates through fallback and bundled candidates. Once a fallback
+// is confirmed compatible, keep using it for this launch, including retries after a
+// disconnect. An explicit update restarts the app.
+void start_core(std::int64_t budget_ms = kCoreUploadTimeoutMs)
+{
+    std::string chosen;
+    bool fallback = false;
+    std::size_t sent = 0, total = 0;
+    g_core_launcher.launch(budget_ms, steady_ms, read_core_elf, upload_core_elf, &chosen, &fallback, &sent, &total);
+    if (!chosen.empty())
+        hui::sys::log("[CLIENT] core not answering: sent %s (%s core) to elfldr (%zu of %zu bytes)",
+                      chosen.c_str(), fallback ? "previous (fallback)" : "bundled", sent, total);
 }
 
 // The version the app and its bundled core were built as (tools/build.sh); "" on the host.
@@ -1052,6 +1311,16 @@ void Client::publish()
     ++version_;
 }
 
+std::int64_t Client::monotonic_ms() const
+{
+    return steady_clock_ ? steady_clock_() : steady_ms();
+}
+
+const std::string &Client::expected_version() const
+{
+    return bundled_version_override_.empty() ? bundled_version() : bundled_version_override_;
+}
+
 void Client::set_front(bool front)
 {
     g_front = front;
@@ -1228,9 +1497,9 @@ void Client::poll_state()
     const bool quitting = state.is_object() && flag(state, "quitting", false);
     using CoreReply = CoreConnection::Reply;
     const CoreReply kind = core_reply(reply, state);
-    const auto decision = core_connection_.observe(kind, steady_ms());
+    const auto decision = core_connection_.observe(kind, monotonic_ms());
     if (reply.status > 0)
-        sends = 0;
+        g_core_launcher.note_core_answered();
     if (kind == CoreReply::responding && !core_connection_.quitting())
     {
         hui::sys::log("[CLIENT] /api/state answered %d", reply.status);
@@ -1246,10 +1515,11 @@ void Client::poll_state()
         if (!quitting && decision.reconnecting && core_connection_.failures() < 3 &&
             snapshot_.connection != Connection::starting)
             return;
-        // No usable state yet means startup. A core this app replaced, or the
-        // sign-out, going away is also no drop.
-        const bool updating = replaced_core_ && now_ms() - replaced_ms_ < 60000;
-        snapshot_.connection = decision.reconnecting && !signing_out_ ? Connection::reconnecting : Connection::starting;
+        // No usable state yet means startup. A core this app replaced (or is retrying
+        // to replace), or the sign-out, going away is also no drop.
+        const bool updating = (replaced_core_ || replacing_core_) && monotonic_ms() - replaced_ms_ < 60000;
+        snapshot_.connection = decision.reconnecting && !signing_out_ && !updating ? Connection::reconnecting
+                                                                                      : Connection::starting;
         snapshot_.waiting_title = signing_out_ ? "Signing out…" : updating ? "Updating…" : "";
         snapshot_.status_message = signing_out_ ? "Back to the QR code in a moment."
                                    : updating    ? "Starting the new Dcord core."
@@ -1285,10 +1555,10 @@ void Client::poll_state()
         snapshot_.update = update;
         publish();
     }
+    const std::string &mine = expected_version();
     if (!update.state.empty() && !update_checked_)
     {
         update_checked_ = true;
-        const std::string &mine = bundled_version();
         if (!mine.empty() && mine.find("-dev") == std::string::npos)
         {
             Request check;
@@ -1300,21 +1570,15 @@ void Client::poll_state()
     const bool api_ok = api >= kApiVersionMin && api <= kApiVersionMax;
     // The core outlives the app, so after an update the old one is still running: stop it,
     // and the bundled one starts once it is gone. Not in the middle of a call unless the old
-    // core cannot serve this app at all; once per launch, so a mismatched build cannot loop.
+    // core cannot serve this app at all; latch only once a quit is accepted.
     const std::string theirs = text(state, "version");
     // An attempted upload is not proof that its core started. Confirm only a usable,
     // compatible state after a complete fallback send; HTTP errors cannot bless it.
-    if (g_fallback_sent && api_ok && !theirs.empty() && theirs != bundled_version())
-    {
-        g_fallback = true;
-        g_fallback_version = theirs;
-    }
-    g_fallback_sent = false;
-    if (g_fallback && (!api_ok || theirs != g_fallback_version))
-        g_fallback = false;
-    const bool keep_fallback = g_fallback && api_ok && theirs == g_fallback_version;
+    const bool failed_candidate = !api_ok && g_core_launcher.unconfirmed_candidate;
+    const bool keep_fallback = g_core_launcher.observe_state(api_ok, theirs, mine);
     // The old one on its way out (Go Live gives the controller back first: up to 30 s).
-    if (!keep_fallback && replaced_core_ && theirs == replaced_version_ && now_ms() - replaced_ms_ < 60000)
+    if (!failed_candidate && !keep_fallback && replaced_core_ && theirs == replaced_version_ &&
+        monotonic_ms() - replaced_ms_ < 60000)
     {
         core_connection_.restart();
         snapshot_.connection = Connection::starting;
@@ -1324,8 +1588,13 @@ void Client::poll_state()
         publish();
         return;
     }
-    const bool other_core = !replaced_core_ && !keep_fallback && !bundled_version().empty() && theirs != bundled_version();
-    if (other_core && api_ok && !voice_known_)
+    // A failed launched candidate must release the port even after the original
+    // replacement was accepted, including candidates reporting the same version.
+    const bool other_core = failed_candidate ||
+                            (!replaced_core_ && !keep_fallback && !mine.empty() && theirs != mine);
+    if (replacing_core_ && monotonic_ms() - replaced_ms_ >= 60000)
+        replacement_abandoned_ = true;
+    if (other_core && !replacement_abandoned_ && api_ok && !voice_known_)
     {
         // Whether a call keeps the old core is not known yet: wait for /api/voice rather than
         // show Home on the old core and pull it away a second later.
@@ -1335,25 +1604,51 @@ void Client::poll_state()
         publish();
         return;
     }
-    if (other_core && (!api_ok || !snapshot_.voice.active()))
+    if (other_core && !replacement_abandoned_ && (!api_ok || !snapshot_.voice.active()))
     {
-        replaced_core_ = true;
-        replaced_version_ = theirs;
-        replaced_ms_ = now_ms();
-        core_connection_.restart(); // refusal is the cue to start ours at once
+        const std::int64_t now = monotonic_ms();
+        if (!replacing_core_)
+        {
+            replacing_core_ = true;
+            replaced_ms_ = now;
+            replacement_retry_ms_ = now;
+            core_connection_.restart(); // enter startup once; retries must not renew fast polling
+        }
         snapshot_.connection = Connection::starting;
         snapshot_.waiting_title = "Updating…";
         snapshot_.status_message = "Starting the new Dcord core.";
         ready_ = false;
         publish();
+        if (now < replacement_retry_ms_)
+            return;
+        replacement_retry_ms_ = now + 2000;
         lock.unlock();
         hui::sys::log("[CLIENT] the running core is %s, this app bundles %s: replacing it",
-                      theirs.empty() ? "an older one" : theirs.c_str(), bundled_version().c_str());
-        http(port_, "POST", "/api/quit");
-        return;
+                      theirs.empty() ? "an older one" : theirs.c_str(), mine.c_str());
+        const Reply quit = http(port_, "POST", "/api/quit");
+        if (quit.status == 200 || quit.status == 202)
+        {
+            g_core_launcher.unconfirmed_candidate = false;
+            replaced_core_ = true;
+            replacing_core_ = false;
+            replaced_version_ = theirs;
+        }
+        else
+        {
+            replacement_abandoned_ = quit.status == 401 || quit.status == 403 || quit.status == 404 ||
+                                     monotonic_ms() - replaced_ms_ >= 60000;
+            hui::sys::log("[CLIENT] /api/quit answered %d", quit.status);
+            if (replacement_abandoned_)
+                lock.lock();
+        }
+        if (!replacement_abandoned_)
+            return;
+        // A refused or expired replacement falls through to normal API handling.
     }
+    replacing_core_ = false;
     if (!api_ok)
     {
+        snapshot_.waiting_title.clear();
         snapshot_.connection = Connection::starting;
         snapshot_.status_message = "This app needs core API " + std::to_string(kApiVersionMin) + "-" +
                                    std::to_string(kApiVersionMax) + ", the running core has " +
@@ -1382,6 +1677,7 @@ void Client::poll_state()
     {
         snapshot_ = Snapshot{};
         events_next_ = -1;
+        banner_freshness_.reset();
         chat_version_ = -1;
         prefetched_ = false;
         last_chat_ms_ = last_mentions_ms_ = 0;
@@ -1490,6 +1786,7 @@ void Client::poll_chat()
             snapshot_ = std::move(fresh);
             prefetched_ = false;
             events_next_ = -1;
+            banner_freshness_.reset();
             last_voice_ms_ = 0;
             open_ = Request{};
             ++account_;
@@ -1686,6 +1983,7 @@ void Client::poll_voice()
                     voice.speaking.insert(id.get<std::string>());
     }
     resolve_voice(snapshot_);
+    snapshot_.voice_seq = ++voice_seq_;
     publish();
 }
 
@@ -1705,6 +2003,7 @@ bool Client::poll_events()
 {
     const std::string wait = events_next_ < 0 ? "0" : "6"; // under the 8 s socket timeout
     const unsigned account = account_; // a batch asked for by the last account is not this one's
+    const std::int64_t poll_started_ms = monotonic_ms();
     const Reply reply =
         http(port_, "GET", "/api/events?since=" + std::to_string(std::max(0L, events_next_.load())) + "&wait=" + wait);
     if (reply.status != 200)
@@ -1712,8 +2011,15 @@ bool Client::poll_events()
     const json e = json::parse(reply.body, nullptr, false);
     if (e.is_discarded())
         return true;
-    if (account != account_) // the account was reset while this poll waited
+    const std::int64_t mono_ms = monotonic_ms();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (account != account_) // the account was reset while this poll waited or parsed
         return true;
+    // A buffered reply read after suspension cannot arm the next backlog batch.
+    const bool continuous = banner_freshness_.begin_poll(mono_ms) &&
+                            mono_ms - poll_started_ms < BannerFreshness::kFreshMs;
+    if (mono_ms - poll_started_ms >= BannerFreshness::kFreshMs)
+        banner_freshness_.have_poll = false;
     const long next = clamp_num<long>(num(e, "next", 0.0), 0);
     if (events_next_ < 0) // first contact: start from now, history comes from /api/messages
     {
@@ -1725,7 +2031,6 @@ bool Client::poll_events()
     if (flag(e, "gap", false) || next < events_next_)
     {
         events_next_ = next;
-        std::lock_guard<std::mutex> lock(mutex_);
         hui::sys::log("[CLIENT] events missed: reloading the chats");
         snapshot_.messages.clear();
         snapshot_.history_start.clear();
@@ -1743,9 +2048,13 @@ bool Client::poll_events()
     events_next_ = next;
     if (!e.contains("events") || e["events"].empty())
         return true;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (account != account_)
-        return true;
+    // Record the newest receive per channel before emitting any notices. A resume
+    // batch updates ordering/history but cannot turn queued backlog into live banners.
+    std::unordered_map<std::string, const json *> newest_receives;
+    for (const json &ev : e["events"])
+        if (text(ev, "t") == "MESSAGE_CREATE" && num(ev, "notify", 0.0) > 0 &&
+            banner_freshness_.receive(text(ev, "channel_id"), text(ev, "id"), mono_ms))
+            newest_receives[text(ev, "channel_id")] = &ev;
     for (const json &ev : e["events"])
     {
         const std::string type = text(ev, "t");
@@ -1763,15 +2072,9 @@ bool Client::poll_events()
             const Message m = message_from(ev, snapshot_.me.id);
             const std::string guild = text(ev, "guild_id");
             const int kind = clamp_num(num(ev, "notify", 0.0), 0);
-            // Fresh = within 15 s of the newest message seen, measured past the console's clock
-            // offset: a raw age check dropped every banner on a console 27 s ahead (2026-11-29).
-            bool fresh = true;
-            if (m.time_ms)
-            {
-                const std::int64_t age = now_ms() - m.time_ms;
-                clock_skew_ms_ = std::min(clock_skew_ms_, age);
-                fresh = age - clock_skew_ms_ < 15000;
-            }
+            const auto newest = newest_receives.find(channel);
+            const bool fresh = continuous && newest != newest_receives.end() && newest->second == &ev &&
+                               banner_freshness_.is_fresh(channel, m.id, monotonic_ms());
             if (kind > 0 && g_front && fresh) // else the PS5 alert
             {
                 Notice n;
@@ -2179,6 +2482,15 @@ void Client::handle(const Request &request)
         const Reply reply = http(port_, "POST", path.c_str(), body.dump());
         if (reply.status != 202)
             hui::sys::log("[CLIENT] %s answered %d", path.c_str(), reply.status);
+        if (request.content == "connect")
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            snapshot_.bt_connect.seq = ++bt_connect_seq_;
+            snapshot_.bt_connect.addr = request.user_id;
+            snapshot_.bt_connect.accepted = reply.status == 202;
+            snapshot_.bt_connect.voice_seq = snapshot_.voice_seq;
+            publish();
+        }
         last_voice_ms_ = 0;
         break;
     }
@@ -2247,6 +2559,7 @@ void Client::handle(const Request &request)
         signing_out_ = true;
         core_connection_.restart();
         events_next_ = -1; // the new core counts its events from the start
+        banner_freshness_.reset();
         chat_version_ = -1;
         publish();
         break;
@@ -2274,7 +2587,7 @@ void ensure_core()
             const Reply reply = http(9041, "GET", "/api/state", {}, kReplyMax, 200);
             return core_reply(reply, json::parse(reply.body, nullptr, false));
         },
-        [] { start_core(); }, [] { return steady_ms(); },
+        [](std::int64_t budget_ms) { start_core(budget_ms); }, [] { return steady_ms(); },
         [](std::int64_t ms) { usleep(static_cast<useconds_t>(ms * 1000)); });
 }
 

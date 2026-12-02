@@ -203,13 +203,14 @@ $(HOST_BUILD)/%.o: %.c
 	@mkdir -p $(@D)
 	@$(HOST_CC) $(if $(filter .deps/%,$<),-w) $(HOST_CFLAGS) $(if $(filter src/% tests/%,$<),-Werror) -MMD -MP -c $< -o $@
 
-test: $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUILD)/app-mic-owner-test $(HOST_BUILD)/mic-owner-test $(HOST_BUILD)/relay-mic-test $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/overlay-account-test \
+test: $(HOST_BUILD)/bt-radio-test $(HOST_BUILD)/bt-storage-test $(HOST_BUILD)/aacp-decoder-test $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUILD)/app-mic-owner-test $(HOST_BUILD)/mic-owner-test $(HOST_BUILD)/relay-mic-test $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/overlay-account-test $(HOST_BUILD)/controller-holds-test \
 		$(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/gif-frames-test \
-		$(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/bt-bounds-test $(HOST_BUILD)/crash-hook-test $(HOST_BUILD)/release-test $(HOST_BUILD)/usb-headset-rescue-test \
+		$(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/bt-bounds-test $(HOST_BUILD)/crash-hook-test $(HOST_BUILD)/release-test $(HOST_BUILD)/usb-headset-rescue-test $(HOST_BUILD)/client-core-launch-test $(HOST_BUILD)/app-overlay-prompt-test \
 		$(HOST_BUILD)/uac-review-test $(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test \
-		$(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test $(HOST_BUILD)/ds5-usb-test \
+		$(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/usb-headset-driver-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test $(HOST_BUILD)/ds5-usb-test \
 		$(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test \
-		$(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test $(HOST_BUILD)/client-session-test $(HOST_BUILD)/ime-reset-test $(HOST_BUILD)/chat-actions-test capture-test controller-audio-test
+		$(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test $(HOST_BUILD)/stream-test $(HOST_BUILD)/client-session-test $(HOST_BUILD)/ime-reset-test $(HOST_BUILD)/chat-actions-test capture-test controller-audio-test
+	./$(HOST_BUILD)/controller-holds-test
 	./$(HOST_BUILD)/app-mic-owner-test
 	./$(HOST_BUILD)/mic-owner-test
 	./$(HOST_BUILD)/relay-mic-test
@@ -217,6 +218,9 @@ test: $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUI
 	./$(HOST_BUILD)/release-test
 	./$(HOST_BUILD)/usb-headset-rescue-test
 	./$(HOST_BUILD)/uac-review-test
+	./$(HOST_BUILD)/bt-radio-test
+	./$(HOST_BUILD)/bt-storage-test
+	./$(HOST_BUILD)/aacp-decoder-test
 	./$(HOST_BUILD)/bt-session-test
 	./$(HOST_BUILD)/bt-bounds-test
 	./$(HOST_BUILD)/png-decode-test
@@ -232,6 +236,7 @@ test: $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUI
 	./$(HOST_BUILD)/bt-profile-test
 	./$(HOST_BUILD)/resample-test
 	./$(HOST_BUILD)/usb-headset-test
+	./$(HOST_BUILD)/usb-headset-driver-test
 	./$(HOST_BUILD)/call-mix-test
 	./$(HOST_BUILD)/uac-desc-test
 	./$(HOST_BUILD)/pcm-engine-test
@@ -242,6 +247,7 @@ test: $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUI
 	./$(HOST_BUILD)/game-audio-tsan-test
 	./$(HOST_BUILD)/capture-test
 	./$(HOST_BUILD)/capture-io-test
+	./$(HOST_BUILD)/stream-test
 	./$(HOST_BUILD)/ds5-usb-test
 	./$(HOST_BUILD)/web-test
 	./$(HOST_BUILD)/gateway-test
@@ -249,12 +255,14 @@ test: $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUI
 	./$(HOST_BUILD)/browser-storage-test
 	./$(HOST_BUILD)/client-read-state-test
 	./$(HOST_BUILD)/client-core-connection-test
+	./$(HOST_BUILD)/client-core-launch-test
 	./$(HOST_BUILD)/client-num-test
 	./$(HOST_BUILD)/client-session-test
 	./$(HOST_BUILD)/ime-reset-test
 	./$(HOST_BUILD)/gif-frames-test
 	./$(HOST_BUILD)/audio-settings-test
 	./$(HOST_BUILD)/call-audio-test
+	./$(HOST_BUILD)/app-overlay-prompt-test
 	./$(HOST_BUILD)/chat-actions-test
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-test)
 
@@ -316,18 +324,40 @@ BT_BOUNDS_SBC := $(addprefix $(HOST_BUILD)/tests/bt_sbc/,sbc.o sbc_primitives.o)
 BT_BOUNDS_INPUTS := $(BLUEV)/src/core/bluetooth/bt_stack_controller.cpp src/bt/hfp_ag.cpp src/bt/hfp_ag.hpp $(BLUEV)/src/core/bluetooth/bt_stack_events.cpp \
 	$(BLUEV)/src/core/bluetooth/bt_stack_sco.cpp $(BLUEV)/src/core/bluetooth/bt_stack.hpp \
 	$(BLUEV)/src/core/audio/a2dp_streamer.cpp $(BLUEV)/src/core/audio/a2dp_params.cpp
-$(HOST_BUILD)/bt-bounds-test: tests/bt_bounds.cpp $(BT_BOUNDS_INPUTS) $(BT_BOUNDS_SUPPORT) $(BT_BOUNDS_SBC)
+$(HOST_BUILD)/bt-bounds-test: tests/bt_bounds.cpp $(HOST_BUILD)/src/resample.o src/bt/hfp_sdp.hpp $(BT_BOUNDS_INPUTS) $(BT_BOUNDS_SUPPORT) $(BT_BOUNDS_SBC)
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) \
 		-ffunction-sections -fdata-sections $(HEADSET_INC) -I$(CJSON) -Wl,--gc-sections \
-		-o $@ $< $(BT_BOUNDS_SUPPORT) $(BT_BOUNDS_SBC) $(HOST_LDFLAGS)
+		-o $@ $< $(BT_BOUNDS_SUPPORT) $(BT_BOUNDS_SBC) $(HOST_BUILD)/src/resample.o -lm $(HOST_LDFLAGS)
 
 
-BT_SESSION_INPUTS := $(addprefix $(BLUEV)/src/core/bluetooth/,bt_stack.cpp bt_stack_events.cpp bt_stack_l2cap.cpp bt_stack_link.cpp usb_hci_transport.cpp hci_packet_queue.cpp)
+BT_SESSION_INPUTS := $(BLUEV)/src/core/audio/a2dp_session.cpp src/bt/hfp_sdp.hpp $(addprefix $(BLUEV)/src/core/bluetooth/,bt_stack.cpp bt_stack_events.cpp bt_stack_l2cap.cpp bt_stack_link.cpp usb_hci_transport.cpp hci_packet_queue.cpp)
 $(HOST_BUILD)/bt-session-test: tests/bt_session.cpp $(HOST_BUILD)/src/resample.o $(BT_SESSION_INPUTS) $(BT_BOUNDS_SUPPORT) $(BT_BOUNDS_INPUTS) src/bt/aacp_mic.cpp src/bt/aacp_mic.hpp src/bt/aacp_control.hpp $(BLUEV)/src/platform/ps5/ugen_device.cpp $(BLUEV)/src/platform/ps5/ugen_device.hpp $(BLUEV)/src/core/hfp/iso.hpp $(wildcard tests/usb_stubs/dev/usb/*.h) $(wildcard $(BLUEV)/src/core/ports/*.hpp) $(BLUEV)/src/core/bluetooth/usb_hci_transport.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) \
-		-ffunction-sections -fdata-sections $(HEADSET_INC) -I$(CJSON) -Itests/usb_stubs -Wl,--gc-sections \
+		-ffunction-sections -fdata-sections $(HEADSET_INC) -I$(CJSON) -Itests/usb_stubs -Wl,--gc-sections -Wl,--wrap=open,--wrap=close,--wrap=fopen \
+		-o $@ $< $(BT_BOUNDS_SUPPORT) $(BLUEV)/src/core/bluetooth/hci_packet_queue.cpp $(HOST_BUILD)/src/resample.o -lm $(HOST_LDFLAGS)
+
+$(HOST_BUILD)/bt-storage-test: tests/bt_storage.cpp $(BLUEV)/src/core/bluetooth/realtek_firmware.cpp $(BLUEV)/src/platform/posix/file_bond_store.cpp src/bt/hfp_sdp.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) \
+		-ffunction-sections -fdata-sections $(HEADSET_INC) -Wl,--gc-sections -o $@ $< $(HOST_LDFLAGS)
+
+# The radio harness supplies concrete-port virtual stubs for UBSan RTTI.
+BT_RADIO_PORT_HEADERS := $(wildcard $(BLUEV)/src/core/ports/*.hpp) \
+	$(BLUEV)/src/core/bluetooth/usb_hci_transport.hpp $(BLUEV)/src/platform/ps5/ugen_device.hpp \
+	$(BLUEV)/src/platform/ps5/ps5_usb_directory.hpp $(BLUEV)/src/platform/posix/file_bond_store.hpp \
+	$(BLUEV)/src/platform/posix/file_firmware_store.hpp
+$(HOST_BUILD)/bt-radio-test: tests/bt_radio.cpp $(BT_RADIO_PORT_HEADERS) $(BLUEV)/src/core/bluetooth/address.cpp $(wildcard tests/usb_stubs/dev/usb/*.h) src/bt/headset.cpp src/bt/audio_clock.hpp src/bt/hfp_retry.hpp $(wildcard src/bt/*.hpp) $(wildcard $(BLUEV)/src/core/audio/*.hpp) $(wildcard $(BLUEV)/src/core/bluetooth/*.hpp)
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) \
+		-ffunction-sections -fdata-sections $(HEADSET_INC) -I$(CJSON) $(HOST_DAVE_INC) $(OPUS_INCLUDES) -Itests/usb_stubs -Wl,--gc-sections -pthread \
+		-o $@ $< $(BLUEV)/src/core/bluetooth/address.cpp -lm $(HOST_LDFLAGS)
+
+$(HOST_BUILD)/aacp-decoder-test: tests/aacp_decoder.cpp tests/bt_session.cpp $(BT_SESSION_INPUTS) $(BT_BOUNDS_INPUTS) $(BT_BOUNDS_SUPPORT) $(HOST_BUILD)/src/resample.o $(wildcard tests/bt_stubs/libav*/*.h) src/bt/aacp_mic.cpp src/bt/aacp_mic.hpp $(wildcard tests/usb_stubs/dev/usb/*.h)
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) \
+		-ffunction-sections -fdata-sections $(HEADSET_INC) -I$(CJSON) -Itests/usb_stubs -Itests/bt_stubs -Wl,--gc-sections -Wl,--wrap=open,--wrap=close,--wrap=fopen \
 		-o $@ $< $(BT_BOUNDS_SUPPORT) $(BLUEV)/src/core/bluetooth/hci_packet_queue.cpp $(HOST_BUILD)/src/resample.o -lm $(HOST_LDFLAGS)
 
 $(HOST_BUILD)/tests/bt_sbc/%.o: $(BLUEV)/third_party/sbc/sbc/%.c $(BLUEV)/src/compat/config.h
@@ -346,6 +376,10 @@ $(HOST_BUILD)/resample-test: tests/resample.c src/resample.c src/resample.h
 $(HOST_BUILD)/usb-headset-test: tests/usb_headset.c src/usb_headset_audio.h src/uac_desc.h
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -o $@ $< -lm $(HOST_LDFLAGS)
+
+$(HOST_BUILD)/usb-headset-driver-test: tests/usb_headset_driver.cpp src/usb_headset.cpp src/usb_headset.h src/usb_headset_audio.h src/uac_desc.h src/usb_headset_rescue.h src/call_mix.h src/audio_limiter.h src/headset_volume.h $(wildcard tests/usb_driver_stubs/dev/usb/*.h)
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -pthread -Itests/usb_driver_stubs -Isrc -I$(CJSON) $(OPUS_INCLUDES) $(HOST_DAVE_INC) -o $@ $< -lm $(HOST_LDFLAGS)
 
 $(HOST_BUILD)/call-mix-test: tests/call_mix.cpp src/call_mix.h src/audio_limiter.h src/voice_audio_format.h src/prefs.h
 	@mkdir -p $(@D)
@@ -371,6 +405,10 @@ $(HOST_BUILD)/release-test: tests/release.c Makefile app/tools/build.sh tools/si
 $(HOST_BUILD)/uac-desc-test: tools/usb-audio-probe/uac_desc_test.c tools/usb-audio-probe/uac_desc.h src/uac_desc.h src/usb_headset_audio.h
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -o $@ $< $(HOST_LDFLAGS)
+
+$(HOST_BUILD)/controller-holds-test: tests/controller_holds.c src/controller_voice.c src/controller_voice.h src/voice_audio.h src/prefs.h
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_CFLAGS) -Werror -o $@ $< $(HOST_LDFLAGS)
 
 $(HOST_BUILD)/controller-prefs-test: tests/controller_prefs.c src/controller_voice.h src/prefs.c src/prefs.h $(CJSON)/cJSON.c
 	@mkdir -p $(@D)
@@ -414,6 +452,15 @@ $(HOST_BUILD)/capture-io-test: tests/capture_io.c src/capture_io.h
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g -O1 $(HOST_LEGACY_ASAN) -pthread -o $@ $< $(HOST_LDFLAGS)
 
+STREAM_TEST_FLAGS = $(HOST_SAN_FLAGS) -std=gnu11 -O1 -g -Wall -Wextra -Werror $(HARDEN) \
+	-Isrc -Isrc/dave_fallback -I$(CJSON) -I$(MBED)/include \
+	'-DMBEDTLS_USER_CONFIG_FILE="platform/mbedtls_config_core.h"' $(HOST_LEGACY_ASAN)
+$(HOST_BUILD)/stream-test: tests/stream.c src/stream.c src/stream.h src/broadcast.h src/voice.h src/voice_proto.h src/ws.h src/tls.h src/json_num.h src/capture_proto.h src/platform/mbedtls_config_core.h src/dave_fallback/dave/dave.h \
+		$(HOST_BUILD)/src/voice_proto.o $(patsubst %.c,$(HOST_BUILD)/%.o,$(CJSON)/cJSON.c $(wildcard $(MBED)/library/*.c))
+	@mkdir -p $(@D)
+	$(HOST_CC) $(STREAM_TEST_FLAGS) -o $@ tests/stream.c $(HOST_BUILD)/src/voice_proto.o \
+		$(patsubst %.c,$(HOST_BUILD)/%.o,$(CJSON)/cJSON.c $(wildcard $(MBED)/library/*.c)) -lpthread -lm $(HOST_LDFLAGS)
+
 # The external sender is libdave's test helper (C++, tests/dave): it signs the group's proposals.
 # The media leg links the engine's packet code, Opus and mbedTLS (GCM) as objects.
 DAVE_TEST_LIB = $(HOST_BUILD)/src/voice_audio.o $(HOST_BUILD)/src/core_key.o $(HOST_BUILD)/src/prefs.o $(HOST_BUILD)/$(DS5)/pcm_stream.o $(HOST_BUILD)/src/voice_proto.o $(HOST_BUILD)/$(CJSON)/cJSON.o \
@@ -433,6 +480,12 @@ $(HOST_BUILD)/client-read-state-test: tests/client_read_state.cpp app/src/discor
 $(HOST_BUILD)/client-core-connection-test: tests/client_core_connection.cpp app/src/discord/core_connection.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) -std=c++17 -Wall -Wextra -Werror -Iapp/src -o $@ $< $(HOST_LDFLAGS)
+
+$(HOST_BUILD)/client-core-launch-test: tests/client_core_launch.cpp app/src/discord/client.cpp app/src/discord/client.hpp app/src/discord/model.hpp app/src/discord/core_connection.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -pthread -ffunction-sections -fdata-sections \
+		-Wno-unknown-pragmas -Wno-missing-field-initializers \
+		-Iapp/src -isystem .deps/src -Wl,--gc-sections -o $@ $<
 
 $(HOST_BUILD)/client-num-test: tests/client_num.cpp app/src/discord/client.cpp app/src/discord/client.hpp app/src/discord/model.hpp app/src/discord/read_state.hpp
 	@mkdir -p $(@D)
@@ -463,6 +516,11 @@ $(HOST_BUILD)/audio-settings-test: tests/audio_settings.cpp src/settings_help.h 
 		-Iapp/src -Wl,--gc-sections -o $@ $< $(AUDIO_SETTINGS_TEST_SUPPORT)
 
 $(HOST_BUILD)/call-audio-test: tests/call_audio.cpp app/src/screens/voice.cpp app/src/screens/voice.hpp app/src/discord/audio_devices.hpp app/src/discord/model.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -ffunction-sections -fdata-sections \
+		-Iapp/src -Wl,--gc-sections -o $@ $<
+
+$(HOST_BUILD)/app-overlay-prompt-test: tests/app_overlay_prompt.cpp app/src/screens/app.cpp app/src/screens/update.cpp app/src/screens/update.hpp app/src/discord/model.hpp app/src/discord/request.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -ffunction-sections -fdata-sections \
 		-Iapp/src -Wl,--gc-sections -o $@ $<

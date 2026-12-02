@@ -2,8 +2,10 @@
 #include "overlay.h"
 
 #include <cJSON.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,7 +13,6 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef __PROSPERO__
-#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <arpa/inet.h>
@@ -167,9 +168,10 @@ done:
 // Trailing audio field: out_vid.out_pid.in_vid.in_pid;in:selected:choice.vid.pid~name,...;out:selected:...
 // Names are UTF-8 bytes percent-escaped into ASCII; six options per direction.
 // Choice 0 includes the effective device, up to 39 bytes; other names use up to 28.
-int overlay_audio_field(char *out, int cap, int controller, const char *bt_name, int bt_mic,
-                        const usb_headset_device *usb, int count, int speaker, int microphone, int out_vid, int out_pid, int in_vid, int in_pid,
-                        const char *output_owner, const char *input_owner)
+int overlay_audio_field_policy(char *out, int cap, int controller, const char *bt_name, int bt_mic,
+                               const usb_headset_device *usb, int count, int usb_policy, int speaker, int microphone,
+                               int out_vid, int out_pid, int in_vid, int in_pid,
+                               const char *output_owner, const char *input_owner)
 {
     // parked: restore choice 2 and availability with core cv_usb_audio_enabled().
     controller = 0;
@@ -206,10 +208,13 @@ int overlay_audio_field(char *out, int cap, int controller, const char *bt_name,
             options[n].choice = 3; options[n++].name = bt_name;
         }
         if (controller) { options[n].choice = 2; options[n++].name = "USB controller"; }
+        // Match app audio_devices.hpp USB policy filter: hide all when Off (3), and hide
+        // PS5-held devices unless Always (1) or Manual (2).
         for (int pass = 0; pass < 2; pass++) // Keep the saved device visible within the six-option limit.
             for (int i = 0; i < count && n < 6; i++)
                 if ((usb[i].vid == vid && usb[i].pid == pid) == (pass == 0) &&
-                    (input ? usb[i].can_record : usb[i].can_play)) {
+                    (input ? usb[i].can_record : usb[i].can_play) &&
+                    usb_policy != 3 && (!usb[i].kernel_driver_attached || usb_policy == 1 || usb_policy == 2)) {
                     options[n].choice = 4; options[n].vid = usb[i].vid; options[n].pid = usb[i].pid;
                     options[n++].name = usb[i].name[0] ? usb[i].name : "USB audio";
                 }
@@ -238,6 +243,34 @@ int overlay_audio_field(char *out, int cap, int controller, const char *bt_name,
         at += len;
     }
     return at;
+}
+
+int overlay_audio_field(char *out, int cap, int controller, const char *bt_name, int bt_mic,
+                        const usb_headset_device *usb, int count, int speaker, int microphone, int out_vid, int out_pid, int in_vid, int in_pid,
+                        const char *output_owner, const char *input_owner)
+{
+    return overlay_audio_field_policy(out, cap, controller, bt_name, bt_mic, usb, count, 0,
+                                      speaker, microphone, out_vid, out_pid, in_vid, in_pid,
+                                      output_owner, input_owner);
+}
+
+uint64_t overlay_read_command(const char *path, char *text, size_t cap)
+{
+    if (!path || !text || cap == 0)
+        return 0;
+    overlay_command c;
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    const int ok = fread(&c, 1, sizeof c, f) == sizeof c && fgetc(f) == EOF && !ferror(f);
+    fclose(f);
+    if (!ok || c.signature != OVERLAY_MAGIC)
+        return 0;
+    const size_t n = strnlen(c.text, sizeof c.text);
+    if (n >= sizeof c.text || n >= cap)
+        return 0;
+    memcpy(text, c.text, n + 1);
+    return c.seq;
 }
 
 // The typed message in the outbox file: its seq (0 when there is none, or it is not valid) and
@@ -385,6 +418,10 @@ int overlay_mention_add(overlay_chat *c, const overlay_mention *m)
             return 0;
     for (int i = 0; m->dm && i < c->nmen; i++) // a DM is one entry: its latest message
         if (c->men[i].dm && strcmp(c->men[i].chan, m->chan) == 0) {
+            if (m->at < c->men[i].at)
+                return 0;
+            if (m->at == c->men[i].at && strtoull(m->id, NULL, 10) < strtoull(c->men[i].id, NULL, 10))
+                return 0;
             memmove(c->men + i, c->men + i + 1, (size_t)(c->nmen - i - 1) * sizeof *c->men);
             c->nmen--;
             break;
@@ -450,6 +487,112 @@ int overlay_write_file(const char *path, const char *data)
     }
     return 0;
 }
+
+#if defined(__PROSPERO__) || defined(OVERLAY_ACCOUNT_TEST)
+static uint64_t mono_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+
+static pthread_mutex_t status_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t status_last_ok;
+
+static int overlay_status_fresh(uint64_t at_ms, uint64_t now)
+{
+    return at_ms >= now ? (at_ms - now <= 1000) : (now - at_ms < 3000);
+}
+
+// The service reports in status.bin (overlay/src/core/protocol.hpp Status: signature,
+// token, at_ms on the shared monotonic clock, updates, state; 2 = running).
+static int running_at(const char *path, uint64_t now)
+{
+    struct {
+        uint64_t signature, token, at_ms, updates;
+        int32_t state;
+    } st;
+    FILE *f = fopen(path, "rb");
+    const int ok = f && fread(&st, 1, sizeof st, f) == sizeof st;
+    if (f)
+        fclose(f);
+    pthread_mutex_lock(&status_mu);
+    if (!ok || st.signature != OVERLAY_MAGIC) { // caught mid-write (5 a second): the last good read stands
+        const int alive = status_last_ok && (status_last_ok >= now || now - status_last_ok < 3000);
+        pthread_mutex_unlock(&status_mu);
+        return alive;
+    }
+    if (st.state == 2 && overlay_status_fresh(st.at_ms, now)) {
+        status_last_ok = now;
+        pthread_mutex_unlock(&status_mu);
+        return 1;
+    }
+    status_last_ok = 0;
+    pthread_mutex_unlock(&status_mu);
+    return 0;
+}
+
+static pthread_mutex_t feed_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t feed_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic int feed_quitting;
+static pthread_mutex_t feed_write_mu = PTHREAD_MUTEX_INITIALIZER;
+static int feed_started, feed_exited, avatar_started, avatar_exited, mentions_started, mentions_exited;
+static pthread_t feed_tid, avatar_tid, mentions_tid;
+
+static int feed_wait_ms(unsigned ms)
+{
+    pthread_mutex_lock(&feed_mu);
+    if (!feed_quitting && ms > 0) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += (time_t)(ms / 1000);
+        until.tv_nsec += (long)(ms % 1000) * 1000000L;
+        if (until.tv_nsec >= 1000000000L) {
+            until.tv_sec += 1;
+            until.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&feed_cv, &feed_mu, &until);
+    }
+    const int stop = feed_quitting;
+    pthread_mutex_unlock(&feed_mu);
+    return stop;
+}
+
+static void feed_mark_exited(int *flag)
+{
+    pthread_mutex_lock(&feed_mu);
+    *flag = 1;
+    pthread_cond_broadcast(&feed_cv);
+    pthread_mutex_unlock(&feed_mu);
+}
+
+static int write_line_unlocked(const char *dir, const char *line)
+{
+    char tmp[320], dst[320];
+    if (snprintf(tmp, sizeof tmp, "%s/text.tmp", dir) >= (int)sizeof tmp ||
+        snprintf(dst, sizeof dst, "%s/text.bin", dir) >= (int)sizeof dst)
+        return -1;
+    FILE *f = fopen(tmp, "wb");
+    if (!f)
+        return -1;
+    const int ok = fputs(line, f) >= 0;
+    if (fclose(f) != 0 || !ok || rename(tmp, dst) != 0) {
+        remove(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static int write_line_live_to(const char *dir, const char *line)
+{
+    if (feed_quitting)
+        return -1;
+    pthread_mutex_lock(&feed_write_mu);
+    const int rc = feed_quitting ? -1 : write_line_unlocked(dir, line);
+    pthread_mutex_unlock(&feed_write_mu);
+    return rc;
+}
+#endif
 
 #ifdef __PROSPERO__
 static int speaking(cJSON *ids, const char *id)
@@ -559,7 +702,7 @@ static void *avatar_thread(void *arg)
 {
     (void)arg;
     static chat_person people[MAX_PEOPLE], extra[EXTRA_PEOPLE];
-    for (;;) {
+    while (!feed_wait_ms(0)) {
         pthread_mutex_lock(&avatar_mu);
         const int count = avatar_count, more = extra_count;
         memcpy(people, avatar_want, sizeof people);
@@ -567,12 +710,12 @@ static void *avatar_thread(void *arg)
         pthread_mutex_unlock(&avatar_mu);
         fetch_avatars(people, count);
         fetch_avatars(extra, more);
-        usleep(200000);
+        if (feed_wait_ms(200))
+            break;
     }
+    feed_mark_exited(&avatar_exited);
     return NULL;
 }
-
-static uint64_t mono_ms(void);
 
 static char cur_call[24]; // the call's channel while in one (the feed thread's)
 
@@ -669,8 +812,8 @@ static void compose(char *line, int cap, time_t *live_since)
     const char *mic = cJSON_GetStringValue(cJSON_GetObjectItem(headset, "mic"));
     vau_route_status speaker, microphone;
     vau_routes(&speaker, &microphone);
-    overlay_audio_field(audio, sizeof audio, cv_available(), bt_name,
-        mic && strcmp(mic, "failed") && strcmp(mic, "console"), usb, usb_count,
+    overlay_audio_field_policy(audio, sizeof audio, cv_available(), bt_name,
+        mic && strcmp(mic, "failed") && strcmp(mic, "console"), usb, usb_count, prefs_get("usb_headset"),
         prefs_get("speaker"), prefs_get("microphone"), prefs_get("usb_out_vid"), prefs_get("usb_out_pid"),
         prefs_get("usb_in_vid"), prefs_get("usb_in_pid"), speaker.effective, microphone.effective);
     cJSON_Delete(hs);
@@ -687,14 +830,8 @@ static void compose(char *line, int cap, time_t *live_since)
 
 static int write_line(const char *line)
 {
-    FILE *f = fopen(OVERLAY_DIR "/text.tmp", "wb");
-    if (!f)
-        return -1;
-    const int ok = fputs(line, f) >= 0;
-    return fclose(f) == 0 && ok && rename(OVERLAY_DIR "/text.tmp", OVERLAY_DIR "/text.bin") == 0 ? 0 : -1;
+    return write_line_live_to(OVERLAY_DIR, line);
 }
-
-static volatile int quitting; // overlay_shutdown: the feed writes no more lines (the beat would undo IDLE_LINE)
 #endif
 
 #if defined(__PROSPERO__) || defined(OVERLAY_ACCOUNT_TEST)
@@ -707,13 +844,31 @@ static overlay_chat chat_state;              // chat_mu: msgs of chat_chan, and 
 static char chat_chan[24], loaded_focus[24]; // the channel the messages are of, the message they were fetched around
 static char app_chan[24];                    // the channel the app showed last
 static char open_chan[24], open_focus[24];   // Open chat's channel and message
+static char call_chan[24];                   // current call channel, mirrored under chat_mu
 static char last_call[24];
 static int open_rev; // Open chat commands so far (in the feed: a repeat of the same one still changes it)
 static int fetch_busy;
+static uint64_t fetch_seq;
+static char fetch_chan[24], fetch_around[24];
+static overlay_msg fetch_live[OVERLAY_MSGS];
+static int fetch_nlive;
 static char fail_chan[24];
 static time_t fail_at;
 static uint64_t account_gen = 1; // bumped on overlay_account_reset(): invalidates in-flight jobs and re-arms mentions
 static uint64_t mentions_done_gen;
+
+static void current_chat_target_locked(const char **target, const char **around)
+{
+    *target = open_chan[0] ? open_chan : call_chan[0] ? call_chan : app_chan;
+    *around = open_chan[0] ? open_focus : "";
+}
+
+static int msg_id_newer(const char *a, const char *b)
+{
+    return strtoull(a, NULL, 10) > strtoull(b, NULL, 10);
+}
+
+static void outgoing_drop_stale(uint64_t keep_gen);
 
 void overlay_note_channel(const char *channel_id)
 {
@@ -732,17 +887,22 @@ void overlay_account_reset(void)
     // Revoke the old token before new-generation jobs can start during controller handback.
     chat_set_token("");
     pthread_mutex_lock(&chat_mu);
-    account_gen++;
+    const uint64_t next_gen = ++account_gen;
     memset(&chat_state, 0, sizeof chat_state);
     chat_chan[0] = loaded_focus[0] = 0;
     app_chan[0] = 0;
     open_chan[0] = open_focus[0] = 0;
+    call_chan[0] = 0;
     last_call[0] = 0;
     fail_chan[0] = 0;
     fail_at = 0;
     fetch_busy = 0;
+    fetch_seq++;
+    fetch_chan[0] = fetch_around[0] = 0;
+    fetch_nlive = 0;
     open_rev++;
     pthread_mutex_unlock(&chat_mu);
+    outgoing_drop_stale(next_gen);
 #ifdef __PROSPERO__
     pthread_mutex_lock(&avatar_mu);
     avatar_count = 0;
@@ -799,6 +959,14 @@ static void on_message(const char *type, cJSON *d, int mention)
     if (strcmp(type, "MESSAGE_DELETE") == 0) {
         if (strcmp(chan, chat_chan) == 0)
             overlay_msg_remove(&chat_state, id);
+        if (fetch_busy && !fetch_around[0] && strcmp(chan, fetch_chan) == 0) {
+            for (int i = 0; i < fetch_nlive; i++)
+                if (strcmp(fetch_live[i].id, id) == 0) {
+                    memmove(fetch_live + i, fetch_live + i + 1, (size_t)(fetch_nlive - i - 1) * sizeof *fetch_live);
+                    fetch_nlive--;
+                    break;
+                }
+        }
         pthread_mutex_unlock(&chat_mu);
         return;
     }
@@ -819,6 +987,22 @@ static void on_message(const char *type, cJSON *d, int mention)
                 overlay_msg_edit(&chat_state, om.id, om.text);
             else
                 overlay_msg_add(&chat_state, &om);
+        } else if (fetch_busy && !fetch_around[0] && strcmp(m.channel, fetch_chan) == 0) {
+            int found = 0;
+            for (int i = 0; i < fetch_nlive; i++)
+                if (strcmp(fetch_live[i].id, om.id) == 0) {
+                    if (edit)
+                        snprintf(fetch_live[i].text, sizeof fetch_live[i].text, "%s", om.text);
+                    found = 1;
+                    break;
+                }
+            if (!edit && !found) {
+                if (fetch_nlive == OVERLAY_MSGS) {
+                    memmove(fetch_live, fetch_live + 1, (size_t)(OVERLAY_MSGS - 1) * sizeof *fetch_live);
+                    fetch_nlive--;
+                }
+                fetch_live[fetch_nlive++] = om;
+            }
         }
         if (!edit && mention && overlay_mention_add(&chat_state, &men))
             chat_state.unseen++;
@@ -828,7 +1012,7 @@ static void on_message(const char *type, cJSON *d, int mention)
 
 typedef struct {
     char chan[24], around[24];
-    uint64_t gen;
+    uint64_t gen, seq;
 } fetch_job;
 
 // The latest messages of a channel (around a message, for Open chat), off the feed loop.
@@ -840,8 +1024,11 @@ static void *fetch_thread(void *arg)
     chat_token(token, sizeof token);
     if (!token[0]) {
         pthread_mutex_lock(&chat_mu);
-        if (job.gen == account_gen)
+        if (job.gen == account_gen && (job.seq == 0 || job.seq == fetch_seq)) {
             fetch_busy = 0;
+            fetch_chan[0] = fetch_around[0] = 0;
+            fetch_nlive = 0;
+        }
         pthread_mutex_unlock(&chat_mu);
         return NULL;
     }
@@ -865,18 +1052,42 @@ static void *fetch_thread(void *arg)
     cJSON_Delete(list);
     pthread_mutex_lock(&chat_mu);
     if (job.gen == account_gen) {
-        if (ok) {
-            chat_state.nmsg = 0;
-            for (int i = n - 1; i >= 0; i--) // oldest first, the ids that came live meanwhile kept once
-                overlay_msg_add(&chat_state, &got[i]);
-            snprintf(chat_chan, sizeof chat_chan, "%s", job.chan);
-            snprintf(loaded_focus, sizeof loaded_focus, "%s", job.around);
-        } else {
-            snprintf(fail_chan, sizeof fail_chan, "%s", job.chan);
-            fail_at = time(NULL);
-            LOG("overlay: chat %s not fetched (%d)", job.chan, r.status);
+        const char *want_chan = "", *want_around = "";
+        current_chat_target_locked(&want_chan, &want_around);
+        const int matches = strcmp(job.chan, want_chan) == 0 && strcmp(job.around, want_around) == 0;
+        if (matches) {
+            if (ok) {
+                overlay_msg live[OVERLAY_MSGS];
+                int nlive = 0;
+                if (!job.around[0]) {
+                    if (strcmp(chat_chan, job.chan) == 0) {
+                        nlive = chat_state.nmsg < OVERLAY_MSGS ? chat_state.nmsg : OVERLAY_MSGS;
+                        memcpy(live, chat_state.msgs, (size_t)nlive * sizeof *live);
+                    } else if ((job.seq == 0 || job.seq == fetch_seq) && strcmp(fetch_chan, job.chan) == 0) {
+                        nlive = fetch_nlive < OVERLAY_MSGS ? fetch_nlive : OVERLAY_MSGS;
+                        memcpy(live, fetch_live, (size_t)nlive * sizeof *live);
+                    }
+                }
+                chat_state.nmsg = 0;
+                for (int i = n - 1; i >= 0; i--) // oldest first, the ids that came live meanwhile kept once
+                    overlay_msg_add(&chat_state, &got[i]);
+                const char *newest_got = n > 0 ? got[0].id : NULL;
+                for (int i = 0; i < nlive; i++)
+                    if (!newest_got || msg_id_newer(live[i].id, newest_got))
+                        overlay_msg_add(&chat_state, &live[i]);
+                snprintf(chat_chan, sizeof chat_chan, "%s", job.chan);
+                snprintf(loaded_focus, sizeof loaded_focus, "%s", job.around);
+            } else {
+                snprintf(fail_chan, sizeof fail_chan, "%s", job.chan);
+                fail_at = time(NULL);
+                LOG("overlay: chat %s not fetched (%d)", job.chan, r.status);
+            }
         }
-        fetch_busy = 0;
+        if (job.seq == 0 || job.seq == fetch_seq) {
+            fetch_busy = 0;
+            fetch_chan[0] = fetch_around[0] = 0;
+            fetch_nlive = 0;
+        }
     }
     pthread_mutex_unlock(&chat_mu);
     return NULL;
@@ -943,12 +1154,12 @@ static int mentions_step(uint64_t *checked_gen)
 static void *mentions_thread(void *arg)
 {
     (void)arg;
-    for (;;) {
-        sleep(5);
+    while (!feed_wait_ms(5000)) {
         uint64_t gen = 0;
         if (mentions_step(&gen) < 0) {
             for (int i = 0; i < 25; i++) {
-                sleep(1);
+                if (feed_wait_ms(1000))
+                    goto done;
                 pthread_mutex_lock(&chat_mu);
                 const int changed = account_gen != gen;
                 pthread_mutex_unlock(&chat_mu);
@@ -957,6 +1168,8 @@ static void *mentions_thread(void *arg)
             }
         }
     }
+done:
+    feed_mark_exited(&mentions_exited);
     return NULL;
 }
 #endif
@@ -1041,6 +1254,299 @@ static outgoing *outgoing_new(const char *channel, const char *text)
     return m;
 }
 
+// Single persistent sender thread with a bounded queue: replaces per-message detached threads.
+#define OVERLAY_POST_Q_CAP 16
+static pthread_mutex_t post_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t post_cv = PTHREAD_COND_INITIALIZER;
+static outgoing *post_q[OVERLAY_POST_Q_CAP];
+static int post_head, post_count, post_stop, post_started, post_exited;
+static pthread_t post_tid;
+
+static int outgoing_enqueue(outgoing *m)
+{
+    if (!m)
+        return -1;
+    pthread_mutex_lock(&post_mu);
+    if (post_stop || post_count >= OVERLAY_POST_Q_CAP) {
+        const int stopping = post_stop;
+        pthread_mutex_unlock(&post_mu);
+        LOG("overlay: message dropped, %s", stopping ? "shutting down" : "send queue full");
+        free(m);
+        return -1;
+    }
+    post_q[(post_head + post_count) % OVERLAY_POST_Q_CAP] = m;
+    post_count++;
+    pthread_cond_signal(&post_cv);
+    pthread_mutex_unlock(&post_mu);
+    return 0;
+}
+
+static void outgoing_drop_stale(uint64_t keep_gen)
+{
+    pthread_mutex_lock(&post_mu);
+    int kept = 0;
+    for (int i = 0; i < post_count; i++) {
+        outgoing *m = post_q[(post_head + i) % OVERLAY_POST_Q_CAP];
+        if (m->gen == keep_gen)
+            post_q[(post_head + kept++) % OVERLAY_POST_Q_CAP] = m;
+        else
+            free(m);
+    }
+    post_count = kept;
+    if (post_count == 0)
+        post_head = 0;
+    pthread_mutex_unlock(&post_mu);
+}
+
+static void *post_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&post_mu);
+        while (!post_stop && post_count == 0)
+            pthread_cond_wait(&post_cv, &post_mu);
+        if (post_stop) {
+            for (int i = 0; i < post_count; i++)
+                free(post_q[(post_head + i) % OVERLAY_POST_Q_CAP]);
+            post_head = post_count = 0;
+            post_exited = 1;
+            pthread_cond_broadcast(&post_cv);
+            pthread_mutex_unlock(&post_mu);
+            return NULL;
+        }
+        outgoing *m = post_q[post_head];
+        post_head = (post_head + 1) % OVERLAY_POST_Q_CAP;
+        post_count--;
+        pthread_mutex_unlock(&post_mu);
+        post_thread(m);
+    }
+}
+
+typedef int (*overlay_thread_create_fn)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+static overlay_thread_create_fn overlay_thread_create = pthread_create;
+
+static void overlay_join_or_detach(pthread_t tid, int *started, int exited, const char *name)
+{
+    if (!*started)
+        return;
+    *started = 0;
+    if (exited)
+        pthread_join(tid, NULL);
+    else {
+        LOG("overlay: %s worker still running on shutdown; detaching", name);
+        pthread_detach(tid);
+    }
+}
+
+static void overlay_stop_workers(const char *dir)
+{
+    const uint64_t deadline = mono_ms() + 2000;
+    pthread_mutex_lock(&feed_mu);
+    feed_quitting = 1;
+    pthread_cond_broadcast(&feed_cv);
+    pthread_mutex_unlock(&feed_mu);
+
+    pthread_mutex_lock(&post_mu);
+    post_stop = 1;
+    pthread_cond_broadcast(&post_cv);
+    pthread_mutex_unlock(&post_mu);
+
+    for (;;) {
+        pthread_mutex_lock(&feed_mu);
+        const int f_done = !feed_started || feed_exited;
+        const int a_done = !avatar_started || avatar_exited;
+        const int m_done = !mentions_started || mentions_exited;
+        pthread_mutex_unlock(&feed_mu);
+        pthread_mutex_lock(&post_mu);
+        const int p_done = !post_started || post_exited;
+        pthread_mutex_unlock(&post_mu);
+        if ((f_done && a_done && m_done && p_done) || mono_ms() >= deadline)
+            break;
+        usleep(10000);
+    }
+
+    pthread_mutex_lock(&feed_mu);
+    const int f_exited = feed_exited, a_exited = avatar_exited, m_exited = mentions_exited;
+    pthread_mutex_unlock(&feed_mu);
+    pthread_mutex_lock(&post_mu);
+    const int p_exited = post_exited;
+    pthread_mutex_unlock(&post_mu);
+
+    overlay_join_or_detach(feed_tid, &feed_started, f_exited, "feed");
+    overlay_join_or_detach(post_tid, &post_started, p_exited, "post");
+    overlay_join_or_detach(avatar_tid, &avatar_started, a_exited, "avatar");
+    overlay_join_or_detach(mentions_tid, &mentions_started, m_exited, "mentions");
+
+    if (dir && dir[0]) {
+        // A stalled live write must not hold up shutdown. Quit blocks subsequent writers.
+        int locked;
+        while ((locked = pthread_mutex_trylock(&feed_write_mu)) != 0 && mono_ms() < deadline)
+            usleep(10000);
+        if (locked == 0) {
+            (void)write_line_unlocked(dir, IDLE_LINE);
+            pthread_mutex_unlock(&feed_write_mu);
+        } else
+            LOG("overlay: skipping final IDLE write; feed writer still busy");
+    }
+}
+
+void overlay_shutdown(void)
+{
+    overlay_stop_workers(OVERLAY_DIR); // the overlay stays loaded; it hides until the core is back
+}
+
+static int overlay_start_workers(void *(*feed_fn)(void *), void *(*avatar_fn)(void *), void *(*mentions_fn)(void *))
+{
+    pthread_mutex_lock(&feed_mu);
+    feed_quitting = 0;
+    feed_started = feed_exited = 0;
+    avatar_started = avatar_exited = 0;
+    mentions_started = mentions_exited = 0;
+    pthread_mutex_unlock(&feed_mu);
+
+    pthread_mutex_lock(&post_mu);
+    post_stop = 0;
+    post_started = post_exited = 0;
+    pthread_mutex_unlock(&post_mu);
+
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0)
+        return -1;
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+
+    int ok = 1;
+    if (overlay_thread_create(&feed_tid, &attr, feed_fn, NULL) == 0)
+        feed_started = 1;
+    else
+        ok = 0;
+    if (ok) {
+        if (overlay_thread_create(&post_tid, &attr, post_worker, NULL) == 0)
+            post_started = 1;
+        else
+            ok = 0;
+    }
+    if (ok) {
+        if (overlay_thread_create(&avatar_tid, &attr, avatar_fn, NULL) == 0)
+            avatar_started = 1;
+        else
+            ok = 0;
+    }
+    if (ok) {
+        if (overlay_thread_create(&mentions_tid, &attr, mentions_fn, NULL) == 0)
+            mentions_started = 1;
+        else
+            ok = 0;
+    }
+    pthread_attr_destroy(&attr);
+    if (!ok) {
+        LOG("overlay: worker startup failed; unwinding partial initialization");
+        overlay_stop_workers(NULL);
+        return -1;
+    }
+    chat_set_message_sink(on_message);
+    return 0;
+}
+
+typedef struct {
+    uint64_t started;
+    uint64_t off_since;
+    uint64_t down_since;
+    uint64_t reload_at;
+    uint64_t launch_retry_at;
+    uint64_t stopped_gen;       // account_gen when stop_service() ran in this ShellUI session
+    uint64_t reload_toggle_gen; // non-zero while a toggle-on-after-stop 5 s reload is armed
+    int launched;
+    int auto_reloaded;
+} overlay_lifecycle;
+
+typedef struct {
+    int (*launch)(void);
+    void (*stop_service)(void);
+    int (*reload)(void);
+    int (*running)(void);
+    int (*outdated)(void);
+    void (*notify)(const char *title, const char *body);
+} overlay_lifecycle_ops;
+
+static void overlay_lifecycle_step(overlay_lifecycle *lc, uint64_t now, uint64_t gen,
+                                   int on, int autoload, int up, int reload_busy,
+                                   const overlay_lifecycle_ops *ops)
+{
+    if (reload_busy) {
+        lc->stopped_gen = 0;
+        lc->reload_toggle_gen = 0;
+        lc->reload_at = 0;
+        lc->launched = 1;
+    }
+    // Account switch must not inherit a prior user's stop or pending toggle-on reload.
+    if (lc->stopped_gen && lc->stopped_gen != gen)
+        lc->stopped_gen = 0;
+    if (lc->reload_toggle_gen && lc->reload_toggle_gen != gen) {
+        lc->launched = 0;
+        lc->reload_toggle_gen = 0;
+        lc->reload_at = 0;
+    }
+    if (!on) {
+        lc->launch_retry_at = 0;
+        if (lc->reload_at) {
+            lc->reload_at = 0;
+            if (lc->reload_toggle_gen) {
+                lc->stopped_gen = lc->reload_toggle_gen;
+                lc->reload_toggle_gen = 0;
+                lc->launched = 0;
+            }
+        }
+    }
+    lc->off_since = on ? 0 : lc->off_since ? lc->off_since : now; // switched off for a second, not a reload's blip
+    lc->down_since = up || reload_busy ? 0 : lc->down_since ? lc->down_since : now; // a reload is not down
+
+    if (on && !up && !reload_busy && !lc->reload_at && gen && lc->stopped_gen == gen) {
+        // Stopped in this ShellUI session: parent.cpp enforces one attempt per ShellUI instance,
+        // so turning Overlay back on triggers the existing reload path with its 5 s notice.
+        lc->stopped_gen = 0;
+        lc->launched = 1;
+        lc->auto_reloaded = 1;
+        lc->reload_toggle_gen = gen;
+        lc->reload_at = now + 5000;
+        LOG("overlay: stopped earlier in this session, reloading the home screen in 5 s");
+        if (ops->notify)
+            ops->notify("Dcord", "Reloading the home screen in 5 seconds to load the overlay.");
+    } else if (on && !lc->launched && !lc->reload_at && lc->down_since && now >= lc->launch_retry_at &&
+               now - lc->down_since > 3000) {
+        if (ops->launch()) // one already running (a core before this one loaded it) is used as it is
+            lc->launched = 1;
+        else
+            lc->launch_retry_at = now + 10000;
+    } else if (!on && lc->off_since && now - lc->off_since > 1000 && up && !reload_busy) {
+        ops->stop_service(); // switched off in Settings
+        lc->launched = 0;
+        lc->stopped_gen = gen;
+    } else if (on && lc->launched && !lc->auto_reloaded && !reload_busy && !lc->reload_at && autoload &&
+               now - lc->started < 60000 && lc->down_since && now - lc->down_since > 10000) {
+        // Load at start: only while this core starts (it outlives the app), and only after the
+        // overlay stayed down for 10 s (the launch was refused: this home screen had one).
+        lc->auto_reloaded = 1;
+        lc->reload_at = now + 5000;
+        LOG("overlay: not loaded at start, reloading the home screen in 5 s");
+        if (ops->notify)
+            ops->notify("Dcord", "Reloading the home screen in 5 seconds to load the overlay.");
+    } else if (on && up && !lc->auto_reloaded && !reload_busy && !lc->reload_at &&
+               now - lc->started < 60000 && ops->outdated && ops->outdated()) {
+        // An update came: the home screen still runs the old overlay. Reload it once, with notice.
+        lc->auto_reloaded = 1;
+        lc->reload_at = now + 5000;
+        LOG("overlay: an older build is running, reloading the home screen in 5 s");
+        if (ops->notify)
+            ops->notify("Dcord", "Reloading the home screen in 5 seconds to update the overlay.");
+    }
+    if (lc->reload_at && now >= lc->reload_at) {
+        lc->reload_at = 0;
+        lc->reload_toggle_gen = 0;
+        if (!ops->running() || (ops->outdated && ops->outdated()))
+            (void)ops->reload();
+    }
+}
+
 #endif
 
 #ifdef __PROSPERO__
@@ -1054,20 +1560,25 @@ static void chat_tick(void)
     const time_t now = time(NULL);
     fetch_job *job = NULL;
     pthread_mutex_lock(&chat_mu);
+    snprintf(call_chan, sizeof call_chan, "%s", cur_call);
     if (strcmp(cur_call, last_call) != 0) { // the call changed: Open chat's choice is over
         snprintf(last_call, sizeof last_call, "%s", cur_call);
         open_chan[0] = open_focus[0] = 0;
     }
-    const char *target = open_chan[0] ? open_chan : cur_call[0] ? cur_call : app_chan;
-    const char *around = open_chan[0] ? open_focus : "";
+    const char *target = "", *around = "";
+    current_chat_target_locked(&target, &around);
     if (!target[0]) {
         chat_chan[0] = loaded_focus[0] = 0;
         chat_state.nmsg = 0;
     } else if (!fetch_busy && (strcmp(target, chat_chan) != 0 || strcmp(around, loaded_focus) != 0) &&
-               !(strcmp(target, fail_chan) == 0 && now - fail_at < 10) && (job = malloc(sizeof *job))) {
+               !(strcmp(target, fail_chan) == 0 && now - fail_at < 10) && (job = calloc(1, sizeof *job))) {
         snprintf(job->chan, sizeof job->chan, "%s", target);
         snprintf(job->around, sizeof job->around, "%s", around);
         job->gen = account_gen;
+        job->seq = ++fetch_seq;
+        snprintf(fetch_chan, sizeof fetch_chan, "%s", target);
+        snprintf(fetch_around, sizeof fetch_around, "%s", around);
+        fetch_nlive = 0;
         fetch_busy = 1;
     }
     memcpy(&snap, &chat_state, sizeof snap);
@@ -1083,11 +1594,14 @@ static void chat_tick(void)
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         pthread_t t;
         if (pthread_create(&t, &attr, fetch_thread, job) != 0) {
-            const uint64_t gen = job->gen;
+            const uint64_t gen = job->gen, seq = job->seq;
             free(job);
             pthread_mutex_lock(&chat_mu);
-            if (gen == account_gen)
+            if (gen == account_gen && seq == fetch_seq) {
                 fetch_busy = 0;
+                fetch_chan[0] = fetch_around[0] = 0;
+                fetch_nlive = 0;
+            }
             pthread_mutex_unlock(&chat_mu);
         }
         pthread_attr_destroy(&attr);
@@ -1141,22 +1655,17 @@ static void chat_tick(void)
     extra_count = more;
     pthread_mutex_unlock(&avatar_mu);
     overlay_chat_feed(feed, sizeof feed, &snap, now);
-    if (!quitting && strcmp(feed, last) != 0 && overlay_write_file(OVERLAY_DIR "/chat.bin", feed) == 0)
+    pthread_mutex_lock(&feed_write_mu);
+    const int wrote = !feed_quitting && strcmp(feed, last) != 0 && overlay_write_file(OVERLAY_DIR "/chat.bin", feed) == 0;
+    pthread_mutex_unlock(&feed_write_mu);
+    if (wrote)
         memcpy(last, feed, strlen(feed) + 1);
 }
 
 // The newest command from the overlay; 0 when there is none.
 static uint64_t read_command(overlay_command *c)
 {
-    FILE *f = fopen(OVERLAY_DIR "/cmd.bin", "rb");
-    if (!f)
-        return 0;
-    const int ok = fread(c, 1, sizeof *c, f) == sizeof *c;
-    fclose(f);
-    if (!ok || c->signature != OVERLAY_MAGIC)
-        return 0;
-    c->text[sizeof c->text - 1] = 0;
-    return c->seq;
+    return overlay_read_command(OVERLAY_DIR "/cmd.bin", c->text, sizeof c->text);
 }
 
 // A press in the overlay's call panel.
@@ -1212,35 +1721,9 @@ static void run_command(const char *what)
     LOG("overlay: %s -> %d %s", what, r, why);
 }
 
-static uint64_t mono_ms(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
-}
-
-// The service reports in status.bin (overlay/src/core/protocol.hpp Status: signature,
-// token, at_ms on the shared monotonic clock, updates, state; 2 = running).
 static int running(void)
 {
-    struct {
-        uint64_t signature, token, at_ms, updates;
-        int32_t state;
-    } st;
-    static uint64_t last_ok; // ponytail: racy across threads, a stale value only delays 3 s
-    FILE *f = fopen(OVERLAY_DIR "/status.bin", "rb");
-    const int ok = f && fread(&st, 1, sizeof st, f) == sizeof st;
-    if (f)
-        fclose(f);
-    const uint64_t now = mono_ms();
-    if (!ok || st.signature != OVERLAY_MAGIC) // caught mid-write (5 a second): the last good read stands
-        return last_ok && now - last_ok < 3000;
-    if (st.state == 2 && st.at_ms <= now + 1000 && now - st.at_ms < 3000) {
-        last_ok = now;
-        return 1;
-    }
-    last_ok = 0;
-    return 0;
+    return running_at(OVERLAY_DIR "/status.bin", mono_ms());
 }
 
 // The overlay's keyboard sent text: to the text chat channel it names (digits, checked when the outbox is
@@ -1261,16 +1744,7 @@ static void send_text(const char *text, const char *target)
     cJSON_Delete(v);
     if (!m)
         return;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 256 * 1024);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_t t;
-    if (pthread_create(&t, &attr, post_thread, m) != 0) {
-        LOG("overlay: message not sent, no thread");
-        free(m);
-    }
-    pthread_attr_destroy(&attr);
+    (void)outgoing_enqueue(m);
 }
 
 // Stop the running service (its token from request.bin), restart the system UI (the
@@ -1325,7 +1799,13 @@ const char *overlay_state(void)
         return "reloading";
     if (running())
         return outdated() ? "outdated" : "running";
-    return at && mono_ms() - at < 20000 ? "starting" : "stopped";
+    const uint64_t now = mono_ms();
+    return at && (at >= now || now - at < 20000) ? "starting" : "stopped";
+}
+
+static void feed_notify(const char *title, const char *body)
+{
+    notify_system(title, body, NULL);
 }
 
 static void *feed(void *arg)
@@ -1333,55 +1813,34 @@ static void *feed(void *arg)
     (void)arg;
     static char last[2048], line[2048];
     time_t live_since = 0;
-    int launched = 0;
     overlay_command c;
     uint64_t seen = read_command(&c); // one left from before this core ran is not new
     static char typed[OVERLAY_TEXT_MAX + 1];
     char typed_channel[24];
     uint64_t seen_typed = overlay_read_outbox(OVERLAY_DIR "/send.bin", typed, sizeof typed, typed_channel, sizeof typed_channel);
-    int auto_reloaded = 0;
     // Nothing is decided on the defaults: overlay reads 0 until the user's settings load, and a
     // running overlay (from the core before) was stopped as if switched off (2026-11-05).
-    while (!prefs_loaded())
-        usleep(200000);
-    const uint64_t started = mono_ms();
-    uint64_t off_since = 0;
-    uint64_t down_since = 0, reload_at = 0;
+    while (!prefs_loaded()) {
+        if (feed_wait_ms(200))
+            goto done;
+    }
+    overlay_lifecycle lc = {.started = mono_ms()};
+    static const overlay_lifecycle_ops ops = {
+        .launch = launch,
+        .stop_service = stop_service,
+        .reload = overlay_reload,
+        .running = running,
+        .outdated = outdated,
+        .notify = feed_notify,
+    };
     mkdir(OVERLAY_DIR, 0755);
     mkdir(OVERLAY_DIR "/av", 0755);
-    for (;;) {
-        const int on = prefs_get("overlay") == 1;
-        const uint64_t now = mono_ms();
-        off_since = on ? 0 : off_since ? off_since : now; // switched off for a second, not a reload's blip
-        const int up = running();
-        const int reload_busy = launch_state(NULL);
-        down_since = up || reload_busy ? 0 : down_since ? down_since : now; // a reload is not down
-        if (on && !launched && down_since && now - down_since > 3000) {
-            launch(); // one already running (a core before this one loaded it) is used as it is
-            launched = 1;
-        } else if (!on && off_since && now - off_since > 1000 && up && !reload_busy) {
-            stop_service(); // switched off in Settings
-            launched = 0;
-        } else if (on && launched && !auto_reloaded && !reload_busy && prefs_get("overlay_autoload") == 1 &&
-                   now - started < 60000 && down_since && now - down_since > 10000) {
-            // Load at start: only while this core starts (it outlives the app), and only after the
-            // overlay stayed down for 10 s (the launch was refused: this home screen had one).
-            auto_reloaded = 1;
-            reload_at = now + 5000;
-            LOG("overlay: not loaded at start, reloading the home screen in 5 s");
-            notify_system("Dcord", "Reloading the home screen in 5 seconds to load the overlay.", NULL);
-        } else if (on && up && !auto_reloaded && !reload_busy && now - started < 60000 && outdated()) {
-            // An update came: the home screen still runs the old overlay. Reload it once, with notice.
-            auto_reloaded = 1;
-            reload_at = now + 5000;
-            LOG("overlay: an older build is running, reloading the home screen in 5 s");
-            notify_system("Dcord", "Reloading the home screen in 5 seconds to update the overlay.", NULL);
-        }
-        if (reload_at && now >= reload_at) {
-            reload_at = 0;
-            if (!running() || outdated())
-                overlay_reload();
-        }
+    while (!feed_wait_ms(0)) {
+        pthread_mutex_lock(&chat_mu);
+        const uint64_t gen = account_gen;
+        pthread_mutex_unlock(&chat_mu);
+        overlay_lifecycle_step(&lc, mono_ms(), gen, prefs_get("overlay") == 1,
+                               prefs_get("overlay_autoload") == 1, running(), launch_state(NULL), &ops);
         compose(line, sizeof line, &live_since);
         {
             static char state_was;
@@ -1391,7 +1850,7 @@ static void *feed(void *arg)
             }
         }
         chat_tick();
-        if (!quitting && strcmp(line, last) != 0 && write_line(line) == 0)
+        if (strcmp(line, last) != 0 && write_line(line) == 0)
             snprintf(last, sizeof last, "%s", line);
         // Any other seq is a new command: the overlay's come from the console's uptime clock,
         // which starts over at a reboot (newer ones were smaller and were all ignored).
@@ -1406,39 +1865,28 @@ static void *feed(void *arg)
             seen_typed = typed_seq;
             send_text(typed, typed_channel);
         }
-        usleep(200000); // the overlay reads every 12 frames (200 ms)
+        if (feed_wait_ms(200)) // the overlay reads every 12 frames (200 ms)
+            break;
     }
+done:
+    feed_mark_exited(&feed_exited);
     return NULL;
-}
-
-void overlay_shutdown(void)
-{
-    quitting = 1;
-    usleep(250000); // a feed pass already past the check finishes (it sleeps 200 ms between)
-    write_line(IDLE_LINE); // the overlay stays loaded; it hides until the core is back
 }
 
 void overlay_init(void)
 {
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 256 * 1024);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_t t;
-    pthread_create(&t, &attr, feed, NULL);
-    pthread_create(&t, &attr, avatar_thread, NULL);
-    chat_set_message_sink(on_message);
-    pthread_create(&t, &attr, mentions_thread, NULL);
-    pthread_attr_destroy(&attr);
+    (void)overlay_start_workers(feed, avatar_thread, mentions_thread);
 }
 #else
 void overlay_init(void)
 {
 }
 
+#ifndef OVERLAY_ACCOUNT_TEST
 void overlay_shutdown(void)
 {
 }
+#endif
 
 int overlay_reload(void)
 {

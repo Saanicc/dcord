@@ -57,7 +57,7 @@ class AacpMic
 
   private:
     void onFrame(const std::uint8_t* d, int n);
-    void send(const std::uint8_t* d, int n);
+    bool send(const std::uint8_t* d, int n);
     void decode(const std::uint8_t* au, int length);
 
     bluev::BtStack& m_bt;

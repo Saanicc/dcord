@@ -61,18 +61,63 @@ struct uac_feature {
     uint8_t id, volume_mask, mute; // mask bit 0: master; bits 1/2: L/R
 };
 
+static inline int uac_reaches_terminal(const uint8_t *data, size_t size,
+                                       uint8_t control, uint16_t version,
+                                       uint8_t start_id, uint8_t target)
+{
+    if (!start_id || !target) return 0;
+    if (start_id == target) return 1;
+    uint8_t seen[256] = {0}, queue[256];
+    unsigned head = 0, tail = 0;
+    seen[start_id] = 1;
+    queue[tail++] = start_id;
+    while (head < tail) {
+        uint8_t id = queue[head++];
+        const uint8_t *d = uac_entity(data, size, control, id);
+        if (!d || d[0] < 5) continue;
+        const uint8_t *sources = NULL;
+        unsigned count = 0;
+        if (d[2] == 6 || (version == 0x200 && d[2] == 0x0d)) {
+            sources = d + 4;
+            count = 1;
+        } else if ((d[2] == 4 || d[2] == 5) && d[0] >= 5u + d[4]) {
+            sources = d + 5;
+            count = d[4];
+        } else if (version == 0x200 && d[2] == 7 && d[0] >= 7) {
+            sources = d + 6;
+            count = 1;
+        } else if (((version < 0x200 && (d[2] == 7 || d[2] == 8)) ||
+                    (version == 0x200 && (d[2] == 8 || d[2] == 9))) &&
+                   d[0] >= 7 && d[0] >= 7u + d[6]) {
+            sources = d + 7;
+            count = d[6];
+        }
+        for (unsigned i = 0; i < count; i++) {
+            uint8_t next = sources[i];
+            if (!next) continue;
+            if (next == target) return 1;
+            if (!seen[next]) {
+                seen[next] = 1;
+                queue[tail++] = next;
+            }
+        }
+    }
+    return 0;
+}
+
 static inline struct uac_feature uac_playback_feature(const uint8_t *data, size_t size,
                                                      const struct uac_format *f)
 {
-    struct uac_feature result = {0, 0, 0};
-    if (!f->present) return result;
+    const struct uac_feature empty = {0, 0, 0};
+    struct uac_feature result = empty;
+    if (!f->present || f->channels < 1 || f->channels > 2) return result;
     for (size_t off = data[0]; off < size; off += data[off]) {
         const uint8_t *terminal = data + off;
         if (terminal[1] != 0x24 || terminal[0] < (f->version == 0x200 ? 12 : 9) ||
             terminal[2] != 3 || uac_le16(terminal + 4) == 0x0101 ||
             uac_entity(data, size, f->control_interface, terminal[3]) != terminal) continue;
         uint8_t id = terminal[7], seen[256] = {0};
-        struct uac_feature found = {0, 0, 0};
+        struct uac_feature found = empty;
         while (id && !seen[id] && id != f->terminal) {
             seen[id] = 1;
             const uint8_t *d = uac_entity(data, size, f->control_interface, id);
@@ -96,9 +141,13 @@ static inline struct uac_feature uac_playback_feature(const uint8_t *data, size_
             }
             id = d[4];
         }
-        if (id == f->terminal && found.id) {
-            if (result.id) return (struct uac_feature){0, 0, 0}; // Ambiguous playback paths.
+        // Every playback path from f->terminal must pass through the single qualifying FU.
+        if (id == f->terminal) {
+            if (!found.id || result.id) return empty;
             result = found;
+        } else if (uac_reaches_terminal(data, size, f->control_interface, f->version,
+                                        terminal[7], f->terminal)) {
+            return empty;
         }
     }
     return result;
@@ -128,15 +177,18 @@ static inline void uac_clock_init(const uint8_t *data, size_t size, uint8_t cont
     }
 }
 
-static inline int uac_clock_walk(const uint8_t *data, size_t size, uint8_t control,
-                                 uint8_t id, struct uac_format *f, unsigned depth,
-                                 struct uac_clock_walk *walk)
+static inline int uac_clock_walk_ex(const uint8_t *data, size_t size, uint8_t control,
+                                    uint8_t id, struct uac_format *f, unsigned depth,
+                                    struct uac_clock_walk *walk,
+                                    int (*accept)(const struct uac_format *, void *),
+                                    void *context)
 {
-    if (!id || depth >= UAC_CLOCK_DEPTH || depth >= walk->depth[id] ||
+    if (!id || depth >= UAC_CLOCK_DEPTH || (!accept && depth >= walk->depth[id]) ||
         walk->visits >= UAC_CLOCK_VISITS)
         return 0;
     // A shorter route may succeed where a previous route hit the depth limit.
-    walk->depth[id] = (uint8_t)depth;
+    if (!accept)
+        walk->depth[id] = (uint8_t)depth;
     walk->visits++;
     for (unsigned n = 0; n < f->selectors; n++)
         if (f->selector_id[n] == id)
@@ -150,9 +202,9 @@ static inline int uac_clock_walk(const uint8_t *data, size_t size, uint8_t contr
     if (d[2] == 0x0a && d[0] >= 8) {
         f->clock_source = id;
         f->clock_controls = d[5];
-        return 1;
+        return !accept || accept(f, context);
     }
-    if (d[2] == 0x0b && d[0] >= 7 && d[4] && d[0] >= 7u + d[4]) {
+    if (d[2] == 0x0b && d[0] >= 7 && d[4] && d[0] >= 7u + d[4] && f->selectors < UAC_CLOCK_DEPTH) {
         for (unsigned pin = 1; pin <= d[4]; pin++) {
             struct uac_format trial = *f;
             unsigned n = trial.selectors++;
@@ -160,16 +212,24 @@ static inline int uac_clock_walk(const uint8_t *data, size_t size, uint8_t contr
             trial.selector_pin[n] = (uint8_t)pin;
             if (!trial.clock_selector)
                 trial.clock_selector = id;
-            if (uac_clock_walk(data, size, control, d[4 + pin], &trial, depth + 1, walk)) {
+            if (uac_clock_walk_ex(data, size, control, d[4 + pin], &trial, depth + 1, walk,
+                                  accept, context)) {
                 *f = trial;
                 return 1;
             }
         }
-    } else if (d[2] == 0x0c && d[0] >= 7) {
+    } else if (d[2] == 0x0c && d[0] >= 7 && f->multipliers < UAC_CLOCK_DEPTH) {
         f->multiplier_id[f->multipliers++] = id;
-        return uac_clock_walk(data, size, control, d[4], f, depth + 1, walk);
+        return uac_clock_walk_ex(data, size, control, d[4], f, depth + 1, walk, accept, context);
     }
     return 0;
+}
+
+static inline int uac_clock_walk(const uint8_t *data, size_t size, uint8_t control,
+                                 uint8_t id, struct uac_format *f, unsigned depth,
+                                 struct uac_clock_walk *walk)
+{
+    return uac_clock_walk_ex(data, size, control, id, f, depth, walk, NULL, NULL);
 }
 
 static inline int uac_clock(const uint8_t *data, size_t size, uint8_t control,
@@ -178,6 +238,33 @@ static inline int uac_clock(const uint8_t *data, size_t size, uint8_t control,
     struct uac_clock_walk walk;
     uac_clock_init(data, size, control, &walk);
     return uac_clock_walk(data, size, control, id, f, depth, &walk);
+}
+
+// Enumerate bounded clock paths through a runtime validator (accept), stopping at
+// the first path that passes. Updates *f only on success.
+static inline int uac_clock_select(const uint8_t *data, size_t size, struct uac_format *f,
+                                   int (*accept)(const struct uac_format *, void *),
+                                   void *context)
+{
+    if (!data || !f || !f->present || size < 9 || data[0] != 9 || data[1] != 2 ||
+        uac_le16(data + 2) != size)
+        return 0;
+    const uint8_t *t = uac_entity(data, size, f->control_interface, f->terminal);
+    if (!t || !((t[2] == 2 && t[0] >= 17) || (t[2] == 3 && t[0] >= 12)))
+        return 0;
+    struct uac_format trial = *f;
+    trial.clock_source = 0;
+    trial.clock_selector = 0;
+    trial.selectors = 0;
+    trial.multipliers = 0;
+    trial.clock_controls = 0;
+    struct uac_clock_walk walk;
+    uac_clock_init(data, size, f->control_interface, &walk);
+    if (!uac_clock_walk_ex(data, size, f->control_interface, t[t[2] == 2 ? 7 : 8],
+                           &trial, 0, &walk, accept, context))
+        return 0;
+    *f = trial;
+    return 1;
 }
 
 static inline int uac_owner(const uint8_t *data, size_t size,
@@ -258,7 +345,7 @@ static inline void uac_pick(const uint8_t *data, size_t size,
         !uac_owner(data, size, dev, f))
         return;
     int input = !!(f->endpoint & 0x80);
-    if (!input && usable && !usable(f, context))
+    if (usable && !usable(f, context))
         return;
     struct uac_format *best = input ? &dev->capture : &dev->playback;
     f->present = 1;

@@ -12,6 +12,9 @@ void log_printf(const char *format, ...)
 }
 int main(void)
 {
+    // R6-21: preview never persists, even if another key is saved meanwhile.
+    // Ownership is invalidated by explicit overlay writes, including same-value writes.
+    // Tested below after prefs_load establishes a real temporary file.
     // Launch once despite repeated direction switches, then release at call end.
     int launched = 0, launches = 0;
     const int picker_requests[] = {0, 1, 0, 1, 0, 1};
@@ -28,6 +31,23 @@ int main(void)
     char directory[] = "/tmp/controller-prefs-test-XXXXXX";
     assert(mkdtemp(directory));
     prefs_load(directory, 1);
+    assert(prefs_set("overlay", 0) == 0);
+    uint64_t preview = prefs_overlay_preview();assert(prefs_get("overlay") == 1);
+    assert(prefs_set("call_volume", 5) == 0);
+    prefs_load(directory, 1);assert(prefs_get("overlay") == 0); // crash/restart sees saved baseline
+    assert(!prefs_overlay_finish(preview, "speaker"));
+    preview = prefs_overlay_preview();assert(prefs_set("overlay", 1) == 0);
+    assert(!prefs_overlay_finish(preview, NULL) && prefs_get("overlay") == 1);
+    preview = prefs_overlay_preview();assert(prefs_set("overlay", 0) == 0);
+    assert(!prefs_overlay_finish(preview, "speaker") && prefs_get("overlay") == 0);
+    preview = prefs_overlay_preview();assert(prefs_overlay_finish(preview, "speaker"));
+    prefs_load(directory, 1);assert(prefs_get("overlay") == 1 && prefs_get("speaker") == 1);
+    assert(prefs_set("speaker", 0) == 0);
+    // An explicit route choice made while a pick runs wins over the pick.
+    assert(prefs_set("overlay", 0) == 0);
+    preview = prefs_overlay_preview();assert(prefs_set("speaker", 3) == 0);
+    assert(!prefs_overlay_finish(preview, "speaker") && prefs_get("speaker") == 3 && prefs_get("overlay") == 0);
+    assert(prefs_set("speaker", 0) == 0 && prefs_set("overlay", 1) == 0);
     assert(prefs_get("overlay_open") == 0 && prefs_get("overlay_combo") == 0 && prefs_get("overlay_hold") == 3);
     assert(prefs_set("overlay_open", -1) == -1 && prefs_set("overlay_open", 2) == -1);
     assert(prefs_set("overlay_combo", -1) == -1 && prefs_set("overlay_combo", 1048576) == -1);

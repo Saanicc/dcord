@@ -25,6 +25,7 @@ int cv_tv(void)
 
 int cv_holds_controller(void)
 {
+    if (!cv_usb_audio_enabled()) return 0;
 #ifdef __PROSPERO__
     return owned || worker_busy();
 #else

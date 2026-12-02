@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 namespace discord
 {
@@ -72,7 +73,16 @@ void ensure_core_started(Probe probe, Launch launch, Clock now, Wait wait)
         const Reply reply = probe();
         if (reply == Reply::refused)
         {
-            launch();
+            const auto remaining = deadline - now();
+            if constexpr (std::is_invocable_v<Launch, std::int64_t>)
+            {
+                if (remaining > 0)
+                    launch(remaining);
+            }
+            else
+            {
+                launch();
+            }
             return;
         }
         if (reply == Reply::state)

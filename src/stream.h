@@ -18,6 +18,7 @@ void stream_forget_gateway(void);  // another account next: the last one's ops m
 // Gateway dispatch: STREAM_CREATE, STREAM_SERVER_UPDATE, STREAM_UPDATE, STREAM_DELETE.
 void stream_on_dispatch(const char *type, cJSON *d);
 const char *stream_state(void); // "off", "starting", "live", "error"
+// Thread-local snapshot, valid until this thread calls stream_error() again.
 const char *stream_error(void);
 void stream_forget_error(void); // a call was joined or left: clear an old Go Live error
 int stream_viewers(void);

@@ -34,7 +34,7 @@ class VoiceAudio
     VoiceAudio &operator=(const VoiceAudio &) = delete;
     ~VoiceAudio();
 
-    // user: the foreground user the mic is opened for (pad.user()).
+    // Startup user is the fallback when foreground-user service cannot be resolved.
     void start(int user);
     void stop();
 
