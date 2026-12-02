@@ -74,6 +74,7 @@ int main(){
         const float latest_red=lab::get(lab::TextR);
         assert(pump_io());on_tick(lab_host_ms,b);
         assert(dirty&&!lab_save_in_flight);
+        assert(!std::strstr(status,"Saved pill-lab.txt"));
         tick(151);assert(!dirty);
         FILE* latest=std::fopen(values,"r");assert(latest);
         lab::preset(0);assert(lab::load(latest));std::fclose(latest);

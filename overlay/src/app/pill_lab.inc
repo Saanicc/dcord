@@ -265,7 +265,8 @@ bool poll_lab_io(Builder& b){
             lab_save_in_flight=false;
             dirty=!res.ok||res.revision!=edit_revision;
             save_retry_at=res.ok?0:lab_now()+1000; // Save failures never block a pending raster update.
-            std::snprintf(status,sizeof status,"%s",res.ok?"Saved pill-lab.txt":"Save failed: check lab directory; R2 retries");
+            std::snprintf(status,sizeof status,"%s",res.ok?(dirty?"Editing; autosave after input settles":"Saved pill-lab.txt"):
+                "Save failed: check lab directory; R2 retries");
             changed=true;
         }
     }

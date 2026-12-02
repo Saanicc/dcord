@@ -82,6 +82,7 @@ std::uint64_t command_seq=0;                 // UI thread only
 std::atomic<bool> holding{false},focus_held{false},impose_held{false};
 std::atomic_flag game_busy=ATOMIC_FLAG_INIT;
 unsigned release_attempts=0; // protected by game_busy; no blocking on ShellUI callbacks
+std::uint64_t next_release_ms=0,next_hold_ms=0; // also protected by game_busy
 std::atomic<unsigned> update_active{0},pad_active{0};
 struct ActiveGuard {
     std::atomic<unsigned>& count;
@@ -498,21 +499,24 @@ float engine_screen_w(void*){
     hook_diag::Scope diagnostic(hook_diag::screen_w);return ui_screen_w;}
 float engine_screen_h(void*){
     hook_diag::Scope diagnostic(hook_diag::screen_h);return ui_screen_h;}
-bool release_game(const char* why);
+bool release_game_locked(const char* why);
 void hold_game(){
     if(teardown.load(std::memory_order_acquire)||!enabled.load(std::memory_order_acquire)||
        !request.functions[SetControllerFocus]||!request.functions[RunningBigApp])return;
     if(game_busy.test_and_set(std::memory_order_acquire))return;
-    if(holding.load(std::memory_order_acquire)||impose_held.load(std::memory_order_acquire)||
-       focus_held.load(std::memory_order_acquire)){
+    const auto now=now_ms();
+    if(teardown.load(std::memory_order_acquire)||!enabled.load(std::memory_order_acquire)||
+       focus_held.load(std::memory_order_acquire)||now<next_hold_ms){
         game_busy.clear(std::memory_order_release);return;
     }
+    next_hold_ms=now+200;
     const int app=fn<int(*)()>(RunningBigApp)();
     if(app<=0){
         note_async("HOLD skipped game=%x shell=%x",unsigned(app),unsigned(request.shell_app));
         game_busy.clear(std::memory_order_release);return;
     }
-    const int impose=request.functions[SetImposeStatus]?fn<int(*)(int)>(SetImposeStatus)(1):-1;
+    const int impose=impose_held.load(std::memory_order_acquire)?0:
+        (request.functions[SetImposeStatus]?fn<int(*)(int)>(SetImposeStatus)(1):-1);
     const int focus=request.shell_app>0?fn<int(*)(int)>(SetControllerFocus)(request.shell_app):-1;
     note_async("HOLD game=%x shell=%x impose=%x focus=%x",app,unsigned(request.shell_app),impose,focus);
     const bool have_impose=request.functions[SetImposeStatus]&&impose>=0;
@@ -522,22 +526,29 @@ void hold_game(){
     game_app.store(app,std::memory_order_release);
     impose_held.store(have_impose,std::memory_order_release);
     focus_held.store(have_focus,std::memory_order_release);
-    release_attempts=0;
+    release_attempts=0;next_release_ms=0;
     last_input_ms.store(now_ms(),std::memory_order_release);
     holding.store(have_impose||have_focus,std::memory_order_release);
-    game_busy.clear(std::memory_order_release);
     // A callback may outlive the drain timeout. It must undo its own late acquisition.
     if(teardown.load(std::memory_order_acquire)||!enabled.load(std::memory_order_acquire)){
         capture.store(false,std::memory_order_release);
-        for(unsigned i=0;i<3&&!release_game("late hold");i++){}
-    }else if(request.shell_app>0&&!have_focus)(void)release_game("focus failed");
+        (void)release_game_locked("late hold");
+    }else if(request.shell_app>0&&!have_focus){
+        (void)release_game_locked("focus failed");
+        holding.store(false,std::memory_order_release); // allow a paced focus retry with impose still held
+    }
+    game_busy.clear(std::memory_order_release);
 }
-bool release_game(const char* why){
-    if(game_busy.test_and_set(std::memory_order_acquire))return false;
+bool release_game_locked(const char* why){
+    const auto now=now_ms();
     const int app=game_app.load(std::memory_order_acquire);
     int focus=0,impose=0;
+    bool final_attempt=false;
     if(focus_held.load(std::memory_order_acquire)||impose_held.load(std::memory_order_acquire)){
+        if(now<next_release_ms)return false;
+        final_attempt=release_attempts==2;
         if(release_attempts<3)++release_attempts;
+        next_release_ms=now+(release_attempts>=3?2000:200);
         if(focus_held.load(std::memory_order_acquire)){
             const bool gone=request.functions[RunningBigApp]&&fn<int(*)()>(RunningBigApp)()!=app;
             focus=gone?-1:(app>0?fn<int(*)(int)>(SetControllerFocus)(app):-1);
@@ -553,14 +564,26 @@ bool release_game(const char* why){
             impose=request.functions[SetImposeStatus]?fn<int(*)(int)>(SetImposeStatus)(0):-1;
             if(impose>=0)impose_held.store(false,std::memory_order_release);
         }
-        note_async("RELEASE (%s) game=%x focus=%x impose=%x",why,app,focus,impose);
+        if((focus>=0&&impose>=0)||release_attempts==1)
+            note_async("RELEASE (%s) game=%x focus=%x impose=%x",why,app,focus,impose);
     }
     const bool done=!focus_held.load(std::memory_order_acquire)&&!impose_held.load(std::memory_order_acquire);
     if(done||release_attempts>=3){
-        if(holding.exchange(false,std::memory_order_acq_rel)&&!done)
+        holding.store(false,std::memory_order_release);
+        if(final_attempt&&!done)
             note_async("RELEASE retry bound; unblocking pads game=%x",app);
         if(done)game_app.store(-1,std::memory_order_release);
     }
+    return done;
+}
+bool release_game(const char* why,bool retry=false,bool background=false){
+    if(game_busy.test_and_set(std::memory_order_acquire))return false;
+    // Re-check under the same lock as hold_game: the panel may have opened
+    // after a retry caller observed capture=false.
+    const bool skip=retry&&(capture.load(std::memory_order_acquire)||
+        (release_attempts>=3&&!background));
+    const bool done=!skip&&release_game_locked(why);
+    if(done)next_hold_ms=0; // a completed close permits an immediate new opening
     game_busy.clear(std::memory_order_release);
     return done;
 }
@@ -867,8 +890,10 @@ void update_hook(Object* instance){
     if((tick%text_period_ticks)==0)refresh_text();
     hook_diag::stage(hook_diag::upd,12); // feeds returned / idle watchdog
     oui::Builder builder=ui_builder();
+    if(capture.load(std::memory_order_acquire)&&!holding.load(std::memory_order_acquire)&&
+       !teardown.load(std::memory_order_acquire))hold_game();
     if(!capture.load(std::memory_order_acquire)&&(focus_held.load(std::memory_order_acquire)||impose_held.load(std::memory_order_acquire)))
-        (void)release_game("retry");
+        (void)release_game("retry",true);
     bool forced_close=false;
 #ifndef OVERLAY_APP_LAB
     if((holding.load(std::memory_order_acquire)||capture.load(std::memory_order_acquire))&&[&]{
@@ -1225,7 +1250,7 @@ State run(){
             publish(State::Observing);
             for(unsigned slice=0;slice<10;slice++){
                 if(!capture.load(std::memory_order_acquire)&&(focus_held.load(std::memory_order_acquire)||impose_held.load(std::memory_order_acquire)))
-                    (void)release_game("background retry");
+                    (void)release_game("background retry",true,true);
                 if(draws(request.mode))oui::app::pump_io();
                 note_flush();
                 usleep(20000);
@@ -1253,7 +1278,7 @@ State run(){
     drain_callbacks();
     capture.store(false,std::memory_order_release);
     for(unsigned attempt=0;attempt<5&&!release_game("teardown");attempt++)
-        usleep(50000); // never leave the game without its controller
+        usleep(200000); // pace teardown attempts too; never leave the game without its controller
     auto query=fn<ProtectionQuery>(QueryProtection);
     // Every installed hook gets its removal attempted; a failed one must not
     // short-circuit the rest.

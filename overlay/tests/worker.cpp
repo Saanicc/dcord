@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Fake Mono runtime only. Exercises the production resolver, UI callback,
 // widget lifecycle and pad/share hooks. No console calls.
+#include <time.h>
+static bool fake_time=false;
+static unsigned long long test_ms=100000;
+static int worker_clock_gettime(clockid_t clock,timespec* out){
+    if(!fake_time)return clock_gettime(clock,out);
+    out->tv_sec=test_ms/1000;out->tv_nsec=(test_ms%1000)*1000000;return 0;
+}
+#define clock_gettime worker_clock_gettime
 #include "../src/core/worker.cpp"
+#undef clock_gettime
 #include <cassert>
 #include <map>
 #include <string>
@@ -195,17 +204,24 @@ static unsigned offset_none(void*){return 0;}
 // The system menu's hold (hold_game/release_game): who has focus, and the impose flag.
 static int focus_now=0x60000001,impose_now=0,big_app_result=0x60000001;
 static int focus_rc=0,impose_rc=0;
-static bool fail_impose_release=false;
+static bool fail_impose_release=false,check_rollback_lock=false,cancel_hold=false,fail_focus_release=false;
 static std::atomic<bool> stall_focus{false},focus_entered{false},resume_focus{false};
 static unsigned focus_calls=0,impose_calls=0;
 static int big_app_fake(){return big_app_result;}
-static int impose_fake(int on){++impose_calls;if(!on&&fail_impose_release)return -1;if(impose_rc<0)return impose_rc;impose_now=on;return 0;}
+static int impose_fake(int on){
+    if(!on&&check_rollback_lock)assert(game_busy.test_and_set());
+    ++impose_calls;if(!on&&fail_impose_release)return -1;if(impose_rc<0)return impose_rc;impose_now=on;return 0;}
 static int focus_fake(int app){
     if(stall_focus.load()&&app==request.shell_app){
         focus_entered.store(true);
         while(!resume_focus.load())usleep(1000);
     }
-    ++focus_calls;if(focus_rc<0)return focus_rc;focus_now=app;return 0;}
+    ++focus_calls;
+    if(app!=request.shell_app&&check_rollback_lock)assert(game_busy.test_and_set());
+    if(focus_rc<0||(app!=request.shell_app&&fail_focus_release))return -1;
+    focus_now=app;
+    if(app==request.shell_app&&cancel_hold){enabled=false;teardown=true;}
+    return 0;}
 static int query_fake(void* at,void** lo,void** hi,int* prot){
     if(hook_code_page&&at==hook_code_page){*lo=hook_code_page;*hi=static_cast<char*>(hook_code_page)+hook_code_size;*prot=PROT_READ|PROT_EXEC;return 0;}
     return -1;}
@@ -285,9 +301,11 @@ static void reset_runtime(){
     options_hold_ms.store(600);
     gesture_requested.store(false);oui::app::reset();last_text[0]=0;
     capture.store(false);pending_down.store(0);pad_logged.store(0);
-    game_busy.clear();release_attempts=0;
+    game_busy.clear();release_attempts=0;next_release_ms=next_hold_ms=0;
+    fake_time=false;test_ms=100000;
     holding.store(false);focus_held.store(false);impose_held.store(false);game_app.store(-1);
     update_active.store(0);pad_active.store(0);
+    check_rollback_lock=false;cancel_hold=false;fail_focus_release=false;
     fail_impose_release=false;stall_focus=false;focus_entered=false;resume_focus=false;
     big_app_result=0x60000001;focus_rc=0;impose_rc=0;focus_calls=0;impose_calls=0;
     for(auto& slot:log_slots)slot.state.store(0);
@@ -623,8 +641,8 @@ int main(){
         assert(holding.load()&&game_app.load()==0x60000001&&impose_now==0&&focus_now==0x60000002);
         assert(focus_calls==1&&impose_calls==1);
         // Retry restores focus without re-calling impose.
-        focus_rc=0;
-        assert(release_game("retry"));
+        focus_rc=0;fake_time=true;test_ms=next_release_ms;
+        assert(release_game("retry",true));
         assert(!holding.load()&&game_app.load()==-1&&focus_now==0x60000001&&impose_now==0);
         assert(focus_calls==2&&impose_calls==1);
         // R9-6: drain_callbacks waits for an in-flight update_hook before returning.
@@ -668,8 +686,8 @@ int main(){
     {scenario=0;reset_runtime();bind();enabled=true;request.shell_app=0x60000002;
         focus_rc=-1;fail_impose_release=true;
         hold_game();
-        assert(holding.load()&&impose_held.load()&&!focus_held.load()&&impose_now==1);
-        fail_impose_release=false;
+        assert(!holding.load()&&impose_held.load()&&!focus_held.load()&&impose_now==1);
+        fail_impose_release=false;fake_time=true;test_ms=next_release_ms;
         assert(release_game("rollback retry"));
         assert(!holding.load()&&!impose_held.load()&&impose_now==0);
     }
@@ -680,7 +698,8 @@ int main(){
         request.shell_app=0x60000002;hold_game();focus_rc=-1;focus_calls=0;
         big_app_result=running;
         const unsigned attempts=gone?1:3;
-        for(unsigned i=0;i<attempts;i++)(void)release_game("closed");
+        fake_time=true;
+        for(unsigned i=0;i<attempts;i++){test_ms=next_release_ms;(void)release_game("closed");}
         assert(!holding.load()&&!focus_held.load()&&game_app.load()==-1);
         assert(focus_calls==(gone?0:3));
         assert(pad_hook(0).down==pad_down_next);
@@ -689,9 +708,10 @@ int main(){
     // Even impose failure cannot keep pads suppressed past the release attempt bound.
     {scenario=0;reset_runtime();bind();enabled=true;request.shell_app=0x60000002;
         hold_game();fail_impose_release=true;
-        for(int i=0;i<3;i++)assert(!release_game("closed"));
+        fake_time=true;
+        for(int i=0;i<3;i++){test_ms=next_release_ms;assert(!release_game("closed"));}
         assert(!holding.load()&&impose_held.load());
-        fail_impose_release=false;assert(release_game("impose retry"));
+        fail_impose_release=false;test_ms=next_release_ms;assert(release_game("impose retry"));
     }
     // A hold stalled longer than the callback drain must roll back its late acquisition.
     for(bool tearing_down:{false,true}){
@@ -708,6 +728,76 @@ int main(){
         assert(!holding.load()&&!focus_held.load()&&!impose_held.load()&&!capture.load());
         assert(focus_now==0x60000001&&impose_now==0);
         const unsigned before=focus_calls;hold_game();assert(focus_calls==before);
+    }
+    // A retry caller's closed-panel observation can be stale by lock acquisition.
+    for(bool background:{false,true}){
+        scenario=0;reset_runtime();bind();enabled=true;fake_time=true;
+        request.shell_app=0x60000002;hold_game();
+        capture=true; // panel opened after caller decided to retry
+        const unsigned before=focus_calls;
+        assert(!release_game(background?"background retry":"retry",true,background));
+        assert(capture.load()&&holding.load()&&focus_now==request.shell_app);
+        assert(focus_calls==before&&release_attempts==0);
+    }
+    // A contended opening must recover in Update; failed holds retry only every 200 ms.
+    {scenario=0;reset_runtime();bind();enabled=true;fake_time=true;
+        request.mode=Mode::Widget;root_found=1;widgets_created=1;
+        request.shell_app=0x60000002;
+        assert(!game_busy.test_and_set());engine_set_capture(nullptr,true);
+        assert(capture.load()&&!holding.load());game_busy.clear();
+        focus_rc=-1;update_hook(nullptr);
+        assert(!holding.load()&&focus_calls==1);
+        for(unsigned ms:{0,16,199}){test_ms=100000+ms;update_hook(nullptr);}
+        assert(focus_calls==1);
+        test_ms=100200;focus_rc=0;update_hook(nullptr);
+        assert(holding.load()&&focus_calls==2&&focus_now==request.shell_app);
+    }
+    // UI and worker share one deadline and bound. Stuck impose retries only in worker.
+    {scenario=0;reset_runtime();bind();enabled=true;fake_time=true;
+        request.mode=Mode::Widget;root_found=1;widgets_created=1;
+        request.shell_app=0x60000002;hold_game();fail_impose_release=true;
+        assert(!release_game("closed"));assert(release_attempts==1);
+        const unsigned base=impose_calls;
+        for(unsigned ms:{16,199,200,216,399,400}){
+            test_ms=100000+ms;update_hook(nullptr);
+            (void)release_game("background retry",true,true);
+            assert(release_attempts==1+ms/200&&impose_calls==base+ms/200);
+        }
+        assert(release_attempts==3&&impose_calls==base+2);
+        assert(!holding.load()&&impose_held.load()&&!focus_held.load());
+        unsigned ready=0;for(const auto& slot:log_slots)if(slot.state.load()==2)++ready;
+        assert(ready==3); // HOLD, first release failure, final give-up
+        for(unsigned ms:{600,2399,2400,2416,4399}){
+            test_ms=100000+ms;update_hook(nullptr);
+            (void)release_game("background retry",true,true);
+            assert(impose_calls==base+2+(ms>=2400));
+        }
+        assert(impose_calls==base+3);
+        unsigned after=0;for(const auto& slot:log_slots)if(slot.state.load()==2)++after;
+        assert(after==ready); // repeated impose failures stay quiet
+        test_ms=104400;update_hook(nullptr);assert(impose_calls==base+3);
+        big_app_result=0x60000003;engine_set_capture(nullptr,true);
+        assert(holding.load()&&focus_held.load()&&impose_held.load());
+        assert(game_app.load()==big_app_result&&release_attempts==0&&focus_now==request.shell_app);
+        assert(!release_game("background retry",true,true));
+        fail_impose_release=false;engine_set_capture(nullptr,false);
+        assert(!holding.load()&&!impose_held.load()&&focus_now==big_app_result);
+    }
+    // Failed focus rollback executes with game_busy held, once, even if it fails.
+    {scenario=0;reset_runtime();bind();enabled=true;fake_time=true;
+        request.shell_app=0x60000002;focus_rc=-1;fail_impose_release=true;check_rollback_lock=true;
+        hold_game();assert(release_attempts==1&&impose_calls==2);
+        assert(!game_busy.test_and_set());game_busy.clear();
+    }
+    // Late acquisition rolls back under the lock once; failures wait for the deadline.
+    {scenario=0;reset_runtime();bind();enabled=true;capture=true;fake_time=true;
+        request.shell_app=0x60000002;cancel_hold=true;check_rollback_lock=true;
+        fail_focus_release=true;fail_impose_release=true;hold_game();
+        assert(!capture.load()&&release_attempts==1&&focus_calls==2&&impose_calls==2);
+        assert(focus_held.load()&&impose_held.load());
+        assert(!release_game("teardown"));assert(focus_calls==2&&impose_calls==2);
+        test_ms+=200;fail_focus_release=false;fail_impose_release=false;
+        assert(release_game("teardown"));assert(!holding.load());
     }
     // R9-5: idle polls on controller 1 must not reset controller 0's hold timer or gesture_release.
     {scenario=0;reset_runtime();bind();
