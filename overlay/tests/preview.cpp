@@ -1,7 +1,7 @@
 // Preview real authored help when present; isolated host checkouts use test prose.
 #if !__has_include("../../src/settings_help.h")
 #endif
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // The overlay's layout on a PC: runs the Discord UI (discord_app.inc) through a recording
 // Builder for each scenario and writes every widget, back to front, to <dir>/<scenario>.txt.
 // overlay/tools/preview.py draws them with the real art and font:

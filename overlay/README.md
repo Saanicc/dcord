@@ -59,4 +59,6 @@ Optional, never packaged. Run from `overlay/`.
 
 ## License
 
-GPL-3.0-or-later ([LICENSE](LICENSE)); the loader keeps its own [COPYING](vendor/shellui-loader/COPYING).
+AGPL-3.0-or-later ([LICENSE](LICENSE)); the vendored loader in `vendor/shellui-loader/` keeps
+its own GPL-3.0-or-later licence ([COPYING](vendor/shellui-loader/COPYING), combined under
+GPLv3 section 13).

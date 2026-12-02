@@ -25,7 +25,13 @@ mkdir -p "$cache"
 if [[ ! -f $prefix/manifest.sha256 ]]; then
     if [[ ! -f $archive ]] || ! sha256sum --check --status <<<"$archive_sha256  $archive"; then
         printf '==> [opengl] Downloading ps5-opengl SDK %s\n' "$version" >&2
+        rm -f -- "$archive.part"
         curl -fL --retry 3 -o "$archive.part" "$url"
+        sha256sum --check --status <<<"$archive_sha256  $archive.part" || {
+            rm -f -- "$archive.part"
+            echo "ps5-opengl SDK archive checksum mismatch" >&2
+            exit 2
+        }
         mv -- "$archive.part" "$archive"
     fi
     sha256sum --check --status <<<"$archive_sha256  $archive" || {

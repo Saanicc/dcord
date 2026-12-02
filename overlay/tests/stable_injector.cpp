@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Production injector + payload constructor: allocation and descriptor ledger.
 #include <algorithm>
 #include <cassert>

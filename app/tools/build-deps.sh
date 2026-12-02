@@ -36,7 +36,15 @@ json="$root/.deps/src/nlohmann/json.hpp"
 mkdir -p "$root/.deps/src" "$out" "$(dirname "$json")"
 
 fetch() { # url sha256 file
-    [[ -f $3 ]] || curl -fsSL -o "$3" "$1"
+    if [[ ! -f $3 ]] || ! echo "$2  $3" | sha256sum --check --quiet >/dev/null 2>&1; then
+        rm -f "$3.part"
+        curl -fsSL -o "$3.part" "$1"
+        if ! echo "$2  $3.part" | sha256sum --check --quiet; then
+            rm -f "$3.part"
+            return 1
+        fi
+        mv "$3.part" "$3"
+    fi
     echo "$2  $3" | sha256sum --check --quiet
 }
 
@@ -66,10 +74,18 @@ compile() {
 
 fetch "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-$webp_version.tar.gz" \
     "$webp_sha256" "$webp_tar"
-[[ -d $webp ]] || tar -xzf "$webp_tar" -C "$root/.deps/src"
+if [[ ! -d $webp || ! -f $webp/.sha256 || $(<"$webp/.sha256") != "$webp_sha256" ]]; then
+    rm -rf "$webp"
+    tar -xzf "$webp_tar" -C "$root/.deps/src"
+    printf '%s\n' "$webp_sha256" > "$webp/.sha256"
+fi
 fetch "https://github.com/harfbuzz/harfbuzz/releases/download/$hb_version/harfbuzz-$hb_version.tar.xz" \
     "$hb_sha256" "$hb_tar"
-[[ -d $hb ]] || tar -xJf "$hb_tar" -C "$root/.deps/src"
+if [[ ! -d $hb || ! -f $hb/.sha256 || $(<"$hb/.sha256") != "$hb_sha256" ]]; then
+    rm -rf "$hb"
+    tar -xJf "$hb_tar" -C "$root/.deps/src"
+    printf '%s\n' "$hb_sha256" > "$hb/.sha256"
+fi
 fetch "https://github.com/nlohmann/json/releases/download/v$json_version/json.hpp" "$json_sha256" "$json"
 
 # Everything under dec/dsp/utils compiles; the archive only lends the linker

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Minimal FreeBSD amd64 register structs for host tests of shellui-loader.
 #pragma once
 #include <cstdint>

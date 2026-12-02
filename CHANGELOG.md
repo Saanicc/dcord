@@ -23,7 +23,7 @@ All notable changes to this project are documented here. The format follows
 - The app is now called Dcord; the repository moved to [github.com/abhi245y/dcord](https://github.com/abhi245y/dcord).
   After updating, the app asks once to delete it from the home screen so ShadowMount adds it
   back under the new name. Sign-in and settings are kept.
-- All app data lives in `/data/dcord`, and every log in `/data/dcord/logs`, ready to share.
+- All app data lives in `/data/dcord`, and core, overlay and Go Live logs live in `/data/dcord/logs`, ready to share.
 - The overlay is on by default.
 - Calls start muted. The app's Mute, the controller's mute button and the PS menu's mic
   toggle stay in sync, and leaving a call unmutes the console.
@@ -218,10 +218,11 @@ Voice, Go Live, notifications and updates in the app.
 
 ### Security
 
-- The app and core share a key made at each core start (the app reads it from its own
-  install folder, which other homebrew and the console's browser do not see): every control
-  request and the call's audio link carry it, so another payload or a web page cannot read
-  chats, speak or listen in the call, or knock the app off it. `make stop` reads the key
+- The app and core share a key made at each core start in
+  `/data/homebrew/PPSA99072/control.key` (mode `0644`): every control request and the
+  call's audio link carry it, so the console's browser (which cannot read `/data`) and
+  web pages cannot read chats, speak or listen in the call, or knock the app off it.
+  Other unsandboxed homebrew on the console can read this key; `make stop` reads it
   over FTP. The control API is version 5.
 - Voice: the account joining voice on another device (a phone) ends the call here instead
   of being taken for a join of this console's.

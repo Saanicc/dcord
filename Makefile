@@ -90,19 +90,21 @@ endif
 # FFmpeg's AAC decoder (the AirPods mic) from `make ffmpeg`; without it the AirPods play but
 # their mic does not decode.
 FFMPEG_PS5 := .deps/ffmpeg/install/ps5
-ifneq ($(wildcard $(FFMPEG_PS5)/lib/libavcodec.a),)
+ifneq ($(and $(wildcard $(FFMPEG_PS5)/lib/libavcodec.a),$(wildcard $(FFMPEG_PS5)/lib/libavutil.a)),)
 FFMPEG_FLAGS := -DHAVE_FFMPEG -I$(FFMPEG_PS5)/include
 FFMPEG_LINK := $(FFMPEG_PS5)/lib/libavcodec.a $(FFMPEG_PS5)/lib/libavutil.a
+FFMPEG_ENABLED := 1
 else
+FFMPEG_ENABLED := 0
 $(warning FFmpeg for the PS5 is missing in $(FFMPEG_PS5): the AirPods mic will not decode (run `make ffmpeg`))
 endif
+# Hardening: the SDK's libkernel has __stack_chk_fail; its libc has no _chk functions, so
+# no _FORTIFY_SOURCE. Defined before PS5_CXXFLAGS so immediate expansion picks it up.
+HARDEN := -fstack-protector-strong -Wformat=2 -Wformat-security
 PS5_CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti -fno-strict-aliasing $(HARDEN) $(HEADSET_INC) $(INCLUDES) \
 	$(PS5_DAVE_INC) $(FFMPEG_FLAGS)
 # The SDK wrappers find LLVM through llvm-config; use the system one if present.
 export LLVM_CONFIG ?= $(or $(shell command -v llvm-config),$(abspath tools/llvm-config))
-# Hardening: the SDK's libkernel has __stack_chk_fail; its libc has no _chk functions, so
-# no _FORTIFY_SOURCE.
-HARDEN := -fstack-protector-strong -Wformat=2 -Wformat-security
 PS5_CFLAGS := -std=gnu11 -O2 -Wall -Wextra $(HARDEN) $(INCLUDES) $(OPUS_FLAGS) $(PS5_DAVE_INC) -D__unix__ $(CHIAKI_FLAGS) \
 	'-DMBEDTLS_USER_CONFIG_FILE="platform/mbedtls_config_ps5.h"' $(SQLITE_FLAGS)
 HOST_CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra $(HARDEN) $(INCLUDES) $(OPUS_FLAGS) $(HOST_DAVE_INC) $(SQLITE_FLAGS) \
@@ -134,12 +136,17 @@ build/build_config.h: FORCE
 	@cmp -s $@.new $@ && rm $@.new || mv $@.new $@
 build/ps5/src/main.o build/ps5/src/status.o build/ps5/src/web.o $(HOST_BUILD)/src/main.o $(HOST_BUILD)/src/status.o \
 	$(HOST_BUILD)/src/web.o: build/build_config.h
+build/ffmpeg_config.h: FORCE
+	@mkdir -p $(@D)
+	@printf '#define BUILD_HAVE_FFMPEG %s\n/* %s */\n' '$(FFMPEG_ENABLED)' '$(FFMPEG_FLAGS)' > $@.new
+	@cmp -s $@.new $@ && rm $@.new || mv $@.new $@
+$(patsubst %.cpp,build/ps5/%.o,$(wildcard src/bt/*.cpp)): build/ffmpeg_config.h
 
 # The files of a GitHub release (ROADMAP.md), from a clean tree: the core built for release
 # (no LAN, no -dev), the self-checks, the app with that core inside, and their checksums.
 release:
 	@test -f $(DAVE_PS5)/lib/libdave.a || { echo "release: libdave is missing (voice would fail with 4017): run make dave first"; exit 1; }
-	@test -f $(FFMPEG_PS5)/lib/libavcodec.a || { echo "release: FFmpeg is missing (no AirPods mic): run make ffmpeg first"; exit 1; }
+	@test "$(FFMPEG_ENABLED)" = 1 && test -f $(FFMPEG_PS5)/lib/libavcodec.a && test -f $(FFMPEG_PS5)/lib/libavutil.a || { echo "release: FFmpeg is missing (no AirPods mic): run make ffmpeg first"; exit 1; }
 	@test -f .deps/firmware/rtl8761bu_fw.bin || { echo "release: the adapter firmware is missing: run make deps first"; exit 1; }
 	$(MAKE) clean
 	$(MAKE) RELEASE=1 CORE_LAN=0 all
@@ -178,9 +185,9 @@ build/ca_bundle.c: $(CA_PEM) tools/embed.py
 	@mkdir -p $(@D)
 	@python3 tools/embed.py $< $@ ca_bundle_pem
 
-build/dcord.elf: $(PS5_OBJ)
+build/dcord.elf: $(PS5_OBJ) $(FFMPEG_LINK) build/ffmpeg_config.h
 	@echo "  LD    $@"
-	@PS5_PAYLOAD_SDK=$(abspath $(SDK)) $(PS5_CXX) -nostdlib++ -o $@ $^ $(PS5_DAVE_LINK) $(FFMPEG_LINK) -lc++ -lc++abi -lunwind \
+	@PS5_PAYLOAD_SDK=$(abspath $(SDK)) $(PS5_CXX) -nostdlib++ -o $@ $(PS5_OBJ) $(PS5_DAVE_LINK) $(FFMPEG_LINK) -lc++ -lc++abi -lunwind \
 		-lkernel_sys -lpthread -lSceSystemService -lSceUserService -lSceAudioOut
 
 build/ps5/%.o: %.c
@@ -398,7 +405,7 @@ $(HOST_BUILD)/uac-review-test: tests/uac_review.c src/uac_desc.h
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -o $@ $< $(HOST_LDFLAGS)
 
-$(HOST_BUILD)/release-test: tests/release.c Makefile app/tools/build.sh tools/sign-release.sh
+$(HOST_BUILD)/release-test: tests/release.c Makefile capture/Makefile overlay/Makefile tools/vpad-probe/Makefile app/tools/build.sh tools/sign-release.sh tools/bundle-licenses.sh tools/deps.sh tools/ffmpeg/build.sh tools/dave/build.sh app/tools/build-deps.sh
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -o $@ $< $(HOST_LDFLAGS)
 

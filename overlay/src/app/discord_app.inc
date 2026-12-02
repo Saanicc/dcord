@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include "overlay_buttons.hpp"
 #include "../core/hook_diagnostics.hpp"
 #include "../../../src/settings_help_lookup.h"

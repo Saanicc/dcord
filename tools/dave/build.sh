@@ -36,8 +36,13 @@ mkdir -p "$OUT"/{dl,src,build,bin,install/host,install/ps5}
 
 fetch() { # url sha256 dest
     local url=$1 sha=$2 dest=$3
-    if [[ ! -f $dest ]]; then
+    if [[ ! -f $dest ]] || ! echo "$sha  $dest" | sha256sum -c --quiet >/dev/null 2>&1; then
+        rm -f "$dest.part"
         curl -fsSL -o "$dest.part" "$url"
+        if ! echo "$sha  $dest.part" | sha256sum -c --quiet; then
+            rm -f "$dest.part"
+            return 1
+        fi
         mv "$dest.part" "$dest"
     fi
     echo "$sha  $dest" | sha256sum -c --quiet
@@ -83,12 +88,18 @@ setup_env() { # ps5|host
 # ---- sources -------------------------------------------------------------
 fetch_sources() {
     fetch "$OSSL_URL" "$OSSL_SHA256" "$OUT/dl/openssl-$OSSL_VER.tar.gz"
-    if [[ ! -d $OUT/src/openssl-$OSSL_VER ]]; then
+    if [[ ! -d $OUT/src/openssl-$OSSL_VER || ! -f $OUT/src/openssl-$OSSL_VER/.sha256 ||
+          $(<"$OUT/src/openssl-$OSSL_VER/.sha256") != "$OSSL_SHA256" ]]; then
+        rm -rf "$OUT/src/openssl-$OSSL_VER"
         tar -xzf "$OUT/dl/openssl-$OSSL_VER.tar.gz" -C "$OUT/src"
+        printf '%s\n' "$OSSL_SHA256" > "$OUT/src/openssl-$OSSL_VER/.sha256"
     fi
     fetch "$JSON_URL" "$JSON_SHA256" "$OUT/dl/json-3.11.3.tar.xz"
-    if [[ ! -d $OUT/src/json ]]; then
+    if [[ ! -d $OUT/src/json || ! -f $OUT/src/json/.sha256 ||
+          $(<"$OUT/src/json/.sha256") != "$JSON_SHA256" ]]; then
+        rm -rf "$OUT/src/json"
         tar -xJf "$OUT/dl/json-3.11.3.tar.xz" -C "$OUT/src"
+        printf '%s\n' "$JSON_SHA256" > "$OUT/src/json/.sha256"
     fi
     clone "$MLSPP_REPO" "$MLSPP_COMMIT" "$OUT/src/mlspp"
     clone "$DAVE_REPO" "$DAVE_COMMIT" "$OUT/src/libdave"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """The in-game overlay's art (docs/overlay-plan.md mockups A and C), drawn at the exact
 size each piece shows at on a 1920x1080 screen, anti-aliased (4x, then scaled down).
 Shapes are drawn in their final colours; icons are white, and the overlay tints them.

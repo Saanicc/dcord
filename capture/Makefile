@@ -11,14 +11,15 @@ HOST_BUILD = build/host$(HOST_SAN_SUFFIX)
 ifeq ($(HOST_SAN),)
 HOST_BUILD = build
 endif
-CFLAGS := -std=gnu11 -Wall -Wextra -Werror -I../src -Isrc
+HARDEN := -fstack-protector-strong -Wformat -Wformat-security
+CFLAGS := -std=gnu11 -Wall -Wextra -Werror $(HARDEN) -I../src -Isrc
 
 .PHONY: all test clean
 all: build/dcord-capture.elf
 
 build/dcord-capture.elf: src/helper.c src/inject.c src/inject_broker.c src/inject_broker.h src/h264_timing.c src/h264_timing.h src/inject.h src/inject_broker.h ../src/capture_proto.h
 	@mkdir -p build
-	$(CC_PS5) $(CFLAGS) -O2 -g -DSL_PS5 -o $@ src/helper.c src/inject.c src/inject_broker.c src/h264_timing.c
+	$(CC_PS5) $(CFLAGS) -O2 -DSL_PS5 -o $@ src/helper.c src/inject.c src/inject_broker.c src/h264_timing.c
 
 $(HOST_BUILD)/helper-test: tests/helper_test.c src/helper.c src/inject_broker.c src/h264_timing.c src/h264_timing.h src/inject.h src/inject_broker.h ../src/capture_proto.h
 	@mkdir -p $(@D)

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // The demo UI (a magenta bar L3+R3 toggles). The engine host tests build with it
 // (-DOVERLAY_APP_DEMO); the Discord UI is discord_app.inc.
 

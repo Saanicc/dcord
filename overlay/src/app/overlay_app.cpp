@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // The overlay UI the engine builds in (src/core/worker.cpp includes this file): the
 // Discord call overlay, standalone pill lab, or the engine host-test demo.
 #include "overlay_ui.hpp"

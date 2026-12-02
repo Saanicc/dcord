@@ -66,8 +66,10 @@ Your sign-in is saved encrypted on the console, so you only do this once per PS5
 
 ### Updating
 
-Open **Settings → About → Updates → Check**. The update downloads in the background and
-installs when you restart the app. **Previous version** rolls back to the one before.
+Open **Settings → About → Updates → Check**. When a new version is found, press **Update**
+to start downloading and unpacking in the background, then press **Restart now** when it is
+ready (the app closes; open it again to use the new version). **Previous version → Roll back**
+restores the version before the last update.
 
 If an update won't open at all, copy a release's `PPSA99072` folder over the app by FTP.
 
@@ -97,6 +99,7 @@ Builds on Linux with clang.
 ```sh
 make deps                        # pinned PS5 payload SDK and libraries
 make dave                        # Discord's E2EE library (once per machine, slow)
+make ffmpeg                      # FFmpeg AAC decoder for AirPods mic (once per machine)
 make                             # core and capture helper
 make -C overlay                  # overlay (needs PS5_PAYLOAD_SDK set)
 cd app && make                   # app folder in app/dist/PPSA99072, with the core bundled
@@ -112,8 +115,10 @@ when the target package includes the legacy core. Rollback restores the whole ol
 assets directory. Update manifest magic and signature namespace stay unchanged.
 
 > [!IMPORTANT]
-> Voice needs `make dave`. Without it the build still passes, but links a stub and every
-> voice call fails. Check the build doesn't warn "building the no-DAVE stub".
+> Voice needs `make dave`, and AirPods mic decoding needs `make ffmpeg`. Without `make dave`
+> the build still passes, but links a stub and every voice call fails; without `make ffmpeg`
+> AirPods play audio but their mic does not decode. Check the build doesn't warn about a
+> missing libdave or FFmpeg (`make release` requires both).
 
 ### Test
 

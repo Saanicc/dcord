@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Reuse the recording Builder and the real lab app. No console paths are touched.
 #define OVERLAY_APP_LAB
 #define PILL_LAB_TEST
