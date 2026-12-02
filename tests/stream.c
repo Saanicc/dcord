@@ -37,19 +37,57 @@ static int test_usleep(useconds_t usec)
     return 0;
 }
 
+static int expect_start_rollback;
+static int test_mutex_unlock(pthread_mutex_t *mu);
+
+#define pthread_mutex_unlock test_mutex_unlock
 #define clock_gettime test_clock_gettime
 #define usleep test_usleep
 #include "../src/stream.c"
 #undef usleep
 #undef clock_gettime
+#undef pthread_mutex_unlock
+
+static int test_mutex_unlock(pthread_mutex_t *mu)
+{
+    // A synchronous failure must roll back before the first stream unlock:
+    // neither the gateway nor a concurrent start may observe want == 1.
+    if (mu == &lock && expect_start_rollback)
+        assert(!want);
+    return pthread_mutex_unlock(mu);
+}
+
+static void set_state(const char *s, const char *why)
+{
+    pthread_mutex_lock(&lock);
+    set_state_locked(s, why);
+    pthread_mutex_unlock(&lock);
+}
+
+// All condition gates use one absolute deadline, including spurious wakeups.
+static void wait_flag(pthread_cond_t *cv, pthread_mutex_t *mu, const int *flag)
+{
+    struct timespec deadline;
+    assert(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
+    deadline.tv_sec += 5;
+    while (!*flag)
+        assert(pthread_cond_timedwait(cv, mu, &deadline) == 0);
+}
 
 // ---- stubs for log, voice, broadcast, ws/tls, and DAVE ------------------------------------
 
 static void (*start_log_hook)(void);
 void log_printf(const char *fmt, ...)
 {
-    if (start_log_hook && !strcmp(fmt, "stream: asked for %s"))
-        start_log_hook();
+    if (!strcmp(fmt, "stream: asked for %s")) {
+        va_list ap;
+        va_start(ap, fmt);
+        const char *asked_key = va_arg(ap, const char *);
+        assert(asked_key != key_); // logging must own a snapshot after unlock
+        va_end(ap);
+        if (start_log_hook)
+            start_log_hook();
+    }
 }
 
 static _Atomic int fake_voice_in_call = 1;
@@ -95,6 +133,7 @@ int bc_start(void)
 {
     // Capture may fail immediately: the Discord request must already exist.
     assert(want);
+    assert(pthread_mutex_trylock(&lock) == EBUSY);
     fake_bc_starts++;
     if (fake_bc_mode == BC_START_SYNC_ERROR) {
         snprintf(fake_bc_err, sizeof fake_bc_err, "Go Live is stopping, try again.");
@@ -133,8 +172,7 @@ int ws_open(ws_conn *ws, const char *url)
     if (fake_ws_open_gate) {
         fake_ws_entered = 1;
         pthread_cond_broadcast(&ws_cv);
-        while (!fake_ws_release)
-            pthread_cond_wait(&ws_cv, &ws_mu);
+        wait_flag(&ws_cv, &ws_mu, &fake_ws_release);
     }
     int rc = fake_ws_open_rc;
     pthread_mutex_unlock(&ws_mu);
@@ -393,7 +431,9 @@ static void test_r1_4_golive_and_getters(void)
     // 4. Synchronous bc_start() error unwinds stream_start() and returns bc_error().
     fake_bc_mode = BC_START_SYNC_ERROR;
     why = NULL;
+    expect_start_rollback = 1;
     assert(stream_golive(1, &why) == -1);
+    expect_start_rollback = 0;
     assert(why && strcmp(why, "Go Live is stopping, try again.") == 0);
     assert(strcmp(stream_state(), "off") == 0);
     n = drain_gw_ops(ops);
@@ -484,7 +524,33 @@ static void test_r7_7_generation_teardown(void)
     dispatch_json("STREAM_DELETE", "{\"stream_key\":\"guild:100:200:42\",\"reason\":\"ended\"}");
     assert(fake_bc_stops == 1);
     assert(strcmp(stream_state(), "off") == 0);
-    stream_forget_gateway();
+    int ops[8];
+    assert(drain_gw_ops(ops) == 0); // STREAM_DELETE cancels the unsent [18, 22]
+    // A subsequent failed start cannot expose the deleted stream's old create.
+    fake_bc_mode = BC_START_SYNC_ERROR;
+    assert(stream_golive(1, NULL) == -1);
+    assert(drain_gw_ops(ops) == 0);
+    fake_bc_mode = BC_START_OK;
+
+    // If create was sent, the remote delete still cancels the remaining paused op.
+    assert(stream_start() == 0);
+    cJSON *sent_create = stream_take_gateway();
+    assert(sent_create && num(sent_create, "op") == 18);
+    cJSON_Delete(sent_create);
+    dispatch_json("STREAM_CREATE", "{\"stream_key\":\"guild:100:200:42\",\"rtc_server_id\":\"1000\"}");
+    dispatch_json("STREAM_DELETE", "{\"stream_key\":\"guild:100:200:42\"}");
+    assert(drain_gw_ops(ops) == 0);
+
+    // A remote delete cancels a newer unsent pair, preserving an older queued delete.
+    assert(stream_start() == 0);
+    cJSON *m = stream_take_gateway();
+    assert(m && num(m, "op") == 18);
+    cJSON_Delete(m);
+    stream_stop(); // retain op 19 for the sent create
+    assert(stream_start() == 0);
+    dispatch_json("STREAM_CREATE", "{\"stream_key\":\"guild:100:200:42\",\"rtc_server_id\":\"1000\"}");
+    dispatch_json("STREAM_DELETE", "{\"stream_key\":\"guild:100:200:42\"}");
+    assert(drain_gw_ops(ops) == 1 && ops[0] == 19);
     check_lock_in_bc_stop = 0;
 
     // 3. Stale generation exiting after a newer generation starts must not clobber state or stop bc.
@@ -499,8 +565,7 @@ static void test_r7_7_generation_teardown(void)
     dispatch_json("STREAM_SERVER_UPDATE",
                   "{\"stream_key\":\"guild:100:200:42\",\"endpoint\":\"example.invalid\",\"token\":\"tok\"}");
     pthread_mutex_lock(&ws_mu);
-    while (!fake_ws_entered)
-        pthread_cond_wait(&ws_cv, &ws_mu);
+    wait_flag(&ws_cv, &ws_mu, &fake_ws_entered);
     pthread_mutex_unlock(&ws_mu);
 
     stream_stop();
@@ -522,12 +587,12 @@ static void test_r7_7_generation_teardown(void)
     stream_forget_gateway();
     fake_ws_open_gate = 0;
 
-    // 4. Replace a start after it releases lock but before capture starts. The older
-    // request must neither launch capture again nor stop the replacement's capture.
+    // 4. Logging happens after capture startup and unlock, so a replacement
+    // from the logger sees a fully committed start and starts its own capture.
     fake_bc_starts = fake_bc_stops = 0;
     start_log_hook = replace_stream_at_start;
     assert(stream_golive(1, NULL) == 0);
-    assert(fake_bc_starts == 1 && fake_bc_stops == 1);
+    assert(fake_bc_starts == 2 && fake_bc_stops == 1);
     assert(!strcmp(stream_state(), "starting"));
     assert(stream_golive(0, NULL) == 0);
     stream_forget_gateway();
