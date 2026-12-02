@@ -712,6 +712,22 @@ int main(void)
         assert(unlink(fifo) == 0 && rmdir(fdir) == 0);
     }
 
+    {
+        char parent[] = "/tmp/overlay-legacy-parent-XXXXXX";
+        char worker[] = "/tmp/overlay-legacy-worker-XXXXXX";
+        int p = mkstemp(parent), w = mkstemp(worker);
+        assert(p >= 0 && w >= 0);
+        assert(!legacy_running_at(parent, worker));
+        assert(!flock(p, LOCK_EX | LOCK_NB));
+        assert(legacy_running_at(parent, worker));
+        close(p);
+        assert(!flock(w, LOCK_EX | LOCK_NB));
+        assert(legacy_running_at(parent, worker));
+        close(w);
+        assert(!legacy_running_at(parent, worker));
+        unlink(parent); unlink(worker);
+        assert(!legacy_running_at(parent, worker));
+    }
     puts("overlay account reset, fetch merge/selection, cmd EOF, status freshness, bounded post queue and worker lifecycle passed");
     return 0;
 }

@@ -26,6 +26,8 @@ static int running(void)
         return 1;
     return fake_running_value;
 }
+static int fake_legacy;
+static int legacy_running(void) { return fake_legacy; }
 static int stop_calls;
 static void stop_service(void) { ++stop_calls; fake_running_value = 0; }
 static int prefs_get(const char *key) { (void)key; return 1; }
@@ -240,6 +242,12 @@ int main(void)
     assert(ticks == 10000); // Permanently unwritable socket consumes one deadline.
     stalled = 0;
 
+    // Legacy locks require reload; never upload a second, incompatible service.
+    fake_legacy = 1;
+    unsigned before_sockets = next_fd;
+    assert(launch() == 0 && next_fd == (int)before_sockets);
+    fake_legacy = 0;
+
     // R8-17: launch() returns upload outcome and only stamps launched_at on full upload.
     char assets_tmpl[] = "/tmp/overlay-launch-assets-XXXXXX";
     assert(mkdtemp(assets_tmpl));
@@ -301,6 +309,16 @@ int main(void)
     ticks = 12000;
     reload_job(NULL);
     assert(!launch_state(&stamped) && stamped > 0 && usleep_calls < 100);
+
+    // A fresh-looking current status must not confirm reload while legacy locks remain.
+    fake_legacy = 1; fake_running_value = 1; fake_running_ready_after = 0;
+    unsigned before_stops = stop_calls;
+    usleep_calls = 0; reloading = 1;
+    next_fd = 0; lengths[0] = lengths[1] = 0;
+    reload_job(NULL);
+    assert(!launch_state(&stamped) && stamped == 0 && usleep_calls == 100);
+    assert(stop_calls == (int)before_stops);
+    fake_legacy = 0;
 
     unlink(svc_elf); unlink(rst_elf); rmdir(fake_assets_dir);
     unlink(path_a); unlink(path_b);

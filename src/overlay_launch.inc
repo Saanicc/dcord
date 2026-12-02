@@ -88,7 +88,7 @@ static int launch_upload(void)
 static int launch(void)
 {
     pthread_mutex_lock(&launch_mu);
-    if (reloading || launching) {
+    if (reloading || launching || legacy_running()) {
         pthread_mutex_unlock(&launch_mu);
         return 0;
     }
@@ -104,7 +104,7 @@ static int launch(void)
 static void *reload_thread(void *arg)
 {
     (void)arg;
-    if (running()) {
+    if (running() && !legacy_running()) {
         stop_service();
         for (int i = 0; i < 60 && running(); i++)
             usleep(200000);
@@ -126,9 +126,9 @@ static void *reload_thread(void *arg)
         pthread_mutex_unlock(&launch_mu);
         return NULL;
     }
-    for (int i = 0; i < 100 && !running(); i++)
+    for (int i = 0; i < 100 && (!running() || legacy_running()); i++)
         usleep(200000);
-    const int ready = running();
+    const int ready = running() && !legacy_running();
     if (ready)
         LOG("overlay: reload confirmed running");
     else
