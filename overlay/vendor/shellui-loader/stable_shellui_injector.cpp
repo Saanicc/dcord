@@ -66,7 +66,9 @@ static_assert(sizeof(RemoteBootstrapFunctions) == 0x40);
 
 extern "C" const std::uint8_t commonfps_stable_stager_trap[];
 
-extern "C" __attribute__((used, noinline, section(".commonfps_stager.1")))
+// The stager's bytes are copied into SceShellUI and run there: it must not reference
+// anything outside its own span (no stack protector GOT loads, 2026-12-02 thread=0).
+extern "C" __attribute__((used, noinline, no_stack_protector, section(".commonfps_stager.1")))
 int commonfps_stable_stager(RemoteBootstrapFunctions* functions) {
     if (functions->start_thread != 0) {
         std::uintptr_t thread = 0;
