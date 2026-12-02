@@ -138,6 +138,7 @@ struct ClientTestAccess
 {
     static void poll(Client &client) { client.poll_state(); }
     static void idle_voice(Client &client) { client.voice_known_ = true; }
+    static void clock(Client &client, std::int64_t (*clock)()) { client.steady_clock_ = clock; }
     static bool replaced(const Client &client) { return client.replaced_core_; }
     static Connection connection(const Client &client) { return client.snapshot_.connection; }
 };
@@ -263,13 +264,24 @@ static void fallback_cases()
         assert(fallback_files == 1 && bundled_files == 3);
         assert(g_core_launcher.pending_fallback_path == "/app0/assets/dcord.prev.elf");
         refuse_http = false;
+        // Failed retry upload must retain the earlier incompatible candidate marker.
+        fail_upload = true;
+        g_core_launcher.note_core_answered();
+        g_core_launcher.has_last_start = false;
+        start_core();
+        fail_upload = false;
+        assert(g_core_launcher.unconfirmed_candidate);
+        static std::int64_t retry_now = 100000;
+        ClientTestAccess::clock(client, []() -> std::int64_t { return retry_now; });
         const int launches = fallback_files + bundled_files + legacy_fallback_files;
         quit_status = 503; // state succeeds; retirement quit fails
         ClientTestAccess::poll(client);
         assert(quits() == 2 && ClientTestAccess::connection(client) == Connection::starting);
         quit_status = 202;
+        retry_now += 2000;
         ClientTestAccess::poll(client);
         assert(quits() == 3 && ClientTestAccess::replaced(client));
+        assert(!g_core_launcher.unconfirmed_candidate);
         ClientTestAccess::poll(client); // accepted quit still winding down: no second quit/upload
         assert(quits() == 3);
         assert(fallback_files + bundled_files + legacy_fallback_files == launches);

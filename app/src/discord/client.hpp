@@ -172,6 +172,8 @@ class Client
     bool replacing_core_ = false; // core replacement quit retries in progress (client thread)
     std::string replaced_version_; // the version it reported (client thread)
     std::int64_t replaced_ms_ = 0;
+    std::int64_t replacement_retry_ms_ = 0;
+    bool replacement_abandoned_ = false; // stop automatic quit retries for this launch
     bool voice_known_ = false;   // /api/voice answered once: "not in a call" is the core's word
     bool prefetched_ = false; // recent conversations' history asked for once after sign-in
     std::atomic<bool> ready_{false}; // read by the image thread too

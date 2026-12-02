@@ -102,6 +102,10 @@ int main()
         operation();
         server.join();
     };
+    const auto no_connection = [&] {
+        pollfd pending{listener, POLLIN, 0};
+        assert(::poll(&pending, 1, 20) == 0); // no queued second /api/quit connection
+    };
     const auto poll = [&](const char *state, const char *session) {
         const std::string body = std::string("{\"api_version\":5,\"state\":\"") + state + "\"" + session + "}";
         exchange(body, 200, [&] { client.poll_state(); });
@@ -314,6 +318,58 @@ int main()
                  200, [&] { assert(client.poll_events()); });
         assert(client.snapshot_.notices.size() == before_batch + 1);
 
+        // A newer non-notifying message cannot hide a notifying receive.
+        fake_mono += 1000;
+        std::string silent = msg_event(t0 + 4186000, "silent");
+        silent.replace(silent.find("\"notify\":3"), 10, "\"notify\":0");
+        exchange(R"({"next":20,"events":[)" + msg_event(t0 + 4185000, "notify-before-silent") +
+                     "," + silent + "]}", 200, [&] { assert(client.poll_events()); });
+        assert(client.snapshot_.notices.size() == before_batch + 2);
+        assert(client.snapshot_.notices.back().text == "notify-before-silent");
+
+        // Buffered empty reply spans suspension; next poll's backlog stays quiet.
+        static int clock_calls = 0;
+        clock_calls = 0;
+        client.steady_clock_ = []() -> std::int64_t {
+            if (++clock_calls == 2)
+                fake_mono += discord::BannerFreshness::kFreshMs;
+            return fake_mono;
+        };
+        exchange(R"({"next":20,"events":[]})", 200, [&] { assert(client.poll_events()); });
+        assert(!client.banner_freshness_.have_poll);
+        client.steady_clock_ = []() -> std::int64_t { return fake_mono; };
+        fake_mono += 100;
+        exchange(R"({"next":21,"events":[)" + msg_event(t0 + 4187000, "buffered-backlog") + "]}",
+                 200, [&] { assert(client.poll_events()); });
+        assert(client.snapshot_.notices.size() == before_batch + 2);
+        fake_mono += 100;
+        exchange(R"({"next":22,"events":[)" + msg_event(t0 + 4188000, "live-again") + "]}",
+                 200, [&] { assert(client.poll_events()); });
+        assert(client.snapshot_.notices.back().text == "live-again");
+
+        // Reset exactly after parsing, before taking mutex_: first/gap/normal
+        // replies must leave the new account's cursor and freshness untouched.
+        static discord::Client *reset_client = nullptr;
+        reset_client = &client;
+        for (long cursor : {-1L, 100L, 5L})
+        {
+            client.events_next_ = cursor;
+            clock_calls = 0;
+            client.steady_clock_ = []() -> std::int64_t {
+                if (++clock_calls == 2)
+                {
+                    std::lock_guard<std::mutex> lock(reset_client->mutex_);
+                    ++reset_client->account_;
+                    reset_client->events_next_ = -1;
+                    reset_client->banner_freshness_.reset();
+                }
+                return fake_mono;
+            };
+            exchange(R"({"next":23,"events":[]})", 200, [&] { assert(client.poll_events()); });
+            assert(client.events_next_ == -1);
+            assert(!client.banner_freshness_.have_poll && client.banner_freshness_.newest.empty());
+        }
+
         discord::BannerFreshness bf;
         bf.receive("c1", "100", 1000);
         bf.receive("c2", "99", 1000);
@@ -363,6 +419,14 @@ int main()
         assert(client.snapshot_.connection == discord::Connection::starting);
         assert(client.snapshot_.waiting_title == "Updating…");
 
+        // Healthy polls inside backoff neither retry quit nor renew startup clock.
+        const auto started = client.replaced_ms_;
+        rep_mono += 200;
+        exchange(old_state, 200, [&] { client.poll_state(); });
+        no_connection();
+        assert(client.replaced_ms_ == started);
+        assert(!client.core_connection_.fast(rep_mono));
+
         // Transient failed poll between retries keeps the Updating screen (not Reconnecting).
         rep_mono += 1000;
         exchange("", 0, [&] { client.poll_state(); });
@@ -393,9 +457,49 @@ int main()
         rep_mono += 1000;
         req1.clear();
         exchange(old_state, 200, [&] { client.poll_state(); });
+        no_connection();
         assert(client.replaced_core_);
         assert(client.snapshot_.connection == discord::Connection::starting);
         assert(client.snapshot_.waiting_title == "Updating…");
+
+        // Permanent refusals stop immediately; transient failures stop at 60 s.
+        for (int status : {401, 403, 404, 503})
+            for (bool compatible : {false, true})
+            {
+                client.replaced_core_ = client.replacing_core_ = client.replacement_abandoned_ = false;
+                client.replacement_retry_ms_ = 0;
+                const std::string state = compatible ? old_state :
+                    R"({"api_version":4,"version":"0.6.0","state":"ready","session":3})";
+                std::thread server([&] {
+                    serve_one(state, 200);
+                    serve_one("", status);
+                });
+                client.poll_state();
+                server.join();
+                const auto began = client.replaced_ms_;
+                if (status == 503)
+                {
+                    rep_mono += 2000;
+                    std::thread retry([&] {
+                        serve_one(state, 200);
+                        serve_one("", 503);
+                    });
+                    client.poll_state();
+                    retry.join();
+                    assert(client.replaced_ms_ == began);
+                    assert(!client.core_connection_.fast(rep_mono));
+                    rep_mono = began + 60000;
+                }
+                exchange(state, 200, [&] { client.poll_state(); });
+                no_connection();
+                assert(client.replacement_abandoned_ && !client.replacing_core_);
+                assert(client.snapshot_.waiting_title.empty());
+                assert(compatible ? client.snapshot_.connection == discord::Connection::ready :
+                       client.snapshot_.status_message.find("This app needs core API") == 0);
+                rep_mono += 10000;
+                exchange(state, 200, [&] { client.poll_state(); });
+                no_connection(); // abandonment survives later polls
+            }
 
         client.steady_clock_ = nullptr;
         client.bundled_version_override_.clear();
