@@ -1277,7 +1277,8 @@ State run(){
     }while(false);
     drain_callbacks();
     capture.store(false,std::memory_order_release);
-    for(unsigned attempt=0;attempt<5&&!release_game("teardown");attempt++)
+    // ~3 s covers the 2 s impose backoff after three failed attempts (CodeRabbit #58).
+    for(unsigned attempt=0;attempt<15&&!release_game("teardown",false,true);attempt++)
         usleep(200000); // pace teardown attempts too; never leave the game without its controller
     auto query=fn<ProtectionQuery>(QueryProtection);
     // Every installed hook gets its removal attempted; a failed one must not
