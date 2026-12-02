@@ -23,7 +23,7 @@ bool build(Builder& b){
     const float x=b.screen_width()-kBarW-kInset*3;
     bar=b.add_panel({x,kBarY,kBarW,kBarH},kBarColor);
     if(!bar)return false;
-    text_label=b.add_label(bar,{x+kInset,kBarY+9,kBarW-kInset*2,kBarH-18},kDefaultText);
+    text_label=b.add_label(bar,{kInset,9,kBarW-kInset*2,kBarH-18},kDefaultText);
     return text_label!=nullptr;
 }
 

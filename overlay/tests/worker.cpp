@@ -2,6 +2,12 @@
 // Fake Mono runtime only. Exercises the production resolver, UI callback,
 // widget lifecycle and pad/share hooks. No console calls.
 #include <time.h>
+char test_ipc_dir[256]="/tmp/overlay-worker-unset";
+char test_log_dir[256]="/tmp/overlay-worker-unset";
+#define OVERLAY_PARENT_DIR test_ipc_dir
+#define OVERLAY_WORKER_DIR test_ipc_dir
+#define OVERLAY_PARENT_LOGS test_log_dir
+#define OVERLAY_WORKER_LOGS test_log_dir
 static bool fake_time=false;
 static unsigned long long test_ms=100000;
 static int worker_clock_gettime(clockid_t clock,timespec* out){
@@ -12,6 +18,8 @@ static int worker_clock_gettime(clockid_t clock,timespec* out){
 #include "../src/core/worker.cpp"
 #undef clock_gettime
 #include <cassert>
+#include <cstdlib>
+#include <dirent.h>
 #include <map>
 #include <string>
 #include <vector>
@@ -21,9 +29,10 @@ static int scenario;
 static void* ptr(unsigned n){return reinterpret_cast<void*>(std::uintptr_t(n));}
 // class and method identities used by the fake registry
 enum :unsigned {c_application=3,c_layer=4,c_scene=5,c_widget=30,c_panel=31,c_label=32,c_uifont=33,c_uicolor=34,
-    c_gamepad=35,c_eventmgr=36,c_root_scene_obj=31,c_scene_widget=32,c_runtime_root=70,
+    c_gamepad=35,c_eventmgr=36,c_image=37,c_asset=38,c_root_scene_obj=31,c_scene_widget=32,c_runtime_root=70,
     m_update=6,m_find_scene=7,m_root_widget=8,m_append=40,m_find_widget=41,m_detach=42,
     m_font_ctor=43,m_color_ctor=44,m_getdata=45,m_onshare=46,m_root_scene=48,m_remove_scene=49,m_add_scene=50,
+    m_asset_ctor=51,
     t_void=9,t_class=10,t_value=47};
 struct MethodDef{unsigned id,cls;const char* name;int params;bool stat;int ret;};
 static const MethodDef table[]={
@@ -49,6 +58,7 @@ static std::map<void*,char> accessor_kind;
 static std::map<void*,std::string> accessor_name;
 static std::string pending_prop;
 static std::vector<std::pair<std::string,void*>> property_sets;
+static std::map<std::pair<void*,std::string>,float> property_floats;
 static std::uint32_t pad_buttons_next=0;
 static std::uint32_t pad_down_next=0x22;
 static unsigned char fake_appended=0;
@@ -108,7 +118,7 @@ static void* compile(void* m){
     if(scenario==5)return nullptr;
     if(accessor_kind.count(m))return accessor_kind[m]=='g'?reinterpret_cast<void*>(&getter_stub)
                                                           :reinterpret_cast<void*>(&setter_stub);
-    if(scenario==23&&id_of(m)==m_update&&hook_code_page)return hook_code_page;
+    if((scenario==23||scenario==24)&&id_of(m)==m_update&&hook_code_page)return hook_code_page;
     return fake_code;}
 static void* text(void*,const char* s){
     auto& slot=string_ptr[s];if(!slot)slot=ptr(0x30000+string_ptr.size());
@@ -143,7 +153,7 @@ static void* runtime(void* m,void* obj,void** args,void** exception){
     if(id==m_detach){assert(obj);for(auto&pair:children){auto& v=pair.second;
             for(std::size_t i=0;i<v.size();)if(v[i]==obj)v.erase(v.begin()+i);else ++i;}
         object_name.erase(obj);return nullptr;}
-    if(id==m_font_ctor||id==m_color_ctor){++ctor_calls;assert(obj);return nullptr;}
+    if(id==m_font_ctor||id==m_color_ctor||id==m_asset_ctor){++ctor_calls;assert(obj);return nullptr;}
     if(id==m_add_scene){assert(obj&&args&&args[0]);
         if(scenario==15){*exception=ptr(99);return nullptr;}
         ++add_scene_calls;fake_appended=1;return nullptr;}
@@ -155,13 +165,17 @@ static void* runtime(void* m,void* obj,void** args,void** exception){
         if(which=="RootWidget")return ptr(c_scene_widget);
         if(which=="IsAppended")return &fake_appended;
         return nullptr;}
-    if(accessor_kind.count(m)&&accessor_kind[m]=='s'){record_set(obj);return nullptr;}
+    if(accessor_kind.count(m)&&accessor_kind[m]=='s'){
+        const std::string which=accessor_name.count(m)?accessor_name[m]:"";
+        if((which=="X"||which=="Y")&&args&&args[0])property_floats[{obj,which}]=*static_cast<float*>(args[0]);
+        record_set(obj);return nullptr;}
     assert(!"unexpected runtime invoke");return nullptr;}
 static std::uint32_t gc_new(void* obj,int pinned){
     assert(obj);(void)pinned;
     if(scenario==17&&object_class.count(obj)&&object_class[obj]==c_scene)return 0;
     if(scenario==19&&obj==ptr(c_root_scene_obj))return 0;
     if(scenario==22&&obj==ptr(c_scene_widget))return 0;
+    if(scenario==25&&object_class.count(obj)&&(object_class[obj]==c_panel||object_class[obj]==c_label))return 0;
     handles[++next_handle]=obj;return next_handle;}
 static void* gc_target(std::uint32_t h){
     assert(handles.count(h));
@@ -206,8 +220,8 @@ static int focus_now=0x60000001,impose_now=0,big_app_result=0x60000001;
 static int focus_rc=0,impose_rc=0;
 static bool fail_impose_release=false,check_rollback_lock=false,cancel_hold=false,fail_focus_release=false,reopen_on_release=false;
 static std::atomic<bool> stall_focus{false},focus_entered{false},resume_focus{false};
-static unsigned focus_calls=0,impose_calls=0;
-static int big_app_fake(){return big_app_result;}
+static unsigned focus_calls=0,impose_calls=0,big_app_calls=0,munmap_calls=0;
+static int big_app_fake(){++big_app_calls;return big_app_result;}
 static int impose_fake(int on){
     if(!on&&check_rollback_lock)assert(game_busy.test_and_set());
     ++impose_calls;if(!on&&fail_impose_release)return -1;if(impose_rc<0)return impose_rc;impose_now=on;return 0;}
@@ -233,6 +247,7 @@ static void* mmap_fake(void* at,std::size_t n,int p,int f,int fd,long off){
     if(hook_code_page)return mmap(at,n,p,f,fd,off);
     return nullptr;}
 static int munmap_fake(void* at,std::size_t n){
+    ++munmap_calls;
     if(hook_code_page&&at)return munmap(at,n);
     return 0;}
 static void* object_class_fake(void* o){return o==ptr(c_root_scene_obj)?ptr(c_runtime_root):o?ptr(60):nullptr;}
@@ -284,10 +299,11 @@ static void reset_runtime(){
     for(int i=0;i<8;i++){held_by_pad[i]=0;held_at[i]=0;}
     attaches=detaches=invokes=prior_calls=object_inits=setter_calls=getter_calls=ctor_calls=0;
     children.clear();object_name.clear();object_class.clear();handles.clear();freed_handles=0;
-    prop_accessors.clear();accessor_kind.clear();accessor_name.clear();pending_prop.clear();property_sets.clear();
+    prop_accessors.clear();accessor_kind.clear();accessor_name.clear();pending_prop.clear();property_sets.clear();property_floats.clear();
     pad_buttons_next=0;pad_down_next=0x22;share_orig_calls=0;fake_appended=0;add_scene_calls=0;
     request=Request{};update_hook_store=Hook{};pad_hook_store=Hook{};share_hook_store=Hook{};
     domain=nullptr;find_scene=nullptr;root_getter=nullptr;resolved_update_entry=nullptr;
+    class_image=nullptr;class_asset=nullptr;method_asset_ctor=nullptr;
     original.store(nullptr);pad_original.store(nullptr);share_original.store(nullptr);
     enabled.store(false);input_enabled.store(false);teardown.store(false);
     for(auto& c:hook_diag::counters){c.in=0;c.out=0;c.stage=0;}
@@ -295,7 +311,8 @@ static void reset_runtime(){
     updates.store(0);pad_polls.store(0);scene_attempts.store(0);create_attempts.store(0);text_updates.store(0);
     share_events.store(0);chords.store(0);double_presses.store(0);last_buttons.store(0);last_share_at.store(0);
     game_found.store(0);root_found.store(0);widgets_created.store(0);widget_removed.store(0);
-    opening_buttons.store(bit_options);recording_buttons.store(false);
+    open_config.store(pack_open_config(0,bit_options));recording_buttons.store(false);
+    for(auto& gen:pad_open_gen)gen.store(0);
     for(auto& rel:gesture_release)rel.store(false);
     for(auto& s:options_since)s.store(0);
     for(auto& f:options_fired)f.store(false);
@@ -308,7 +325,7 @@ static void reset_runtime(){
     update_active.store(0);pad_active.store(0);
     check_rollback_lock=false;cancel_hold=false;fail_focus_release=false;
     reopen_on_release=false;fail_impose_release=false;stall_focus=false;focus_entered=false;resume_focus=false;
-    big_app_result=0x60000001;focus_rc=0;impose_rc=0;focus_calls=0;impose_calls=0;
+    big_app_result=0x60000001;focus_rc=0;impose_rc=0;focus_calls=0;impose_calls=0;big_app_calls=0;munmap_calls=0;
     for(auto& slot:log_slots)slot.state.store(0);
     log_dropped.store(0);log_io_busy.clear();
     clear_deferred_down();for(auto& consumed:consumed_buttons)consumed.store(0);
@@ -360,7 +377,30 @@ static void relay_lifecycle(){
     RelayWorker missing;missing.start();assert(!missing.started); // optional absence doesn't fail overlay
     bind();
 }
+static void remove_flat_dir(const char* dir_path){
+    DIR* d=opendir(dir_path);
+    if(!d)return;
+    for(unsigned i=0;i<256;i++){
+        const dirent* e=readdir(d);if(!e)break;
+        if(e->d_name[0]=='.')continue;
+        char p[512];
+        if(std::snprintf(p,sizeof p,"%s/%s",dir_path,e->d_name)<int(sizeof p))(void)unlink(p);
+    }
+    closedir(d);
+    (void)rmdir(dir_path);
+}
+static int probe_out_output(int,const void*){return 0;}
 int main(){
+    // R9-30: isolate all worker IPC and log paths in a temporary test directory.
+    char test_root[]="/tmp/overlay-worker-test-XXXXXX";
+    assert(mkdtemp(test_root));
+    assert(std::snprintf(test_ipc_dir,sizeof test_ipc_dir,"%s/overlay",test_root)<int(sizeof test_ipc_dir));
+    assert(std::snprintf(test_log_dir,sizeof test_log_dir,"%s/logs",test_root)<int(sizeof test_log_dir));
+    assert(mkdir(test_ipc_dir,0700)==0&&mkdir(test_log_dir,0700)==0);
+    struct TempGuard{
+        const char* root;
+        ~TempGuard(){remove_flat_dir(test_ipc_dir);remove_flat_dir(test_log_dir);(void)rmdir(root);}
+    } temp_guard{test_root};
     relay_lifecycle();
     // Resolver refusal paths (mode Resolve).
     for(scenario=0;scenario<=5;++scenario){reset_runtime();bind();
@@ -392,6 +432,9 @@ int main(){
         for(auto&pair:object_class)if(pair.second==c_panel)panel=pair.first;else if(pair.second==c_label)label=pair.first;
         assert(panel&&label);
         assert(attached(panel)&&attached(label)&&set_recorded("Text",label)&&set_recorded("Visible",panel));
+        // R9-14: demo label inside panel uses parent-relative offsets, not scene coordinates.
+        const std::pair<void*,std::string> lx{label,"X"},ly{label,"Y"};
+        assert(property_floats[lx]==oui::app::kInset&&property_floats[ly]==9.0f);
         assert(handles.size()==6&&last_text[0]==0&&text_updates.load()==0);
         teardown.store(true);update_hook(ptr(88)); // queues RemoveFromSuperScene: still pending
         assert(widget_removed==0&&!handles.empty()&&fake_appended==0);
@@ -618,17 +661,23 @@ int main(){
     // Input mode run(): hooks cannot prepare against the fake query, refusal stays clean.
     {scenario=0;reset_runtime();bind();request.mode=Mode::Input;
         State result=run();assert(result==State::Refused);assert(attaches==1&&detaches==1);}
-    // R9-24: missing or invalid RunningBigApp must not transfer focus/impose or set holding.
-    {scenario=0;reset_runtime();bind();enabled=true;request.shell_app=0x60000002;
+    // R9-24 & R19-11: missing or invalid RunningBigApp must not transfer focus/impose or set holding;
+    // advance fake clock past next_hold_ms on each case so every identifier invokes RunningBigApp.
+    {scenario=0;reset_runtime();bind();enabled=true;fake_time=true;request.shell_app=0x60000002;
         focus_now=0x60000001;impose_now=0;
+        unsigned expected_calls=0;
         for(int bad_app:{0,-1,-2137784316}){
+            test_ms=next_hold_ms;
             big_app_result=bad_app;
             hold_game();
+            assert(big_app_calls==++expected_calls);
             assert(!holding.load()&&game_app.load()==-1&&focus_now==0x60000001&&impose_now==0);
             assert(focus_calls==0&&impose_calls==0);
         }
+        test_ms=next_hold_ms;
         request.functions[RunningBigApp]=0;big_app_result=0x60000001;
         hold_game();
+        assert(big_app_calls==expected_calls);
         assert(!holding.load()&&game_app.load()==-1&&focus_now==0x60000001&&impose_now==0);
         assert(focus_calls==0&&impose_calls==0);
     }
@@ -674,9 +723,13 @@ int main(){
             c->drained.store(true,std::memory_order_release);
             return nullptr;
         };
+        input_enabled.store(true,std::memory_order_release);
         assert(pthread_create(&drainer,nullptr,drain_fn,&ctx)==0);
-        usleep(30000);
-        assert(!ctx.drained.load(std::memory_order_acquire)&&!enabled.load(std::memory_order_acquire));
+        // R19-12: wait until drainer disables callbacks rather than assuming fixed scheduling latency.
+        for(unsigned wait=0;wait<1000&&(enabled.load(std::memory_order_acquire)||input_enabled.load(std::memory_order_acquire));wait++)
+            usleep(1000);
+        assert(!enabled.load(std::memory_order_acquire)&&!input_enabled.load(std::memory_order_acquire));
+        assert(!ctx.drained.load(std::memory_order_acquire));
         ctx.allow_exit.store(true,std::memory_order_release);
         pthread_join(th,nullptr);
         pthread_join(drainer,nullptr);
@@ -692,7 +745,8 @@ int main(){
         assert(release_game("rollback retry"));
         assert(!holding.load()&&!impose_held.load()&&impose_now==0);
     }
-    // Permanent focus failure is abandoned after three attempts; home pads resume.
+    // R19-7: home pads resume after three attempts, but unresolved focus stays tracked
+    // and continues paced background retries while the original game remains valid.
     for(int running:{0x60000001,-1,0x60000003}){
         const bool gone=running!=0x60000001;
         scenario=0;reset_runtime();bind();enabled=true;input_enabled=true;pad_original=&fake_pad;
@@ -701,10 +755,22 @@ int main(){
         const unsigned attempts=gone?1:3;
         fake_time=true;
         for(unsigned i=0;i<attempts;i++){test_ms=next_release_ms;(void)release_game("closed");}
-        assert(!holding.load()&&!focus_held.load()&&game_app.load()==-1);
+        assert(!holding.load());
         assert(focus_calls==(gone?0:3));
         assert(pad_hook(0).down==pad_down_next);
-        assert(release_game("already released")&&focus_calls==(gone?0:3));
+        if(gone){
+            assert(!focus_held.load()&&game_app.load()==-1);
+            assert(release_game("already released")&&focus_calls==0);
+        }else{
+            assert(focus_held.load()&&game_app.load()==0x60000001);
+            test_ms=next_release_ms;
+            assert(!release_game("retry",true,false)&&focus_calls==3);
+            assert(!release_game("background retry",true,true)&&focus_calls==4);
+            assert(focus_held.load()&&game_app.load()==0x60000001);
+            focus_rc=0;test_ms=next_release_ms;
+            assert(release_game("background retry",true,true));
+            assert(!focus_held.load()&&game_app.load()==-1&&focus_now==0x60000001&&focus_calls==5);
+        }
     }
     // Even impose failure cannot keep pads suppressed past the release attempt bound.
     {scenario=0;reset_runtime();bind();enabled=true;request.shell_app=0x60000002;
@@ -889,6 +955,104 @@ int main(){
         munmap(hook_code_page,hook_code_size);
         hook_code_page=nullptr;hook_code_size=0;
     }
+    // R19-8: changing open_config coherently resets prior hold timer without firing on new mask.
+    {scenario=0;reset_runtime();bind();
+        poll_open_gesture(bit_options|0x80,1000,0);
+        poll_open_gesture(bit_options|0x80,1550,0);
+        assert(options_since[0].load()==1000&&chords.load()==0);
+        engine_set_open(nullptr,1,bit_options|0x80);
+        poll_open_gesture(bit_options|0x80,1600,0);
+        assert(chords.load()==0&&!gesture_requested.load()&&options_since[0].load()==0&&gesture_release[0].load());
+        poll_open_gesture(0,1700,0);assert(!gesture_release[0].load());
+        poll_open_gesture(bit_options|0x80,2000,0);
+        poll_open_gesture(bit_options|0x80,2600,0);
+        assert(chords.load()==1&&gesture_requested.load());
+    }
+    // R9-33: failed slot/pin reservation must not attach an untracked child.
+    {scenario=25;reset_runtime();bind();domain=ptr(1);bind_widget_runtime();prior_calls=1;
+        scene_root_handle=gc_new(ptr(c_scene_widget),1);
+        const oui::Rect r{0,0,100,40};const oui::Color c{1,1,1,1};
+        assert(!engine_add_panel(nullptr,&r,&c));
+        assert(!engine_add_label(nullptr,nullptr,&r,"hello"));
+        assert(tree_detached()&&handles.size()==1);
+        free_handle(scene_root_handle);
+    }
+    // R9-13: engine_set_image must not cache an unreadable path, and loads once readable.
+    {scenario=0;reset_runtime();bind();domain=ptr(1);bind_widget_runtime();prior_calls=1;
+        class_image=ptr(c_image);class_asset=ptr(c_asset);method_asset_ctor=ptr(m_asset_ctor);
+        scene_root_handle=gc_new(ptr(c_scene_widget),1);
+        const oui::Rect r{0,0,64,64};
+        void* img=engine_add_image(nullptr,&r,"");assert(img);
+        char img_path[300];
+        assert(std::snprintf(img_path,sizeof img_path,"%s/late.png",test_ipc_dir)<int(sizeof img_path));
+        (void)unlink(img_path);
+        assert(!engine_set_image(nullptr,img,img_path));
+        assert(slot_of(img)->path[0]==0);
+        FILE* f=std::fopen(img_path,"wb");assert(f);std::fputc(1,f);assert(std::fclose(f)==0);
+        assert(engine_set_image(nullptr,img,img_path));
+        assert(!std::strcmp(slot_of(img)->path,img_path));
+        assert(unlink(img_path)==0);
+        release_scene_handles();
+    }
+    // R9-34: AudioProbe invokes RunningBigApp with the shared no-argument signature.
+    {scenario=0;reset_runtime();bind();request.mode=Mode::AudioProbe;
+        auto set=[](Function index,auto value){request.functions[index]=reinterpret_cast<std::uintptr_t>(value);};
+        set(AudioOutInit,relay_init);set(AudioOutOpen,relay_out_open);
+        set(AudioOutOutput,probe_out_output);set(AudioOutClose,relay_out_close);
+        request.deadline_ms=now_ms(); // 0 loop passes -> immediate report() + drain + close
+        big_app_result=0x60000001;
+        assert(run_audio_probe()==State::Failed);
+        assert(big_app_calls==1);
+    }
+    // R9-35: prepared-but-never-installed trampolines are unmapped after clearing published pointers,
+    // while installed trampolines remain mapped.
+    {scenario=0;reset_runtime();bind();
+        hook_code_size=std::size_t(sysconf(_SC_PAGESIZE));
+        hook_code_page=mmap(nullptr,hook_code_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        assert(hook_code_page!=MAP_FAILED);
+        std::memset(hook_code_page,0x90,32);std::memcpy(hook_code_page,fake_code,16);
+        static_cast<std::uint8_t*>(hook_code_page)[16]=0xc3;
+        assert(mprotect(hook_code_page,hook_code_size,PROT_READ|PROT_EXEC)==0);
+        assert(prepare_hook(pad_hook_store,hook_code_page,reinterpret_cast<void*>(&pad_hook),query_fake,
+                            mprotect_fake,mmap_fake,munmap_fake));
+        pad_original.store(reinterpret_cast<PadCall>(pad_hook_store.trampoline),std::memory_order_release);
+        const unsigned before_unmap=munmap_calls;
+        cleanup_uninstalled_hooks();
+        assert(!pad_hook_store.trampoline&&!pad_original.load()&&munmap_calls==before_unmap+1);
+        assert(prepare_hook(update_hook_store,hook_code_page,reinterpret_cast<void*>(&update_hook),query_fake,
+                            mprotect_fake,mmap_fake,munmap_fake));
+        original.store(reinterpret_cast<Update>(update_hook_store.trampoline),std::memory_order_release);
+        assert(install_hook(update_hook_store,query_fake)&&update_hook_store.was_installed);
+        cleanup_uninstalled_hooks();
+        assert(update_hook_store.trampoline&&munmap_calls==before_unmap+1);
+        assert(remove_hook(update_hook_store,query_fake));
+        munmap(update_hook_store.trampoline,update_hook_store.page_size);
+        munmap(hook_code_page,hook_code_size);
+        hook_code_page=nullptr;hook_code_size=0;
+    }
+    // R19-9: unresolved game release on teardown prevents State::Passed.
+    {scenario=24;reset_runtime();bind();request.mode=Mode::Observe;
+        hook_code_size=std::size_t(sysconf(_SC_PAGESIZE));
+        hook_code_page=mmap(nullptr,hook_code_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        assert(hook_code_page!=MAP_FAILED);
+        std::memset(hook_code_page,0x90,32);std::memcpy(hook_code_page,fake_code,16);
+        static_cast<std::uint8_t*>(hook_code_page)[16]=0xc3;
+        assert(mprotect(hook_code_page,hook_code_size,PROT_READ|PROT_EXEC)==0);
+        updates.store(1);root_found.store(1);
+        holding.store(true);impose_held.store(true);game_app.store(0x60000001);
+        fail_impose_release=true;
+        request.deadline_ms=now_ms()+50;
+        const State result=run();
+        assert(result==State::Failed&&impose_held.load()&&!update_hook_store.installed);
+        if(update_hook_store.trampoline)munmap(update_hook_store.trampoline,update_hook_store.page_size);
+        munmap(hook_code_page,hook_code_size);
+        hook_code_page=nullptr;hook_code_size=0;
+    }
+    // R9-30: verify worker log and status files were written inside the isolated test directory.
+    {char log_file[320],status_file[320];
+     assert(path(log_file,sizeof log_file,test_log_dir,"overlay-worker.log"));
+     assert(path(status_file,sizeof status_file,test_ipc_dir,"status.bin"));
+     assert(access(log_file,F_OK)==0&&access(status_file,F_OK)==0);}
     std::puts("PASS: fake Mono resolution/signature failures, thread detach, Update pass-through, bounded probes,"
               " GC roots, widget create/rollback/remove lifecycle, handle release, stop-before-create,"
               " pad/share pass-through and gestures; no console calls");

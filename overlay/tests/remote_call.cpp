@@ -81,7 +81,7 @@ struct FakeTrace {
     std::int64_t mmap_result = kFakeStack;
     std::int64_t munmap_result = 0;
     bool fail_mmap_step = false;
-    bool slow_steps = false, abort_step = false;
+    bool slow_steps = false, abort_step = false, abort_after_complete = false;
     unsigned step_delay_ms = 0;
     bool polling_wait = false;
     unsigned abort_wait_at_ms = 0;
@@ -169,6 +169,7 @@ int pt_step_timeout(pid_t pid, unsigned timeout_ms) {
         g.pid_regs.r_rax = g.trap_rax;
     else
         assert(!"unexpected syscall");
+    if (g.abort_after_complete) overlay_cancel();
     return 0;
 }
 
@@ -619,6 +620,29 @@ int main() {
         const int steps = g.cleanup_step_calls;
         assert(pt_munmap_cleanup(kPid, kFakeStack, 128 * 1024) == -1);
         assert(g.cleanup_step_calls == steps);
+    }
+
+    // 18. R17-6: a remote mmap that completes right as cancellation or deadline fires
+    //     reports its completed address separately so callers still unmap it.
+    for (bool by_deadline : {false, true}) {
+        reset_fake();
+        if (by_deadline) g.step_delay_ms = PT_CALL_TIMEOUT_MS;
+        else g.abort_after_complete = true;
+        pt_call_result res{0, -1};
+        assert(pt_mmap_ex(kPid, 0, 128 * 1024, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, &res) == -1);
+        assert(res.completed && res.value == kFakeStack && !pt_regs_dirty());
+        assert(std::memcmp(&g.pid_regs, &g.pid_orig_regs, sizeof(reg)) == 0);
+    }
+    for (bool by_deadline : {false, true}) {
+        reset_fake();
+        if (by_deadline) g.step_delay_ms = PT_CALL_TIMEOUT_MS;
+        else g.abort_after_complete = true;
+        bool restored = false, executed = true;
+        const long rc = call_until_breakpoint_on_private_stack(
+            kPid, kEntry, 0x11, 0, 0, 0, 0, 0, kTrap, &restored, &executed);
+        assert(rc == -1 && restored && !executed && !pt_regs_dirty());
+        assert(g.mmap_calls == 1 && g.munmap_calls == 1 && g.cleanup_step_calls == 1);
     }
 
     std::puts("PASS: remote_call RFLAGS masking, LWP pinning, FP+GPR restore, pt_syscall helper restore propagation, bootstrap wait and cleanup budget");

@@ -11,10 +11,26 @@
 namespace overlay {
 constexpr std::uint64_t magic=0x31434f504c564f44ULL;
 constexpr unsigned version=14;
+#ifdef OVERLAY_PARENT_DIR
+inline const char* const parent_dir=OVERLAY_PARENT_DIR;
+#else
 constexpr const char* parent_dir="/data/dcord/overlay";
+#endif
+#ifdef OVERLAY_WORKER_DIR
+inline const char* const worker_dir=OVERLAY_WORKER_DIR;
+#else
 constexpr const char* worker_dir="/user/data/dcord/overlay";
+#endif
+#ifdef OVERLAY_PARENT_LOGS
+inline const char* const parent_logs=OVERLAY_PARENT_LOGS;
+#else
 constexpr const char* parent_logs="/data/dcord/logs";
+#endif
+#ifdef OVERLAY_WORKER_LOGS
+inline const char* const worker_logs=OVERLAY_WORKER_LOGS;
+#else
 constexpr const char* worker_logs="/user/data/dcord/logs";
+#endif
 enum Function:unsigned {RootDomain,ThreadAttach,ThreadDetach,AssemblyOpen,AssemblyImage,ClassFromName,
     MethodFromName,MethodSignature,SignatureInstance,SignatureCount,SignatureReturn,TypeKind,
     CompileMethod,StringNew,RuntimeInvoke,GcNew,GcTarget,GcFree,QueryProtection,

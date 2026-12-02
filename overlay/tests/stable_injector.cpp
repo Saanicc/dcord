@@ -25,6 +25,7 @@ static std::map<intptr_t, size_t> maps;
 static std::vector<int> fds, closed;
 static intptr_t next_map;
 static int fail_write, writes, fail_socket, sockets, fail_option, options;
+static int cancel_after_mmap, mmaps, cancel_after_socket;
 static bool fail_stager_copy, rwx_seen, dirty;
 static std::uint64_t startup_epoch;
 static bool helper_called, helper_runs_target;
@@ -75,6 +76,7 @@ static void reset()
     assert(maps.empty() && fds.empty());
     next_map = 0x100000;
     fail_write = writes = fail_socket = sockets = fail_option = options = 0;
+    cancel_after_mmap = mmaps = cancel_after_socket = 0;
     fail_stager_copy = rwx_seen = dirty = false;
     helper_called = helper_runs_target = false;
     closed.clear();
@@ -97,6 +99,13 @@ int pt_detach(pid_t, int) { return 0; }
 void pt_clear_regs_dirty() { dirty = false; }
 int pt_regs_dirty() { return dirty; }
 int pt_wait_stop(pid_t, int*, unsigned) { return 0; }
+int pt_mmap_ex(pid_t pid, intptr_t addr, size_t len, int prot, int flags, int fd, off_t off, pt_call_result* out)
+{
+    const intptr_t mapped = pt_mmap(pid, addr, len, prot, flags, fd, off);
+    ++mmaps;
+    if (out) { out->completed = 1; out->value = static_cast<long>(mapped); }
+    return (cancel_after_mmap && mmaps == cancel_after_mmap) ? -1 : 0;
+}
 intptr_t pt_mmap(pid_t, intptr_t, size_t len, int, int, int, off_t)
 {
     const intptr_t addr = next_map;
@@ -132,6 +141,13 @@ int pt_copyout(pid_t, intptr_t, void* out, size_t len)
 }
 int pt_setint(pid_t, intptr_t, int) { return ++writes == fail_write ? -1 : 0; }
 int pt_setlong(pid_t, intptr_t, long) { return ++writes == fail_write ? -1 : 0; }
+int pt_socket_ex(pid_t pid, int domain, int type, int protocol, pt_call_result* out)
+{
+    const int fd = pt_socket(pid, domain, type, protocol);
+    if (out) { out->completed = 1; out->value = fd; }
+    if (fd < 0) return -1;
+    return (cancel_after_socket && sockets == cancel_after_socket) ? -1 : 0;
+}
 int pt_socket(pid_t, int, int, int)
 {
     if (++sockets == fail_socket) return -1;
@@ -142,6 +158,12 @@ int pt_socket(pid_t, int, int, int)
 int pt_setsockopt(pid_t, int, int, int, intptr_t, uint32_t)
 {
     return ++options == fail_option ? -1 : 0;
+}
+int pt_pipe_ex(pid_t pid, intptr_t pipefd, pt_call_result* out)
+{
+    const int rc = pt_pipe(pid, pipefd);
+    if (out) { out->completed = 1; out->value = rc; }
+    return rc;
 }
 int pt_pipe(pid_t, intptr_t) { fds.push_back(12); fds.push_back(13); return 0; }
 int pt_close(pid_t, int fd)
@@ -240,6 +262,21 @@ int main()
         assert(maps.size() == 4 && fds.size() == 4 && closed.empty());
         maps.clear();
         fds.clear();
+    }
+    // R17-6: completed-before-cancel mmap/socket still records ownership so cleanup releases it.
+    for (int which : {1, 2, 3}) {
+        reset();
+        cancel_after_mmap = which;
+        const auto res = common_fps::ps5::inject_shellui_stable(42, elf, sizeof elf);
+        assert(!res.bootstrap_started && !res.pthread_create_ok);
+        assert(maps.empty() && fds.empty());
+    }
+    for (int which : {1, 2}) {
+        reset();
+        cancel_after_socket = which;
+        assert(!elfldr_payload_args_owned(42, &owned));
+        assert(maps.empty() && fds.empty());
+        assert(static_cast<int>(closed.size()) == which);
     }
     return 0;
 }

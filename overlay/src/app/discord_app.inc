@@ -53,7 +53,9 @@
 #include <cstdio>
 #include <cstring>
 #include "live_pill.hpp"
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #ifndef LIVE_PILL_DIR
 #define LIVE_PILL_DIR "/user/data/dcord/overlay/pill"
 #endif
@@ -251,17 +253,23 @@ void *live_background=nullptr,*live_icon=nullptr,*live_time=nullptr,*live_eye=nu
 void *live_time_probes[10]{},*live_count_probes[10]{};
 int live_time_len=0,live_count_len=0,live_probe_wait=0;
 float live_time_w=0,live_count_w=0;
-int live_cached_corner=-1;float live_cached_width=-1;
-bool live_background_ready=false;
+int live_ready_corner=-1;float live_ready_width=-1;
+int live_req_corner=-1;float live_req_width=-1;
+bool live_background_ready=false,live_io_in_flight=false;
+std::uint64_t live_retry_at=0,live_retry_delay=60;
+constexpr std::uint64_t kLiveRetryMin=60,kLiveRetryMax=960;
 char live_image_path[200]{};
 // Bounded single-slot SPSC handoff for LIVE pill PNG generation (UI thread never writes files).
 struct LiveRasterReq {
     std::uint64_t gen=0;
     int corner=0,width_half=0;
+    float width=0;
     pill::Shape shape{};
 };
 struct LiveRasterRes {
     std::uint64_t gen=0;
+    int corner=0;
+    float width=0;
     bool ok=false;
     char path[200]{};
 };
@@ -1137,30 +1145,58 @@ void place_timer(Builder& b){
 bool live_raster_io(const LiveRasterReq& req,char (&out)[200]){
     out[0]=0;
 #ifndef LIVE_PILL_HOST
-    (void)mkdir("/user/data/dcord",0700);
-    (void)mkdir("/user/data/dcord/overlay",0700);
+    (void)::mkdir("/user/data/dcord",0700);
+    (void)::mkdir("/user/data/dcord/overlay",0700);
 #endif
-    (void)mkdir(LIVE_PILL_DIR,0700);
+    (void)::mkdir(LIVE_PILL_DIR,0700);
+    // Use existing open(O_NOFOLLOW)+fstat imports instead of lstat/fdopen/errno.
+    const int dir_fd=::open(LIVE_PILL_DIR,O_RDONLY|O_NONBLOCK|O_NOFOLLOW);
+    if(dir_fd<0)return false;
     struct stat directory{};
-    if(stat(LIVE_PILL_DIR,&directory)!=0||!S_ISDIR(directory.st_mode))return false;
+    const bool is_dir=::fstat(dir_fd,&directory)==0&&S_ISDIR(directory.st_mode);
+    ::close(dir_fd);
+    if(!is_dir)return false;
     char next[200],temp[208];
     // Half-pixel units preserve the exact layout width in a bounded integer key.
     const int n=std::snprintf(next,sizeof next,"%s/%016llx_%d_%d.png",LIVE_PILL_DIR,
         (unsigned long long)OVERLAY_BUILD,req.corner,req.width_half);
     if(n<0||std::size_t(n)>=sizeof next)return false;
     struct stat info{};
-    if(stat(next,&info)!=0){
-        const int t=std::snprintf(temp,sizeof temp,"%s.tmp",next);
-        if(t<0||std::size_t(t)>=sizeof temp)return false;
-        // Reject a pre-existing temp symlink/non-regular entry before opening it.
-        if(stat(temp,&info)==0&&!S_ISREG(info.st_mode))return false;
-        FILE* f=std::fopen(temp,"wb");if(!f)return false;
-        bool ok=pill::png(f,req.shape);
-        if(std::fflush(f)!=0)ok=false;
-        if(std::fclose(f)!=0)ok=false;
-        if(ok)ok=std::rename(temp,next)==0;
-        if(!ok){std::remove(temp);return false;}
-    }else if(!S_ISREG(info.st_mode)||info.st_size<=0)return false;
+    const int existing=::open(next,O_RDONLY|O_NONBLOCK|O_NOFOLLOW);
+    if(existing>=0){
+        const bool valid=::fstat(existing,&info)==0&&S_ISREG(info.st_mode)&&info.st_size>0;
+        ::close(existing);
+        if(!valid)return false;
+        std::snprintf(out,sizeof out,"%s",next);return true;
+    }
+    if(::stat(next,&info)==0)return false; // symlink or non-openable entry at destination
+    const int t=std::snprintf(temp,sizeof temp,"%s.tmp",next);
+    if(t<0||std::size_t(t)>=sizeof temp)return false;
+    int tfd=::open(temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+    if(tfd<0){
+        // Only remove a stale regular temp file; reject pre-existing symlinks/FIFOs/dirs.
+        const int stale=::open(temp,O_RDONLY|O_NONBLOCK|O_NOFOLLOW);
+        if(stale<0)return false;
+        const bool regular=::fstat(stale,&info)==0&&S_ISREG(info.st_mode);
+        ::close(stale);
+        if(!regular||std::remove(temp)!=0)return false;
+        tfd=::open(temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+        if(tfd<0)return false;
+    }
+    struct stat created{};
+    const bool created_ok=::fstat(tfd,&created)==0&&S_ISREG(created.st_mode);
+    ::close(tfd);
+    if(!created_ok){std::remove(temp);return false;}
+    FILE* f=std::fopen(temp,"wb");
+    if(!f){std::remove(temp);return false;}
+    struct stat opened{};
+    bool ok=::fstat(fileno(f),&opened)==0&&S_ISREG(opened.st_mode)&&
+        opened.st_dev==created.st_dev&&opened.st_ino==created.st_ino;
+    if(ok)ok=pill::png(f,req.shape);
+    if(std::fflush(f)!=0)ok=false;
+    if(std::fclose(f)!=0)ok=false;
+    if(ok)ok=std::rename(temp,next)==0;
+    if(!ok){std::remove(temp);return false;}
     std::snprintf(out,sizeof out,"%s",next);return true;
 }
 void poll_live_io(Builder& b){
@@ -1168,10 +1204,17 @@ void poll_live_io(Builder& b){
         const LiveRasterRes res=live_io_res;
         live_io_state.store(0,std::memory_order_release);
         if(res.gen==live_want_gen){
+            live_io_in_flight=false;
             if(res.ok&&live_background&&b.set_image(live_background,res.path)){
-                live_background_ready=true;
+                live_ready_corner=res.corner;live_ready_width=res.width;
+                live_background_ready=true;live_retry_at=0;live_retry_delay=kLiveRetryMin;
                 std::snprintf(live_image_path,sizeof live_image_path,"%s",res.path);
-            }else live_background_ready=false;
+            }else{
+                live_ready_corner=-1;live_ready_width=-1;
+                live_background_ready=false;
+                live_retry_at=frame_now+live_retry_delay;
+                live_retry_delay=live_retry_delay*2>kLiveRetryMax?kLiveRetryMax:live_retry_delay*2;
+            }
             const bool live_on=!open&&st.state!='x'&&st.live[0];
             show(b,live_background,live_on&&live_background_ready);
         }
@@ -1187,14 +1230,22 @@ Color pill_color(pill::Id r,pill::Id g,pill::Id b,pill::Id a){
 }
 void place_live(Builder& b){
     const auto layout=pill::layout(st.set[kPillCorner],pill::get(pill::InsetX),pill::get(pill::InsetY),live_time_w,live_count_w);
-    if(layout.corner!=live_cached_corner||layout.background.w!=live_cached_width){
-        live_cached_corner=layout.corner;live_cached_width=layout.background.w;
+    const bool key_changed=layout.corner!=live_req_corner||layout.background.w!=live_req_width;
+    if(key_changed){
+        live_req_corner=layout.corner;live_req_width=layout.background.w;
+        live_retry_at=0;live_retry_delay=kLiveRetryMin;
+    }
+    const bool need_raster=live_background&&
+        (!live_background_ready||layout.corner!=live_ready_corner||layout.background.w!=live_ready_width);
+    if(need_raster&&(key_changed||(!live_io_in_flight&&!live_want_pending&&frame_now>=live_retry_at))){
         // Keep the previous background shown until the new PNG replaces it: no flicker.
-        if(live_background){
-            live_want_req=LiveRasterReq{++live_want_gen,layout.corner,int(layout.background.w*2),
-                pill::shape(layout.background.w,layout.divider_x,layout.corner)};
-            live_want_pending=true;
-        }
+        live_want_req=LiveRasterReq{++live_want_gen,layout.corner,int(layout.background.w*2),layout.background.w,
+            pill::shape(layout.background.w,layout.divider_x,layout.corner)};
+        live_want_pending=true;
+        live_io_in_flight=true;
+    }else if(key_changed&&live_io_in_flight){
+        // Returning to the already-ready key cancels an obsolete in-flight response.
+        ++live_want_gen;live_want_pending=false;live_io_in_flight=false;
     }
     poll_live_io(b);
     // Raster failure must not hide native labels/icons or display an old-corner shape.
@@ -1371,7 +1422,9 @@ void reset(){
     for(void*& w:live_time_probes)w=nullptr;
     for(void*& w:live_count_probes)w=nullptr;
     live_time_len=live_count_len=live_probe_wait=0;live_time_w=live_count_w=0;
-    live_cached_corner=-1;live_cached_width=-1;live_background_ready=false;live_image_path[0]=0;
+    live_ready_corner=-1;live_ready_width=-1;live_req_corner=-1;live_req_width=-1;
+    live_background_ready=false;live_io_in_flight=false;live_retry_at=0;live_retry_delay=kLiveRetryMin;
+    live_image_path[0]=0;
     live_io_state.store(0,std::memory_order_relaxed);live_io_req=LiveRasterReq{};live_io_res=LiveRasterRes{};
     live_want_gen=0;live_want_pending=false;live_want_req=LiveRasterReq{};
     for(int i=0;i<kRows;i++)row_bg[i]=row_avatar[i]=row_ring[i]=row_name[i]=row_icon[i]=nullptr;
@@ -1629,6 +1682,10 @@ void kb_pad(std::uint32_t down,float lx,float ly,Builder& b){
     render_kb(b);
 }
 
+void mark_mentions_seen(Builder& b){
+    if(open&&!settings&&page==2&&chat.unseen>0){chat.unseen=0;b.send("seen");}
+}
+
 // The mini settings' buttons. ponytail: the D-pad only; the stick moves the call page's tiles.
 void settings_pad(std::uint32_t down,Builder& b){
     if(settings_help){
@@ -1672,7 +1729,7 @@ void settings_pad(std::uint32_t down,Builder& b){
                 if(option>=st.devices||std::strcmp(st.dev_addr[option],st.connected))b.send(command);}
             expanded=false;}
         render(b);return;}
-    if(down&kCircle){settings=false;render(b);return;}
+    if(down&kCircle){settings=false;mark_mentions_seen(b);render(b);return;}
     const int switch_tab=((down&kR1)?1:0)-((down&kL1)?1:0);
     if(switch_tab){tab=((tab+switch_tab)%kTabCount+kTabCount)%kTabCount;row=0;render(b);return;}
     const int n=rows_in(t);
@@ -1718,7 +1775,7 @@ void on_gesture(Gesture gesture,Builder& b){
 void set_page(int to,Builder& b){
     if(to!=page){reveal=2;pill_from=pill_x<0?pill_target():pill_x;slide_t=0;}
     page=to;
-    if(page==2&&chat.unseen>0){chat.unseen=0;b.send("seen");}
+    mark_mentions_seen(b);
     render(b);
 }
 
@@ -1768,7 +1825,7 @@ void on_pad(std::uint32_t down,float lx,float ly,Builder& b){
     if(!open||recording||record_release||combo_save)return;
     const bool repeated=down&kPadRepeat;down&=~kPadRepeat; // the engine's repeat of a held button
     if(kb){kb_pad(down,lx,ly,b);return;}
-    if(down&kOptionsButton){settings=!settings;settings_help=false;tab=row=0;expanded=false;render(b);return;}
+    if(down&kOptionsButton){settings=!settings;settings_help=false;tab=row=0;expanded=false;mark_mentions_seen(b);render(b);return;}
     if(settings){settings_pad(down,b);return;}
     if(down&kCircle){on_gesture(Gesture::Chord,b);return;}
     if(down&(kL1|kR1)){ // a held L1/R1 does not cycle the tabs: only new presses switch
@@ -1799,7 +1856,9 @@ void on_text(const char* line,Builder& b){
     if(now[0]&&now[1]&&now[2]&&now[3]>='0'&&now[3]<='9')std::memmove(now+3,now+4,std::strlen(now+4)+1);
     const bool same=!std::strcmp(now,seen);
     std::snprintf(seen,sizeof seen,"%s",now);
-    if(same&&!combo_save&&st.state!='x'){alive_at=frame_now;return;}
+    bool pending_expired=false;
+    for(const Pending& p:pending)if(p.until&&frame_now>=p.until){pending_expired=true;break;}
+    if(same&&!combo_save&&!pending_expired&&st.state!='x'){alive_at=frame_now;return;}
     const int hold=st.set[5];
     overlay::hook_diag::stage(overlay::hook_diag::text_feed,3); // state parse
     if(!parse(line,st))return;
@@ -1859,7 +1918,7 @@ void on_chat(const char* feed,Builder& b){
     men_sel=0;
     for(int i=0;i<chat.nmen;i++)if(!std::strcmp(chat.men[i].id,sel)){men_sel=i;break;}
     if(chat.nmen)std::snprintf(men_id,sizeof men_id,"%s",chat.men[men_sel].id);else{men_id[0]=0;men_top=0;}
-    if(open&&page==2&&chat.unseen>0){chat.unseen=0;b.send("seen");} // read as they come in
+    mark_mentions_seen(b); // read as they come in while Mentions is visible
     overlay::hook_diag::stage(overlay::hook_diag::chat_feed,5); // widget updates
     render(b);
     overlay::hook_diag::stage(overlay::hook_diag::chat_feed,6); // widget updates returned
@@ -1890,6 +1949,8 @@ void on_tick(std::uint64_t frame,Builder& b){
         b.set_rect(tab_on,{pill_x,kStripY+4,167,56});}
     if(reveal&&open&&!--reveal)render(b); // the content, laid out by now
     poll_live_io(b);
+    if(!open&&st.state!='x'&&st.live[0]&&!live_io_in_flight&&!live_want_pending&&live_retry_at&&frame_now>=live_retry_at)
+        place_live(b);
     if(live_probe_wait&&!open&&st.state!='x'&&st.live[0]&&!--live_probe_wait){
         float tw=0,cw=0;
         for(int i=0;i<10;i++){
@@ -1917,6 +1978,8 @@ bool pump_io(){
     if(live_io_state.load(std::memory_order_acquire)!=1)return false;
     live_io_res.ok=live_raster_io(live_io_req,live_io_res.path);
     live_io_res.gen=live_io_req.gen;
+    live_io_res.corner=live_io_req.corner;
+    live_io_res.width=live_io_req.width;
     live_io_state.store(2,std::memory_order_release);
     return true;
 }

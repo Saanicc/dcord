@@ -260,16 +260,25 @@ static intptr_t commonfps_stable_elfldr_load_validated(pid_t pid, uint8_t* elf, 
     const int prot = PROT_READ | PROT_WRITE;
     ctx.base_addr = 0;
 
-    ctx.base_addr = pt_mmap(
+    pt_call_result map_res = {0, -1};
+    const int map_rc = pt_mmap_ex(
         pid,
         ctx.base_addr,
         ctx.base_size,
         prot,
         flags,
         -1,
-        0);
-    if (ctx.base_addr == -1)
+        0,
+        &map_res);
+    if (map_res.completed && map_res.value > 0)
+        ctx.base_addr = (intptr_t)map_res.value;
+    if (map_rc != 0 || ctx.base_addr <= 0) {
+        if (ctx.base_addr > 0 && !pt_regs_dirty()) {
+            if (pt_munmap_cleanup(pid, ctx.base_addr, ctx.base_size))
+                puts("ELF loader: failed mapping cleanup");
+        }
         return 0;
+    }
 
     if (commonfps_trace_continue(pid) != 0)
         error = -1;

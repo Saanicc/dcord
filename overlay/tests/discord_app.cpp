@@ -81,6 +81,7 @@ bool ends(const char* s,const char* tail){
 
 int main(){
     using namespace oui::app;
+    using oui::app::open; // disambiguate from POSIX ::open brought in by <fcntl.h>
     // A missing appended field keeps unity; future appended fields are ignored.
     State parsed;
     assert(parse("3|c|o|1||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|",parsed));
@@ -1094,6 +1095,92 @@ int main(){
         fail_send=false;
         on_tick(frame_now+30,b);
         assert(!audio_pick.active&&!std::strcmp(sent,"set microphone 4"));
+    }
+
+    // ---- Wave 4 regressions: R9-13, R9-16 ----
+    // R9-13: beat-only early return still expires pending settings after kPendingFrames.
+    {
+        reset();used=0;assert(build(b));
+        on_tick(100,b);
+        on_text("3|c1|o|0||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|0~~|",b);
+        on_gesture(oui::Gesture::Chord,b);
+        on_pad(kOptionsButton,0,0,b); // Voice tab, row 0 = mic_gain (5)
+        on_pad(kRight,0,0,b);assert(st.set[1]==6&&pending[1].until==100+kPendingFrames);
+        // Before expiry, beat-only line keeps optimistic value 6.
+        on_tick(150,b);
+        on_text("3|c2|o|0||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|0~~|",b);
+        assert(st.set[1]==6);
+        // After expiry, beat-only line reconciles back to core value 5.
+        on_tick(100+kPendingFrames,b);
+        on_text("3|c3|o|0||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|0~~|",b);
+        assert(st.set[1]==5&&pending[1].until==0);
+    }
+    // R9-13: "seen" is not sent while Settings covers Mentions, and sends once Settings closes.
+    {
+        reset();used=0;assert(build(b));
+        on_tick(100,b);
+        on_text("3|c|o|0||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|0~~|",b);
+        on_gesture(oui::Gesture::Chord,b);
+        on_pad(kL1,0,0,b);assert(page==2); // Mentions tab
+        on_pad(kOptionsButton,0,0,b);assert(settings&&page==2);
+        sent[0]=0;
+        on_chat("H\tc\t555\t#raid-night\tNight Shift\t\t2\t\n"
+                "N\t901\t555\tNight Shift \xc2\xb7 #raid-night\t\tKenji\t1m\thi\n",b);
+        assert(sent[0]==0&&chat.unseen==2);
+        // Closing Settings back to Mentions marks mentions seen.
+        on_pad(kCircle,0,0,b);
+        assert(!settings&&page==2&&!std::strcmp(sent,"seen")&&chat.unseen==0);
+    }
+    // R9-13 (no-follow raster) & R9-16 (transient failure retries with bounded backoff).
+    {
+        char sym_dir[160],real_dir[160],victim[180];
+        std::snprintf(real_dir,sizeof real_dir,"%s/real_pill",temp_dir);
+        std::snprintf(sym_dir,sizeof sym_dir,"%s/sym_pill",temp_dir);
+        std::snprintf(victim,sizeof victim,"%s/victim.txt",temp_dir);
+        assert(mkdir(real_dir,0700)==0);
+        assert(symlink(real_dir,sym_dir)==0);
+        touch("victim.txt");
+        // Symlinked cache directory must be rejected.
+        std::snprintf(pill_test_dir,sizeof pill_test_dir,"%s",sym_dir);
+        reset();used=0;assert(build(b));
+        on_tick(100,b);
+        on_text("3|c|o|0|12:34|5|Call|||0.5.5.0.0.3.1.1.1.0.0.1.1|0~~|",b);
+        assert(pump_io());on_tick(101,b);
+        on_tick(102,b);on_tick(103,b); // finish 3-frame font-probe measurement
+        while(pump_io())poll_live_io(b);
+        assert(!live_background_ready&&!w(live_background)->visible&&live_probe_wait==0);
+        assert(unlink(sym_dir)==0);
+        // Symlinked temp file inside real directory must be rejected without clobbering victim.
+        std::snprintf(pill_test_dir,sizeof pill_test_dir,"%s",real_dir);
+        const auto layout=pill::layout(1,0,0,live_time_w,live_count_w);
+        char temp_sym[256];
+        std::snprintf(temp_sym,sizeof temp_sym,"%s/%016llx_%d_%d.png.tmp",
+            real_dir,(unsigned long long)OVERLAY_BUILD,layout.corner,int(layout.background.w*2));
+        assert(symlink(victim,temp_sym)==0);
+        // R9-16: same layout key retries after bounded backoff once obstacle is removed.
+        const std::uint64_t retry1=live_retry_at;
+        assert(retry1==103+kLiveRetryMin);
+        on_tick(retry1-1,b);
+        assert(!pump_io()); // still inside backoff window
+        on_tick(retry1,b);
+        assert(pump_io()); // retry attempted, hits temp symlink and fails cleanly
+        on_tick(retry1+1,b);
+        assert(!live_background_ready);
+        // Verify victim file untouched.
+        FILE* vf=std::fopen(victim,"rb");assert(vf);
+        char vbuf[16]{};assert(std::fread(vbuf,1,sizeof vbuf-1,vf)==8&&!std::strcmp(vbuf,"sentinel"));
+        std::fclose(vf);
+        assert(unlink(temp_sym)==0);
+        // Second failure doubled backoff to 2*kLiveRetryMin; advancing past it succeeds.
+        const std::uint64_t retry2=live_retry_at;
+        assert(retry2==retry1+1+kLiveRetryMin*2);
+        on_tick(retry2-1,b);
+        assert(!pump_io());
+        on_tick(retry2,b);
+        assert(pump_io());
+        on_tick(retry2+1,b);
+        assert(live_background_ready&&w(live_background)->visible&&live_image_path[0]);
+        assert(unlink(live_image_path)==0&&rmdir(real_dir)==0);
     }
 
     // Bounded removal of this test's own flat temporary cache .
