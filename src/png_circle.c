@@ -169,7 +169,8 @@ static int chunk(FILE *f, const char *kind, const unsigned char *data, uint32_t 
     put32(head, len);
     memcpy(head + 4, kind, 4);
     uLong crc = crc32(0, head + 4, 4);
-    crc = crc32(crc, data, len);
+    if (len)
+        crc = crc32(crc, data, len);
     unsigned char tail[4];
     put32(tail, (uint32_t)crc);
     return fwrite(head, 1, 8, f) == 8 && (!len || fwrite(data, 1, len, f) == len) && fwrite(tail, 1, 4, f) == 4 ? 0 : -1;

@@ -17,16 +17,25 @@ extern const char *data_test_fail_publish;
 extern const char *data_test_fail_lstat, *data_test_fail_mkdir;
 extern const char *data_test_fail_unlink;
 extern int data_test_fail_errno;
+extern int data_test_fail_fsync_file;
+extern int data_test_fail_fsync_dir;
+extern int data_test_fail_fsync_dir_on_marker;
+extern const char *data_test_marker_path;
+extern unsigned data_test_fsync_file_hits;
+extern unsigned data_test_fsync_dir_hits;
 extern unsigned data_test_unsupported_at_calls;
 extern unsigned data_test_missing_unlink_hits;
 
 static int publish_error_logged;
+static int stalled_audit_logged;
 static const char *unknown_call, *unknown_path;
 static int unknown_error_logged;
 void status_log(const char *line)
 {
     if (strstr(line, "rollback rename .rollback-copy-v1-stage to") && strstr(line, "errno 5"))
         publish_error_logged = 1;
+    if (strstr(line, "INFO stalled sink audit"))
+        stalled_audit_logged = 1;
     if (unknown_call && unknown_path && strstr(line, unknown_call) &&
         strstr(line, unknown_path) && strstr(line, "errno unknown"))
         unknown_error_logged = 1;
@@ -245,6 +254,41 @@ static void migration(const char *root)
     assert(lstat(old, &legacy) == 0 && S_ISDIR(legacy.st_mode));
     remove_all(old);
     remove_all(current);
+
+    // R11-25 (option B): migration with failed snapshot publication continues with current,
+    // reports rollback not ready, retries on later starts, and unlocks once complete.
+    assert(mkdir(old, 0700) == 0);
+    put(old, "token", "migrated-secret");
+    data_test_fail_publish = old;
+    int migrated_flags = data_prepare(old, current);
+    assert(migrated_flags == (DATA_MIGRATED | DATA_COPY_FAILED) && !data_rollback_ready(migrated_flags));
+    same_text(current, "token", "migrated-secret");
+    assert(!present(root, "old") && !present(current, ".rollback-copy-v1"));
+    int retry_flags = data_prepare(old, current);
+    assert(retry_flags == DATA_COPY_FAILED && !data_rollback_ready(retry_flags));
+    data_test_fail_publish = NULL;
+    retry_flags = data_prepare(old, current);
+    assert(retry_flags == DATA_COPIED && data_rollback_ready(retry_flags));
+    same_text(old, "token", "migrated-secret");
+    assert(present(current, ".rollback-copy-v1"));
+    remove_all(old);
+    remove_all(current);
+
+    // A stray non-directory blocking the legacy path is left untouched and keeps rollback gated.
+    assert(mkdir(current, 0700) == 0);
+    put(current, "token", "stray-check");
+    put(root, "old", "stray file");
+    int stray_flags = data_prepare(old, current);
+    assert(stray_flags == (DATA_BOTH_EXIST | DATA_COPY_FAILED) && !data_rollback_ready(stray_flags));
+    same_text(root, "old", "stray file");
+    assert(!present(current, ".rollback-copy-v1"));
+    assert(unlink(old) == 0);
+    stray_flags = data_prepare(old, current);
+    assert(stray_flags == DATA_COPIED && data_rollback_ready(stray_flags));
+    same_text(old, "token", "stray-check");
+    assert(present(current, ".rollback-copy-v1"));
+    remove_all(old);
+    remove_all(current);
 }
 
 static void unknown_errors(const char *root)
@@ -371,6 +415,34 @@ static void rotation(const char *root)
     assert(fgets(audit_line, sizeof audit_line, audit) && !strcmp(audit_line, entry));
     fclose(audit);
     assert(pthread_mutex_unlock(&queue_lock) == 0);
+    // R11-20: log_info_printf must not block indefinitely when file_lock is held.
+    {
+        int saved_wait = log_info_wait_ms;
+        log_info_wait_ms = 40;
+        stalled_audit_logged = 0;
+        assert(pthread_mutex_lock(&file_lock) == 0);
+        off_t before = bytes(active);
+        alarm(2);
+        log_info_printf("stalled sink audit");
+        alarm(0);
+        assert(bytes(active) == before && stalled_audit_logged == 1);
+        assert(pthread_mutex_unlock(&file_lock) == 0);
+        log_info_wait_ms = saved_wait;
+    }
+    // R1-11: log_flush drains queued LOG lines to core.log within its timeout.
+    {
+        LOG("flush-test-marker-r1-11");
+        log_flush(1000);
+        FILE *fl = fopen(active, "r");
+        assert(fl);
+        char buf[512];
+        int found = 0;
+        while (fgets(buf, sizeof buf, fl))
+            if (strstr(buf, "flush-test-marker-r1-11"))
+                found = 1;
+        fclose(fl);
+        assert(found);
+    }
     pthread_t threads[4];
     for (int i = 0; i < 4; i++)
         assert(pthread_create(&threads[i], NULL, write_lines, NULL) == 0);
@@ -628,6 +700,24 @@ static void cleanup(const char *root)
     assert(present(data, "vpad-probe.lock"));
     assert(rmdir(path) == 0);
     assert(data_cleanup(data, probe, legacy, assets) == 0);
+    // R11-21: a visible cleanup marker left after a failed directory fsync must resync
+    // the directory on retry instead of returning 0 while directory fsync still fails.
+    {
+        char marker[600];
+        snprintf(marker, sizeof marker, "%s/.cleanup-v1", data);
+        assert(unlink(marker) == 0);
+        data_test_marker_path = marker;
+        data_test_fail_fsync_dir_on_marker = 1;
+        assert(data_cleanup(data, probe, legacy, assets) == 1);
+        assert(present(data, ".cleanup-v1")); // renamed in place, but dir fsync failed
+        // While dir fsync still fails, existing marker must NOT be accepted as durable.
+        assert(data_cleanup(data, probe, legacy, assets) == 1);
+        data_test_fail_fsync_dir_on_marker = 0;
+        data_test_marker_path = NULL;
+        data_test_fsync_dir_hits = 0;
+        assert(data_cleanup(data, probe, legacy, assets) == 0);
+        assert(data_test_fsync_dir_hits > 0);
+    }
     protected_data(data, assets);
     close(live_worker);
     remove_all(data);
@@ -657,6 +747,20 @@ static void tv_marker(const char *directory)
     assert(data_tv_muted(directory, -1) == -1); // refuse non-regular markers
     assert(data_tv_muted(directory, 1) == -1);
     assert(rmdir(path) == 0);
+    // R11-19: failed file/dir fsync must not be bypassed by marker presence on retry.
+    data_test_fail_fsync_file = 1;
+    assert(data_tv_muted(directory, 1) == -1);
+    assert(present(directory, "tv-muted")); // file created, file fsync failed
+    assert(data_tv_muted(directory, 1) == -1); // retry must still resync and fail
+    data_test_fail_fsync_file = 0;
+    data_test_fail_fsync_dir = 1;
+    assert(data_tv_muted(directory, 1) == -1); // containing directory fsync must succeed
+    data_test_fail_fsync_dir = 0;
+    data_test_fsync_file_hits = 0;
+    data_test_fsync_dir_hits = 0;
+    assert(data_tv_muted(directory, 1) == 1);
+    assert(data_test_fsync_file_hits > 0 && data_test_fsync_dir_hits > 0);
+    assert(data_tv_muted(directory, 0) == 0);
 }
 
 int main(void)

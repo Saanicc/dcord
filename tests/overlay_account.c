@@ -693,6 +693,25 @@ int main(void)
         assert(lc_launch_calls == 1 && lc.launched && !lc.reload_at && !lc.reload_toggle_gen);
     }
 
+    // R12-3: FIFOs at overlay runtime file paths must fail immediately without blocking.
+    {
+        char fdir[] = "/tmp/overlay-fifo-XXXXXX";
+        assert(mkdtemp(fdir));
+        char fifo[256];
+        snprintf(fifo, sizeof fifo, "%s/runtime.bin", fdir);
+        assert(mkfifo(fifo, 0600) == 0);
+        char cmd_text[64], out_text[64], out_chan[32];
+        alarm(2);
+        assert(overlay_read_command(fifo, cmd_text, sizeof cmd_text) == 0);
+        assert(overlay_read_outbox(fifo, out_text, sizeof out_text, out_chan, sizeof out_chan) == 0);
+        pthread_mutex_lock(&status_mu);
+        status_last_ok = 0;
+        pthread_mutex_unlock(&status_mu);
+        assert(running_at(fifo, 5000) == 0);
+        alarm(0);
+        assert(unlink(fifo) == 0 && rmdir(fdir) == 0);
+    }
+
     puts("overlay account reset, fetch merge/selection, cmd EOF, status freshness, bounded post queue and worker lifecycle passed");
     return 0;
 }

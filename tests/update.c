@@ -37,6 +37,7 @@ static int update_test_statvfs(const char *path, struct statvfs *fs);
 
 #include <mbedtls/ecdsa.h>
 
+#include "data_paths.h"
 #include "tls.h"
 
 // Faults are one-shot, so undo can complete after the failing operation.
@@ -1007,6 +1008,91 @@ static void flow(void)
     wait_for("available", 0);
 }
 
+// R11-25 (option B): if migration's rollback snapshot cannot be created or published,
+// keep starting from current, retry on later starts, and hide/refuse Previous version
+// until the snapshot is verified complete.
+static void rollback_snapshot_gate(void)
+{
+    char legacy[200], current[200], path[400];
+    snprintf(legacy, sizeof legacy, "%s/r11-25-legacy", tmp);
+    snprintf(current, sizeof current, "%s/r11-25-current", tmp);
+    assert(mkdir(legacy, 0700) == 0);
+    snprintf(path, sizeof path, "%s/token-1234", legacy);
+    put_file(path, "migrated-token");
+    // An allowlisted symlink forces rollback_publish() to fail after migration.
+    snprintf(path, sizeof path, "%s/prefs-unsafe", legacy);
+    assert(symlink("/missing-private-source", path) == 0);
+
+    int flags = data_prepare(legacy, current);
+    assert((flags & DATA_MIGRATED) && (flags & DATA_COPY_FAILED) && !(flags & DATA_FAILED));
+    assert(!data_rollback_ready(flags));
+    assert(!exists(legacy));
+    snprintf(path, sizeof path, "%s/token-1234", current);
+    assert(has(path, "migrated-token"));
+
+    // Prepare a real done journal with previous/ = 0.4.0 while installed = 0.5.0.
+    folders("0.4.0", "0.5.0", 0);
+    assert(swap_in(0) == 0);
+    assert(journal_write("done", "0.5.0", "0.4.0") == 0);
+    set_state("none", NULL);
+    update_set_rollback_ready(data_rollback_ready(flags));
+    load_previous();
+    assert(strcmp(u.previous, "0.4.0") == 0);
+
+    // Settings > Previous version is unavailable and update_restore() refuses.
+    cJSON *j = update_json();
+    assert(j);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "previous")), "") == 0);
+    assert(cJSON_IsFalse(cJSON_GetObjectItem(j, "rollback_ready")));
+    cJSON_Delete(j);
+    assert(update_restore() == -1);
+    assert(strcmp(u.state, "none") == 0 && u.want_restore == 0);
+    go_back();
+    assert(strcmp(u.state, "none") == 0 && app_has("eboot.bin", "new boot") && app_has("version.txt", "0.5.0"));
+    char st[16], ver[64], from[64];
+    assert(journal_read(st, ver, from) == 0 && strcmp(st, "done") == 0);
+
+    // Retry while the blocker persists keeps starting from current with rollback disabled.
+    flags = data_prepare(legacy, current);
+    assert(flags == DATA_COPY_FAILED && !data_rollback_ready(flags));
+    update_set_rollback_ready(data_rollback_ready(flags));
+    assert(update_restore() == -1);
+    j = update_json();
+    assert(j && strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "previous")), "") == 0);
+    assert(cJSON_IsFalse(cJSON_GetObjectItem(j, "rollback_ready")));
+    cJSON_Delete(j);
+
+    // Once the blocker clears, a later start publishes and verifies the snapshot.
+    snprintf(path, sizeof path, "%s/prefs-unsafe", current);
+    assert(unlink(path) == 0);
+    flags = data_prepare(legacy, current);
+    assert(flags == DATA_COPIED && data_rollback_ready(flags));
+    struct stat lstat_buf;
+    assert(lstat(legacy, &lstat_buf) == 0 && S_ISDIR(lstat_buf.st_mode));
+    snprintf(path, sizeof path, "%s/token-1234", legacy);
+    assert(has(path, "migrated-token"));
+    snprintf(path, sizeof path, "%s/.rollback-copy-v1", current);
+    assert(exists(path));
+
+    // Rollback becomes available in update_json() and update_restore() succeeds.
+    update_set_rollback_ready(data_rollback_ready(flags));
+    j = update_json();
+    assert(j && strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "previous")), "0.4.0") == 0);
+    assert(cJSON_IsTrue(cJSON_GetObjectItem(j, "rollback_ready")));
+    cJSON_Delete(j);
+    assert(update_restore() == 0 && strcmp(u.state, "restoring") == 0 && u.want_restore == 1);
+    pthread_mutex_lock(&lock);
+    u.want_restore = 0;
+    pthread_mutex_unlock(&lock);
+    go_back();
+    assert(app_has("eboot.bin", "old boot") && app_has("version.txt", "0.4.0"));
+    assert(!exists(work) && !u.previous[0] && strcmp(u.state, "none") == 0 && !u.error[0]);
+
+    unlink(bad_file);
+    remove_tree(legacy);
+    remove_tree(current);
+}
+
 int main(void)
 {
     versions();
@@ -1032,6 +1118,7 @@ int main(void)
     notes_and_urls();
     small_stack();
     payload_names();
+    rollback_snapshot_gate();
     flow(); // last: its thread stays, waiting
     remove_tree(tmp);
     puts("update: versions, manifest, signature, zip, swap and undo, restore, notes, URLs, the thread passed");

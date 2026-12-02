@@ -15,4 +15,5 @@ int web_app_on_screen(void); // the app asked something in the last few seconds
 int core_sign_out(void);         // main.c: ends the session with Discord; 0 when it did
 void core_quit(int forget_token); // main.c: teardown; only the web_begin_quit winner calls this
 int web_begin_quit(void);         // publish quitting atomically; 1 for the sole teardown owner
+void web_drain_requests(int timeout_ms); // wait for in-flight request handlers before teardown
 void core_end_calls(void);        // main.c: stops Go Live (controller back) and leaves the call

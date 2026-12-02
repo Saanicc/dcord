@@ -108,6 +108,13 @@ int ws_open(ws_conn *ws, const char *url)
     return 0;
 }
 
+int ws_open_cancel(ws_conn *ws, const char *url, tls_cancel_fn cancel, void *ctx)
+{
+    (void)cancel;
+    (void)ctx;
+    return ws_open(ws, url);
+}
+
 static int sent_self_mute;
 
 int ws_send(ws_conn *ws, int opcode, const void *data, size_t len)
@@ -203,6 +210,46 @@ int main(void)
     int64_t t = now_ms();
     assert(run_connection(&z) == 0);
     assert(heartbeats == 1 && elapsed_since(t) >= 1000 && elapsed_since(t) < 4000);
+
+    // R14-12: ghost DM call from our previous gateway session is left on CALL_CREATE and READY.calls,
+    // while another device's session is left alone.
+    {
+        char dir[] = "/tmp/gateway-ghost-XXXXXX";
+        assert(mkdtemp(dir));
+        voice_set_session_dir(dir);
+        char sfile[256];
+        snprintf(sfile, sizeof sfile, "%s/voice_session", dir);
+        FILE *sf = fopen(sfile, "w");
+        assert(sf && fputs("old-sess-1", sf) >= 0 && fclose(sf) == 0);
+        assert(on_message(&g, "{\"op\":0,\"s\":10,\"t\":\"READY\",\"d\":{\"session_id\":\"new-sess-2\","
+                              "\"resume_gateway_url\":\"wss://r.example\",\"user\":{\"id\":\"42\"},"
+                              "\"guilds\":[]}}") == 0);
+        voice_op4 op;
+        assert(!voice_take_request(&op)); // no ghost in guilds
+        // Another device's session must NOT trigger a leave.
+        assert(on_message(&g, "{\"op\":0,\"s\":11,\"t\":\"CALL_CREATE\",\"d\":{\"channel_id\":\"900\","
+                              "\"voice_states\":[{\"user_id\":\"42\",\"session_id\":\"phone-sess\"}]}}") == 0);
+        assert(!voice_take_request(&op));
+        // Our previous crashed run's session in CALL_CREATE MUST queue a DM leave.
+        assert(on_message(&g, "{\"op\":0,\"s\":12,\"t\":\"CALL_CREATE\",\"d\":{\"channel_id\":\"900\","
+                              "\"voice_states\":[{\"user_id\":\"42\",\"session_id\":\"old-sess-1\"}]}}") == 0);
+        assert(voice_take_request(&op) && op.guild[0] == 0 && op.channel[0] == 0);
+        // Once handled, a duplicate CALL_CREATE does not queue another leave.
+        assert(on_message(&g, "{\"op\":0,\"s\":13,\"t\":\"CALL_CREATE\",\"d\":{\"channel_id\":\"900\","
+                              "\"voice_states\":[{\"user_id\":\"42\",\"session_id\":\"old-sess-1\"}]}}") == 0);
+        assert(!voice_take_request(&op));
+        // Ghost DM call directly inside READY.calls also queues a DM leave.
+        sf = fopen(sfile, "w");
+        assert(sf && fputs("old-sess-3", sf) >= 0 && fclose(sf) == 0);
+        assert(on_message(&g, "{\"op\":0,\"s\":14,\"t\":\"READY\",\"d\":{\"session_id\":\"new-sess-4\","
+                              "\"resume_gateway_url\":\"wss://r.example\",\"user\":{\"id\":\"42\"},"
+                              "\"guilds\":[],\"calls\":[{\"channel_id\":\"901\","
+                              "\"voice_states\":[{\"user_id\":\"42\",\"session_id\":\"old-sess-3\"}]}]}}") == 0);
+        assert(voice_take_request(&op) && op.guild[0] == 0 && op.channel[0] == 0);
+        voice_set_session_dir(NULL);
+        unlink(sfile);
+        rmdir(dir);
+    }
 
     title_names();
     char out[512];

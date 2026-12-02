@@ -4,6 +4,7 @@
 #include "../../src/voice_relay.h"
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 #include <atomic>
 #include <cstdarg>
@@ -310,4 +311,20 @@ static void jitter(){
     }
     assert(played>1800&&primes==1);
 }
-int main(){relay_test::hook_diagnostics();relay_test::ports();relay_test::mic_ownership();relay_test::bounded_connect();relay_test::teardown_result();framing();drift();priming();jitter();puts("PASS: relay MAIN-only safety, failure and reopen, fragmented/unknown/oversize frames, Q16 drift, phase continuity, queue cap, priming, jitter, dropout-only underruns");}
+// R12-3: overlay::read_file and overlay::read_regular must reject FIFOs without blocking.
+static void protocol_fifo_nonblocking(){
+    char dir[]="/tmp/overlay-proto-fifo-XXXXXX";
+    assert(mkdtemp(dir));
+    char fifo[256];
+    assert(overlay::path(fifo,sizeof fifo,dir,"status.bin"));
+    assert(mkfifo(fifo,0600)==0);
+    overlay::Status st{};
+    char raw[64];
+    std::size_t got=0;
+    alarm(2);
+    assert(!overlay::read_file(dir,"status.bin",st));
+    assert(!overlay::read_regular(fifo,raw,sizeof raw,got,false));
+    alarm(0);
+    assert(unlink(fifo)==0&&rmdir(dir)==0);
+}
+int main(){relay_test::hook_diagnostics();relay_test::ports();relay_test::mic_ownership();relay_test::bounded_connect();relay_test::teardown_result();framing();drift();priming();jitter();protocol_fifo_nonblocking();puts("PASS: relay MAIN-only safety, failure and reopen, fragmented/unknown/oversize frames, Q16 drift, phase continuity, queue cap, priming, jitter, dropout-only underruns");}

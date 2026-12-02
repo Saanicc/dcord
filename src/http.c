@@ -12,13 +12,20 @@
 #define API_BASE "/api/v9"
 #define HTTP_MAX_REPLY (16 << 20)
 
+// Overall monotonic transaction deadlines so slow trickling peers cannot hold
+// worker threads indefinitely under per-I/O timeouts.
+static int http_exchange_timeout_ms = 30000;
+static int http_download_small_timeout_ms = 60000;
+static int http_download_large_timeout_ms = 600000;
+
 // Sends head (and body) over a fresh TLS connection to host and reads the
 // whole reply (HTTP/1.0: no chunking, ends at close).
 static http_response exchange(const char *host, const char *head, size_t head_len, const char *body)
 {
     http_response res = {.status = -1};
+    const int64_t deadline = tls_now_ms() + http_exchange_timeout_ms;
     tls_conn c;
-    if (tls_connect(&c, host, "443") != 0) {
+    if (tls_connect_deadline(&c, host, "443", deadline) != 0) {
         tls_close(&c);
         return res;
     }
@@ -29,7 +36,12 @@ static http_response exchange(const char *host, const char *head, size_t head_le
 
     size_t len = 0, cap = 16384;
     char *buf = malloc(cap);
+    int failed = 0;
     for (int r; buf; len += (size_t)r) {
+        if (tls_now_ms() >= deadline) {
+            failed = 1;
+            break;
+        }
         if (cap - len < 4096) {
             char *p = cap < HTTP_MAX_REPLY ? realloc(buf, cap *= 2) : NULL; // no reply grows the core without end
             if (!p) {
@@ -40,12 +52,19 @@ static http_response exchange(const char *host, const char *head, size_t head_le
             }
             buf = p;
         }
-        if ((r = tls_read(&c, buf + len, cap - len - 1)) <= 0)
+        r = tls_read(&c, buf + len, cap - len - 1);
+        if (r < 0) {
+            failed = 1;
+            break;
+        }
+        if (r == 0)
             break;
     }
     tls_close(&c);
-    if (!buf)
+    if (!buf || failed) {
+        free(buf);
         return res;
+    }
     buf[len] = 0;
     res = http_parse_reply(buf, len);
     if (res.status < 0)
@@ -119,15 +138,17 @@ int http_split_url(const char *url, char host[256], char path[3072])
 
 // One GET: the head is read into buf, then the body goes to sink. 3xx: Location in loc.
 static int get_once(const char *host, const char *path, unsigned long long limit, http_sink sink, void *user,
-                    char *loc, size_t loc_cap)
+                    char *loc, size_t loc_cap, int64_t deadline)
 {
+    if (tls_now_ms() >= deadline)
+        return -1;
     char head[4096]; // GitHub's redirect carries a signed query of about 1 KB
     int n = snprintf(head, sizeof head, "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: */*\r\n\r\n", path,
                      host, USER_AGENT);
     if (n <= 0 || (size_t)n >= sizeof head)
         return -1;
     tls_conn c;
-    if (tls_connect(&c, host, "443") != 0 || tls_write_all(&c, head, (size_t)n) != 0) {
+    if (tls_connect_deadline(&c, host, "443", deadline) != 0 || tls_write_all(&c, head, (size_t)n) != 0) {
         tls_close(&c);
         return -1;
     }
@@ -136,7 +157,18 @@ static int get_once(const char *host, const char *path, unsigned long long limit
     char *end = NULL;
     int status = -1;
     unsigned long long got = 0;
-    for (int r; (r = tls_read(&c, buf + len, sizeof buf - 1 - len)) > 0;) {
+    for (;;) {
+        if (tls_now_ms() >= deadline) {
+            status = -1;
+            break;
+        }
+        int r = tls_read(&c, buf + len, sizeof buf - 1 - len);
+        if (r < 0) {
+            status = -1;
+            break;
+        }
+        if (r == 0)
+            break;
         len += (size_t)r;
         buf[len] = 0;
         if (!end) {
@@ -178,14 +210,18 @@ static int get_once(const char *host, const char *path, unsigned long long limit
 int http_get_url(const char *url, int (*allowed)(const char *host), unsigned long long limit, http_sink sink,
                  void *user)
 {
+    const int64_t deadline = tls_now_ms() +
+                             (limit <= (2u << 20) ? http_download_small_timeout_ms : http_download_large_timeout_ms);
     char host[256] = "", path[3072], loc[3072];
     snprintf(loc, sizeof loc, "%s", url);
     for (int hops = 0; hops < 4; hops++) {
+        if (tls_now_ms() >= deadline)
+            return -1;
         if (http_split_url(loc, host, path) != 0 || !allowed(host)) {
             LOG("http: refused %s", host);
             return -1;
         }
-        int status = get_once(host, path, limit, sink, user, loc, sizeof loc);
+        int status = get_once(host, path, limit, sink, user, loc, sizeof loc, deadline);
         if (status < 300 || status >= 400)
             return status;
     }

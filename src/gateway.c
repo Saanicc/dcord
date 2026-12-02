@@ -168,6 +168,10 @@ static void on_dispatch(gateway *g, const char *t, cJSON *d)
         voice_on_state(d);
     } else if (strcmp(t, "VOICE_SERVER_UPDATE") == 0) {
         voice_on_server(d);
+    } else if (strcmp(t, "CALL_CREATE") == 0) {
+        voice_on_call(d);
+        status_event();
+        LOG("gateway: %s s=%lld", t, (long long)g->seq);
     } else if (strncmp(t, "STREAM_", 7) == 0) {
         LOG("gateway: %s", t);
         stream_on_dispatch(t, d);

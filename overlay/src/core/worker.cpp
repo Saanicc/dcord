@@ -319,12 +319,11 @@ bool append_child(void* parent,void* child){
 // A feed file into out (NUL-terminated): false when it is missing, too long for limit, or holds a NUL.
 template<std::size_t Limit>bool load_feed(const char* name,char* out,std::size_t n){
     char p[256];if(!path(p,sizeof p,worker_dir,name))return false;
-    FILE* f=std::fopen(p,"rb");if(!f)return false;
     static char raw[Limit]; // UI thread only; the chat feed is too big for the stack
-    std::size_t got=std::fread(raw,1,sizeof raw,f);
+    std::size_t got=0;
     // A full buffer means the file is too long: never display a silent prefix.
-    bool ok=!std::ferror(f)&&got<sizeof raw&&!std::memchr(raw,0,got);
-    std::fclose(f);if(!ok||!got)return false;
+    bool ok=read_regular(p,raw,sizeof raw,got,false)&&got<sizeof raw&&!std::memchr(raw,0,got);
+    if(!ok||!got)return false;
     while(got&&(raw[got-1]=='\n'||raw[got-1]=='\r'))--got;
     if(got&&(raw[got-1]&0xc0)==0x80){ // may end inside a multi-byte sequence
         std::size_t run=1;

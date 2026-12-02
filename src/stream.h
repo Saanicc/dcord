@@ -8,6 +8,7 @@
 void stream_init(void);       // gives the broadcast (broadcast.h) its frame sink
 int stream_start(void);       // in a connected call; 0 when asked, -1 with stream_error()
 void stream_stop(void);
+int stream_wait_stopped(int timeout_ms); // wait up to timeout_ms for active stream thread to exit
 // Go Live on or off: the picture (broadcast.h) and Discord's side together. 0, or -1 with
 // *why set (bc_error() or stream_error()).
 int stream_golive(int on, const char **why);

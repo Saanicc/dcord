@@ -72,11 +72,11 @@ static void token_path(char *out, size_t cap)
 static void forget_token_files(void)
 {
     char path[64], name[32];
-    token_path(path, sizeof path);
-    remove(path);
     pthread_mutex_lock(&name_lock);
     snprintf(name, sizeof name, "%s", token_name);
     pthread_mutex_unlock(&name_lock);
+    snprintf(path, sizeof path, "%s/%s", DATA_DIR, name);
+    remove(path);
     snprintf(path, sizeof path, "/data/ps5-discord/%s", name);
     remove(path);
 }
@@ -160,6 +160,9 @@ static void end_calls(void)
         LOG("quit: the controller was not given back in 30 s");
     if (cv_holds_controller())
         LOG("quit: automatic controller audio did not release within 30 s");
+    // Drain cancelled voice and stream worker threads (bounded) before resetting or exiting.
+    (void)voice_wait_stopped(2000);
+    (void)stream_wait_stopped(2000);
 }
 
 void core_end_calls(void)
@@ -181,6 +184,7 @@ void core_quit(int forget_token)
     overlay_shutdown();
     if (forget_token)
         forget_token_files();
+    log_flush(500);
     _exit(0);
 }
 
@@ -275,8 +279,10 @@ static void *control_loop(void *arg)
             usleep(100000);
         if (fd < 0) {
             LOG("control: another core has the port, quitting");
-            if (web_begin_quit())
+            if (web_begin_quit()) {
+                web_drain_requests(5000);
                 core_quit(0);
+            }
             return NULL; // another thread already owns teardown
         }
         LOG("control: listening again");
@@ -338,6 +344,44 @@ static void on_crash(int sig, siginfo_t *info, void *context)
     _exit(128 + sig);
 }
 
+#ifdef __PROSPERO__
+// Startup breadcrumbs straight to klog (a crash after "starting" left no trace, 2026-11-29).
+#define BOOT_STEP(what) klog_printf("[discord] boot: %s\n", what)
+#else
+#define BOOT_STEP(what) ((void)0)
+#endif
+
+// Initialize TLS and the per-boot control key before starting detached C++/audio workers,
+// so early startup failures never tear down static globals used by running worker threads.
+static int init_core_subsystems(void)
+{
+    srand((unsigned)time(NULL) ^ (unsigned)getpid());
+    if (tls_global_init() != 0) {
+        LOG("tls init failed");
+        return -1;
+    }
+    LOG("starting, version %s", CORE_VERSION);
+    unsigned char raw[32];
+    if (tls_random(NULL, raw, sizeof raw) != 0) {
+        LOG("control: no random bytes for the key");
+        return -1;
+    }
+    BOOT_STEP("random ok");
+    if (core_key_make(APP_DIR, raw) != 0)
+        LOG("control: cannot write %s/control.key (errno %d): the app cannot reach the core", APP_DIR, errno);
+    BOOT_STEP("key written");
+    voice_init(DATA_DIR);
+    cv_init();
+    rp_init(DATA_DIR);
+    hs_init(DATA_DIR, APP_DIR "/firmware"); // the adapter firmware ships in the app
+    usb_headset_init();
+    ga_tv_start(DATA_DIR); // marker recovery waits until app startup is past
+    overlay_init(); // the in-game overlay's feed (overlay/)
+    chat_set_alert(app_alert);
+    stream_init();
+    return 0;
+}
+
 int main(void)
 {
 #ifdef __PROSPERO__
@@ -373,10 +417,10 @@ int main(void)
     status_reinstall_init("/user/appmeta/PPSA99072/param.json", APP_DIR "/sce_sys/param.json");
     if (migrated & DATA_MIGRATED)
         LOG("data: moved /data/ps5-discord to %s", DATA_DIR);
-    if (migrated & DATA_BOTH_EXIST)
+    if ((migrated & DATA_BOTH_EXIST) && !(migrated & DATA_COPY_FAILED))
         LOG("data: using %s; rollback copy present in /data/ps5-discord", DATA_DIR);
     if (migrated & DATA_COPY_FAILED)
-        LOG("data: rollback snapshot copy incomplete; continuing with %s; will retry", DATA_DIR);
+        LOG("data: rollback snapshot copy incomplete; continuing with %s; will retry (rollback disabled)", DATA_DIR);
     if (migrated & DATA_COPIED)
         LOG("data: real /data/ps5-discord rollback snapshot ready");
     (void)data_cleanup(DATA_DIR, "/data/ps5-discord-probe", "/data/discord-overlay-poc", APP_DIR "/assets");
@@ -384,44 +428,25 @@ int main(void)
     if (log_init(DATA_DIR "/logs", NULL) != 0)
         LOG("logs: file sink unavailable");
 #endif
-    srand((unsigned)time(NULL) ^ (unsigned)getpid());
-    voice_init(DATA_DIR);
-    cv_init();
-    rp_init(DATA_DIR);
-    hs_init(DATA_DIR, APP_DIR "/firmware"); // the adapter firmware ships in the app
-    usb_headset_init();
-    ga_tv_start(DATA_DIR); // marker recovery waits until app startup is past
-    overlay_init(); // the in-game overlay's feed (overlay/)
-    chat_set_alert(app_alert);
-    stream_init();
-    if (tls_global_init() != 0) {
-        LOG("tls init failed");
-        return 1;
+    if (init_core_subsystems() != 0) {
+        close(control);
+        log_flush(500);
+        _exit(1);
     }
-    LOG("starting, version %s", CORE_VERSION);
-#ifdef __PROSPERO__
-    // Startup breadcrumbs straight to klog (a crash after "starting" left no trace, 2026-11-29).
-#define BOOT_STEP(what) klog_printf("[discord] boot: %s\n", what)
-#else
-#define BOOT_STEP(what) ((void)0)
-#endif
-    unsigned char raw[32];
-    if (tls_random(NULL, raw, sizeof raw) != 0) {
-        LOG("control: no random bytes for the key");
-        return 1;
-    }
-    BOOT_STEP("random ok");
-    if (core_key_make(APP_DIR, raw) != 0)
-        LOG("control: cannot write %s/control.key (errno %d): the app cannot reach the core", APP_DIR, errno);
-    BOOT_STEP("key written");
 #ifdef __PROSPERO__
     // Before the app is served: a swap a power cut ended is finished first.
+    update_set_rollback_ready(data_rollback_ready(migrated));
     update_init(APP_DIR, "/data/homebrew/.PPSA99072.update", DATA_DIR "/update-bad");
     BOOT_STEP("updater ready");
 #endif
     // Requests only once TLS, voice and Go Live are set up (the port is ours already).
     pthread_t t;
-    pthread_create(&t, NULL, control_loop, (void *)(intptr_t)control);
+    if (pthread_create(&t, NULL, control_loop, (void *)(intptr_t)control) != 0) {
+        LOG("control: could not start control thread");
+        close(control);
+        log_flush(500);
+        _exit(1);
+    }
     BOOT_STEP("control thread started");
     // Started before anyone signed in to the console (elfldr at boot): wait for them, or
     // their sign-in would be read from token-ffffffff. A minute, in case nobody ever shows.

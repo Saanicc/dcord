@@ -3,6 +3,7 @@
 
 #include <cJSON.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -13,7 +14,6 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef __PROSPERO__
-#include <fcntl.h>
 #include <poll.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -254,17 +254,52 @@ int overlay_audio_field(char *out, int cap, int controller, const char *bt_name,
                                       output_owner, input_owner);
 }
 
+// Open without blocking or following symlinks, verify regular file, and read up to cap bytes.
+// When exact_eof is non-zero, requires exactly cap bytes followed by EOF.
+static int read_regular_file(const char *path, void *out, size_t cap, size_t *out_len, int exact_eof)
+{
+    if (out_len)
+        *out_len = 0;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0)
+        return 0;
+    struct stat st;
+    int ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+    size_t got = 0;
+    unsigned char *dst = out;
+    while (ok && got < cap) {
+        ssize_t n = read(fd, dst + got, cap - got);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0) {
+            ok = 0;
+            break;
+        }
+        if (n == 0)
+            break;
+        got += (size_t)n;
+    }
+    if (ok && exact_eof) {
+        unsigned char extra = 0;
+        ssize_t n;
+        do {
+            n = read(fd, &extra, 1);
+        } while (n < 0 && errno == EINTR);
+        if (got != cap || n != 0)
+            ok = 0;
+    }
+    close(fd);
+    if (ok && out_len)
+        *out_len = got;
+    return ok;
+}
+
 uint64_t overlay_read_command(const char *path, char *text, size_t cap)
 {
     if (!path || !text || cap == 0)
         return 0;
     overlay_command c;
-    FILE *f = fopen(path, "rb");
-    if (!f)
-        return 0;
-    const int ok = fread(&c, 1, sizeof c, f) == sizeof c && fgetc(f) == EOF && !ferror(f);
-    fclose(f);
-    if (!ok || c.signature != OVERLAY_MAGIC)
+    if (!read_regular_file(path, &c, sizeof c, NULL, 1) || c.signature != OVERLAY_MAGIC)
         return 0;
     const size_t n = strnlen(c.text, sizeof c.text);
     if (n >= sizeof c.text || n >= cap)
@@ -279,12 +314,8 @@ uint64_t overlay_read_command(const char *path, char *text, size_t cap)
 uint64_t overlay_read_outbox(const char *path, char *text, size_t cap, char *channel, size_t channel_cap)
 {
     static overlay_outbox box; // the feed and tests only; 8 KB stays off the small thread stacks
-    FILE *f = fopen(path, "rb");
-    if (!f)
-        return 0;
-    const int ok = fread(&box, 1, sizeof box, f) == sizeof box && fgetc(f) == EOF;
-    fclose(f);
-    if (!ok || box.signature != OVERLAY_MAGIC || box.len == 0 || box.len > sizeof box.text || cap <= box.len)
+    if (!read_regular_file(path, &box, sizeof box, NULL, 1) || box.signature != OVERLAY_MAGIC ||
+        box.len == 0 || box.len > sizeof box.text || cap <= box.len)
         return 0;
     const size_t n = strnlen(box.channel, sizeof box.channel);
     if (n >= sizeof box.channel || n >= channel_cap || strspn(box.channel, "0123456789") != n)
@@ -512,10 +543,8 @@ static int running_at(const char *path, uint64_t now)
         uint64_t signature, token, at_ms, updates;
         int32_t state;
     } st;
-    FILE *f = fopen(path, "rb");
-    const int ok = f && fread(&st, 1, sizeof st, f) == sizeof st;
-    if (f)
-        fclose(f);
+    size_t got = 0;
+    const int ok = read_regular_file(path, &st, sizeof st, &got, 0) && got == sizeof st;
     pthread_mutex_lock(&status_mu);
     if (!ok || st.signature != OVERLAY_MAGIC) { // caught mid-write (5 a second): the last good read stands
         const int alive = status_last_ok && (status_last_ok >= now || now - status_last_ok < 3000);
@@ -1754,10 +1783,9 @@ static void send_text(const char *text, const char *target)
 static void stop_service(void)
 {
     unsigned char request[24];
-    FILE *f = fopen(OVERLAY_DIR "/request.bin", "rb");
-    const int ok = f && fread(request, 1, sizeof request, f) == sizeof request;
-    if (f)
-        fclose(f);
+    size_t got = 0;
+    const int ok = read_regular_file(OVERLAY_DIR "/request.bin", request, sizeof request, &got, 0) &&
+                   got == sizeof request;
     FILE *o = ok ? fopen(OVERLAY_DIR "/stop.bin", "wb") : NULL;
     if (o) {
         fwrite(request + 16, 1, 8, o);
@@ -1773,18 +1801,16 @@ static int outdated(void)
 {
     uint64_t running_build = 0;
     char want[24] = "";
-    FILE *f = fopen(OVERLAY_DIR "/request.bin", "rb");
-    if (f) {
-        uint64_t head[2];
-        if (fread(head, 1, sizeof head, f) == sizeof head && head[0] == OVERLAY_MAGIC)
-            running_build = head[1];
-        fclose(f);
-    }
-    f = fopen(APP_ASSETS "/dcord-overlay.build", "r");
-    if (f) {
-        if (!fgets(want, sizeof want, f))
-            want[0] = 0;
-        fclose(f);
+    uint64_t head[2];
+    size_t got = 0;
+    if (read_regular_file(OVERLAY_DIR "/request.bin", head, sizeof head, &got, 0) &&
+        got == sizeof head && head[0] == OVERLAY_MAGIC)
+        running_build = head[1];
+    if (read_regular_file(APP_ASSETS "/dcord-overlay.build", want, sizeof want - 1, &got, 0)) {
+        want[got] = 0;
+        char *nl = strpbrk(want, "\r\n");
+        if (nl)
+            *nl = 0;
     }
     const uint64_t bundled = strtoull(want, NULL, 16);
     return running_build && bundled && running_build != bundled;

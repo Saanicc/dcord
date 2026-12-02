@@ -4,18 +4,39 @@
 #define http_request web_http_request
 #define vau_routes web_routes
 #define usb_headset_devices web_usb_devices
+#define ga_tv_app_ready web_ga_tv_app_ready
 #include "../src/web.c"
 #undef http_request
 #undef vau_routes
 #undef usb_headset_devices
+#undef ga_tv_app_ready
 
 #include <assert.h>
 #include <sys/stat.h>
 
+static atomic_int audio_ready_calls;
+void web_ga_tv_app_ready(void)
+{
+    atomic_fetch_add(&audio_ready_calls, 1);
+}
+
 http_response http_request(const char *, const char *, const char *, const char *);
 static int declining, decline_requests;
+static pthread_mutex_t drain_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t drain_cv = PTHREAD_COND_INITIALIZER;
+static int drain_arm, drain_entered, drain_release;
 http_response web_http_request(const char *method, const char *path, const char *json, const char *token)
 {
+    pthread_mutex_lock(&drain_mu);
+    if (drain_arm) {
+        drain_entered = 1;
+        pthread_cond_broadcast(&drain_cv);
+        while (!drain_release)
+            pthread_cond_wait(&drain_cv, &drain_mu);
+        pthread_mutex_unlock(&drain_mu);
+        return (http_response){.status = 204};
+    }
+    pthread_mutex_unlock(&drain_mu);
     if (!declining) return http_request(method, path, json, token);
     assert(!strcmp(method, "POST"));
     assert(!strcmp(path, "/channels/1165665327712063540/call/stop-ringing"));
@@ -139,6 +160,64 @@ static void usb_prefs_api(void)
     }
     prefs_load(directory, 1);
     assert(prefs_get("usb_headset") == 0 && prefs_get("usb_headset_vid") == 4660 && prefs_get("usb_headset_pid") == 22136);
+    // R1-16: api_prefs must validate every field before applying or persisting any.
+    {
+        int before = prefs_get("call_volume");
+        int before_mic = prefs_get("mic_gain");
+        const char *bad_multi[] = {
+            "{\"call_volume\":8,\"mic_gain\":999}",
+            "{\"call_volume\":8,\"unknown_setting\":1}",
+            "{\"call_volume\":8,\"mic_gain\":1.5}",
+            "{\"call_volume\":8,\"mic_gain\":\"7\"}",
+            "{\"call_volume\":8,\"mic_gain\":2147483648}"
+        };
+        for (size_t i = 0; i < sizeof bad_multi / sizeof *bad_multi; i++) {
+            int sv[2];
+            assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+            api_prefs(sv[0], bad_multi[i]);
+            close(sv[0]);
+            char reply[2048];
+            ssize_t n = read(sv[1], reply, sizeof reply - 1);
+            assert(n > 0);
+            reply[n] = 0;
+            close(sv[1]);
+            assert(strstr(reply, "400 Bad Request"));
+            assert(prefs_get("call_volume") == before && prefs_get("mic_gain") == before_mic);
+        }
+        prefs_load(directory, 1);
+        assert(prefs_get("call_volume") == before && prefs_get("mic_gain") == before_mic);
+        // A valid multi-field update applies and persists every field atomically.
+        {
+            int sv[2];
+            assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+            api_prefs(sv[0], "{\"call_volume\":8,\"mic_gain\":7}");
+            close(sv[0]);
+            char reply[2048];
+            ssize_t n = read(sv[1], reply, sizeof reply - 1);
+            assert(n > 0);
+            reply[n] = 0;
+            close(sv[1]);
+            assert(strstr(reply, "202 Accepted"));
+            assert(prefs_get("call_volume") == 8 && prefs_get("mic_gain") == 7);
+            prefs_load(directory, 1);
+            assert(prefs_get("call_volume") == 8 && prefs_get("mic_gain") == 7);
+        }
+        // R11-14: unloaded prefs returns 503 without mutating values.
+        prefs_load(directory, -1);
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        api_prefs(sv[0], "{\"call_volume\":9}");
+        close(sv[0]);
+        char reply[2048];
+        ssize_t n = read(sv[1], reply, sizeof reply - 1);
+        assert(n > 0);
+        reply[n] = 0;
+        close(sv[1]);
+        assert(strstr(reply, "503 Service Unavailable"));
+        assert(prefs_get("call_volume") == before);
+        prefs_load(directory, 1);
+        assert(prefs_get("call_volume") == 8 && prefs_get("mic_gain") == 7);
+    }
     // Inventory survives Off, including the kernel-held device and its explanation.
     usb_inventory_json();
     char path[256];
@@ -240,16 +319,30 @@ static void effective_owner_json(void)
 }
 
 // main.c's, which this test does not link.
+static pthread_mutex_t signout_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t signout_cv = PTHREAD_COND_INITIALIZER;
+static int signout_arm, signout_entered, signout_release, signout_rc = -1;
 int core_sign_out(void)
 {
-    return -1;
+    pthread_mutex_lock(&signout_mu);
+    int rc = signout_rc;
+    if (signout_arm) {
+        signout_entered = 1;
+        pthread_cond_broadcast(&signout_cv);
+        while (!signout_release)
+            pthread_cond_wait(&signout_cv, &signout_mu);
+        rc = signout_rc;
+    }
+    pthread_mutex_unlock(&signout_mu);
+    return rc;
 }
 static atomic_int quit_calls;
+static atomic_int last_forget_token = -1;
 void core_quit(int forget_token)
 {
-    assert(atomic_load(&quitting)); // published before teardown begins
+    assert(atomic_load(&quitting) == QUIT_ACTIVE); // published before teardown begins
+    atomic_store(&last_forget_token, forget_token);
     atomic_fetch_add(&quit_calls, 1);
-    (void)forget_token;
 }
 void core_end_calls(void)
 {
@@ -373,6 +466,252 @@ static void concurrent_quit(void)
     atomic_store(&quitting, 0);
 }
 
+// R1-5: GET /api/state?audio_ready=1 must require loopback + native header + valid core key.
+static void audio_ready_auth(const char *key)
+{
+    struct {
+        int local, native, keyed, expect;
+    } cases[] = {
+        {1, 0, 0, 0},
+        {1, 1, 0, 0},
+        {1, 0, 1, 0},
+        {0, 1, 1, 0},
+        {1, 1, 1, 1},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        atomic_store(&audio_ready_calls, 0);
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        char req[512];
+        int n = cases[i].keyed
+            ? snprintf(req, sizeof req,
+                       "GET /api/state?audio_ready=1 HTTP/1.0\r\nHost: localhost\r\n%sX-Core-Key: %s\r\n\r\n",
+                       cases[i].native ? "X-Discord-Native: 1\r\n" : "", key)
+            : snprintf(req, sizeof req,
+                       "GET /api/state?audio_ready=1 HTTP/1.0\r\nHost: localhost\r\n%s\r\n",
+                       cases[i].native ? "X-Discord-Native: 1\r\n" : "");
+        assert(write(sv[1], req, (size_t)n) == n);
+        handle(sv[0], cases[i].local);
+        close(sv[0]);
+        char resp[2048];
+        ssize_t got = read(sv[1], resp, sizeof resp - 1);
+        close(sv[1]);
+        assert(got > 0);
+        resp[got] = 0;
+        assert(strstr(resp, "200 OK"));
+        assert(atomic_load(&audio_ready_calls) == cases[i].expect);
+    }
+}
+
+struct trickle_arg {
+    int fd;
+    atomic_int stop;
+};
+
+static void *trickle_sender(void *arg)
+{
+    struct trickle_arg *t = arg;
+    const char *msg = "GET /api/state HTTP/1.0\r\nHost: localhost\r\n";
+    for (size_t i = 0; msg[i] && !atomic_load(&t->stop); i++) {
+        if (write(t->fd, msg + i, 1) <= 0)
+            break;
+        usleep(30000);
+    }
+    return NULL;
+}
+
+// R12-1: overall request deadline bounds slow trickle; early auth rejects before body;
+// oversized Content-Length is rejected with 413.
+static void request_deadline_and_bounds(const char *key)
+{
+    int saved_timeout = web_read_timeout_ms;
+    web_read_timeout_ms = 120;
+    {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        struct trickle_arg ta = {.fd = sv[1], .stop = 0};
+        pthread_t th;
+        assert(pthread_create(&th, NULL, trickle_sender, &ta) == 0);
+        int64_t began = web_mono_ms();
+        handle(sv[0], 1);
+        int64_t elapsed = web_mono_ms() - began;
+        atomic_store(&ta.stop, 1);
+        close(sv[0]);
+        assert(pthread_join(th, NULL) == 0);
+        close(sv[1]);
+        assert(elapsed >= 100 && elapsed < 800);
+    }
+    web_read_timeout_ms = 2000;
+    // Unauthenticated headers with missing body must fail immediately with 403.
+    {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        const char *hdr = "POST /api/send HTTP/1.0\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n";
+        assert(write(sv[1], hdr, strlen(hdr)) == (ssize_t)strlen(hdr));
+        int64_t began = web_mono_ms();
+        handle(sv[0], 1);
+        int64_t elapsed = web_mono_ms() - began;
+        close(sv[0]);
+        char resp[512];
+        ssize_t n = read(sv[1], resp, sizeof resp - 1);
+        close(sv[1]);
+        assert(n > 0 && elapsed < 500);
+        resp[n] = 0;
+        assert(strstr(resp, "403 Forbidden"));
+    }
+    // Oversized Content-Length must be rejected with 413 before routing.
+    {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        char req[512];
+        int n = snprintf(req, sizeof req,
+                         "POST /api/send HTTP/1.0\r\nHost: localhost\r\nX-Discord-Native: 1\r\n"
+                         "X-Core-Key: %s\r\nContent-Length: 20000\r\n\r\n", key);
+        assert(write(sv[1], req, (size_t)n) == n);
+        handle(sv[0], 1);
+        close(sv[0]);
+        char resp[512];
+        ssize_t got = read(sv[1], resp, sizeof resp - 1);
+        close(sv[1]);
+        assert(got > 0);
+        resp[got] = 0;
+        assert(strstr(resp, "413 Payload Too Large"));
+    }
+    web_read_timeout_ms = saved_timeout;
+}
+
+struct handle_job {
+    int fd;
+    int local;
+};
+
+static void *run_handle_job(void *arg)
+{
+    struct handle_job *j = arg;
+    handle(j->fd, j->local);
+    return NULL;
+}
+
+// R1-7: quit drains in-flight request handlers before core_quit; signout claims
+// teardown ownership before calling core_sign_out and releases it on 502 failure.
+static void quit_drain_and_signout(const char *key)
+{
+    cJSON *ready = cJSON_Parse("{\"user\":{\"id\":\"123\",\"username\":\"Tester\"}}");
+    chat_dispatch("READY", ready);
+    cJSON_Delete(ready);
+    chat_set_token("test-token");
+
+    // 1. In-flight drain: quit waits until an already-entered handler finishes.
+    {
+        int sv_req[2], sv_quit[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_req) == 0);
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_quit) == 0);
+        char r1[512], r2[512];
+        int n1 = snprintf(r1, sizeof r1,
+                          "POST /api/voice/decline HTTP/1.0\r\nHost: localhost\r\nX-Discord-Native: 1\r\n"
+                          "X-Core-Key: %s\r\nContent-Length: 33\r\n\r\n{\"channel\":\"1165665327712063540\"}", key);
+        int n2 = snprintf(r2, sizeof r2,
+                          "POST /api/quit HTTP/1.0\r\nHost: localhost\r\nX-Discord-Native: 1\r\n"
+                          "X-Core-Key: %s\r\nContent-Length: 0\r\n\r\n", key);
+        assert(write(sv_req[1], r1, (size_t)n1) == n1);
+        assert(write(sv_quit[1], r2, (size_t)n2) == n2);
+        pthread_mutex_lock(&drain_mu);
+        drain_arm = 1;
+        drain_entered = 0;
+        drain_release = 0;
+        pthread_mutex_unlock(&drain_mu);
+        struct handle_job j1 = {sv_req[0], 1}, j2 = {sv_quit[0], 1};
+        pthread_t t1, t2;
+        assert(pthread_create(&t1, NULL, run_handle_job, &j1) == 0);
+        pthread_mutex_lock(&drain_mu);
+        while (!drain_entered)
+            pthread_cond_wait(&drain_cv, &drain_mu);
+        pthread_mutex_unlock(&drain_mu);
+        assert(pthread_create(&t2, NULL, run_handle_job, &j2) == 0);
+        // Wait for /api/quit to send 200 OK; core_quit must still be waiting on t1.
+        char qresp[512];
+        ssize_t qn = read(sv_quit[1], qresp, sizeof qresp - 1);
+        assert(qn > 0);
+        qresp[qn] = 0;
+        assert(strstr(qresp, "200 OK"));
+        usleep(50000);
+        assert(atomic_load(&quit_calls) == 0);
+        pthread_mutex_lock(&drain_mu);
+        drain_release = 1;
+        drain_arm = 0;
+        pthread_cond_broadcast(&drain_cv);
+        pthread_mutex_unlock(&drain_mu);
+        assert(pthread_join(t1, NULL) == 0);
+        assert(pthread_join(t2, NULL) == 0);
+        assert(atomic_load(&quit_calls) == 1 && atomic_load(&last_forget_token) == 0);
+        close(sv_req[0]);
+        close(sv_req[1]);
+        close(sv_quit[1]);
+        atomic_store(&quit_calls, 0);
+        atomic_store(&quitting, 0);
+    }
+
+    // 2. Signout claims teardown before core_sign_out; concurrent quit cannot steal teardown.
+    for (int succeed = 0; succeed <= 1; succeed++) {
+        int sv_so[2], sv_q[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_so) == 0);
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_q) == 0);
+        char r_so[512], r_q[512];
+        int n_so = snprintf(r_so, sizeof r_so,
+                            "POST /api/signout HTTP/1.0\r\nHost: localhost\r\nX-Discord-Native: 1\r\n"
+                            "X-Core-Key: %s\r\nContent-Length: 0\r\n\r\n", key);
+        int n_q = snprintf(r_q, sizeof r_q,
+                           "POST /api/quit HTTP/1.0\r\nHost: localhost\r\nX-Discord-Native: 1\r\n"
+                           "X-Core-Key: %s\r\nContent-Length: 0\r\n\r\n", key);
+        assert(write(sv_so[1], r_so, (size_t)n_so) == n_so);
+        assert(write(sv_q[1], r_q, (size_t)n_q) == n_q);
+        pthread_mutex_lock(&signout_mu);
+        signout_arm = 1;
+        signout_entered = 0;
+        signout_release = 0;
+        signout_rc = succeed ? 0 : -1;
+        pthread_mutex_unlock(&signout_mu);
+        struct handle_job j_so = {sv_so[0], 1};
+        pthread_t t_so;
+        assert(pthread_create(&t_so, NULL, run_handle_job, &j_so) == 0);
+        pthread_mutex_lock(&signout_mu);
+        while (!signout_entered)
+            pthread_cond_wait(&signout_cv, &signout_mu);
+        pthread_mutex_unlock(&signout_mu);
+        // Concurrent /api/quit during core_sign_out must fail with 503 and not run core_quit(0).
+        handle(sv_q[0], 1);
+        close(sv_q[0]);
+        char qresp[512];
+        ssize_t qn = read(sv_q[1], qresp, sizeof qresp - 1);
+        close(sv_q[1]);
+        assert(qn > 0);
+        qresp[qn] = 0;
+        assert(strstr(qresp, "503 Service Unavailable") && atomic_load(&quit_calls) == 0);
+        pthread_mutex_lock(&signout_mu);
+        signout_release = 1;
+        signout_arm = 0;
+        pthread_cond_broadcast(&signout_cv);
+        pthread_mutex_unlock(&signout_mu);
+        assert(pthread_join(t_so, NULL) == 0);
+        char sresp[512];
+        ssize_t sn = read(sv_so[1], sresp, sizeof sresp - 1);
+        close(sv_so[1]);
+        assert(sn > 0);
+        sresp[sn] = 0;
+        if (!succeed) {
+            close(sv_so[0]);
+            assert(strstr(sresp, "502 Bad Gateway") && atomic_load(&quit_calls) == 0);
+            assert(atomic_load(&quitting) == QUIT_NONE);
+        } else {
+            assert(strstr(sresp, "200 OK") && atomic_load(&quit_calls) == 1 && atomic_load(&last_forget_token) == 1);
+            atomic_store(&quit_calls, 0);
+            atomic_store(&quitting, 0);
+        }
+    }
+    chat_set_token("");
+    chat_reset();
+}
+
 int main(void)
 {
     decline_call();
@@ -458,6 +797,9 @@ int main(void)
     assert(core_key_ok(disk, CORE_KEY_LEN) && !core_key_ok(disk, CORE_KEY_LEN - 1));
 
     relay_api(disk);
+    audio_ready_auth(disk);
+    request_deadline_and_bounds(disk);
+    quit_drain_and_signout(disk);
 
     // /api/state is open: the login QR only goes to the key holder.
     status_state("login");
@@ -468,6 +810,22 @@ int main(void)
     state = status_json(1, NULL);
     assert(strstr(state, "\"qr_url\":\"https://discord.com/ra/test\""));
     free(state);
+    // R12-3: a FIFO at param.json must not block status_reinstall_init / read_title.
+    {
+        char fdir[] = "/tmp/web-fifo-XXXXXX";
+        assert(mkdtemp(fdir));
+        char fifo[256];
+        snprintf(fifo, sizeof fifo, "%s/param.json", fdir);
+        assert(mkfifo(fifo, 0600) == 0);
+        alarm(2);
+        status_reinstall_init(fifo, fifo);
+        char *sj = status_json(0, NULL);
+        alarm(0);
+        assert(sj && strstr(sj, "\"reinstall_needed\":false"));
+        free(sj);
+        status_reinstall_init(NULL, NULL);
+        assert(unlink(fifo) == 0 && rmdir(fdir) == 0);
+    }
     concurrent_quit();
     quitting_api(disk);
     puts("web: ids, queries, decoding, image allowlist, REST replies, core key, USB inventory, integer prefs API, protected relay pick, status, concurrent quit ownership and quitting replies passed");

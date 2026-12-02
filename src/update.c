@@ -58,11 +58,12 @@ static struct {
     char *notes;
     uint64_t done, total;
     int want_check, force, want_start, want_apply, want_restore;
+    int rollback_ready;   // 0 until /data/ps5-discord rollback snapshot is verified complete (R11-25)
     time_t checked;
     // The release found: its manifest, checked, and where its zip is.
     update_manifest manifest;
     char zip_url[1024];
-} u = {.state = "none"};
+} u = {.state = "none", .rollback_ready = 1};
 
 static void set_state(const char *state, const char *error)
 {
@@ -912,6 +913,11 @@ static int finish_restore(const char *version, const char *from)
 // Settings' Restore: previous/ back in place once the app has closed.
 static void go_back(void)
 {
+    pthread_mutex_lock(&lock);
+    int ready = u.rollback_ready;
+    pthread_mutex_unlock(&lock);
+    if (!ready)
+        return set_state("none", "Rollback snapshot is not ready yet");
     char state[16], version[64], from[64];
     if (journal_read(state, version, from) != 0 || strcmp(state, "done") != 0)
         return set_state("none", "No previous version to roll back to");
@@ -1086,6 +1092,13 @@ void update_init(const char *app, const char *work_dir, const char *bad)
     pthread_attr_destroy(&attr);
 }
 
+void update_set_rollback_ready(int ready)
+{
+    pthread_mutex_lock(&lock);
+    u.rollback_ready = ready ? 1 : 0;
+    pthread_mutex_unlock(&lock);
+}
+
 void update_check(int force)
 {
     pthread_mutex_lock(&lock);
@@ -1153,7 +1166,7 @@ int update_start(char *why, size_t cap)
 static int ask(int *want, const char *from, const char *state)
 {
     pthread_mutex_lock(&lock);
-    int ok = strcmp(u.state, from) == 0 && (want != &u.want_restore || u.previous[0]);
+    int ok = strcmp(u.state, from) == 0 && (want != &u.want_restore || (u.rollback_ready && u.previous[0]));
     if (ok) {
         *want = 1;
         u.state = state;
@@ -1185,7 +1198,8 @@ cJSON *update_json(void)
     cJSON_AddNumberToObject(o, "total", (double)u.total);
     cJSON_AddStringToObject(o, "error", u.error);
     cJSON_AddStringToObject(o, "check_error", u.check_error);
-    cJSON_AddStringToObject(o, "previous", u.previous);
+    cJSON_AddStringToObject(o, "previous", u.rollback_ready ? u.previous : "");
+    cJSON_AddBoolToObject(o, "rollback_ready", u.rollback_ready);
     pthread_mutex_unlock(&lock);
     return o;
 }

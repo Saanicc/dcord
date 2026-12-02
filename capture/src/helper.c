@@ -247,10 +247,22 @@ static void net_poll(struct start_req *start, int *got_start, int wait_ms)
 static int net_connect(void)
 {
     char text[80] = {0};
-    FILE *f = fopen(CONN_FILE, "r");
-    if (!f) { log_line("no %s", CONN_FILE); return -1; }
-    size_t n = fread(text, 1, sizeof text - 1, f);
-    fclose(f);
+    int cfd = open(CONN_FILE, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (cfd < 0) { log_line("no %s", CONN_FILE); return -1; }
+    struct stat cst;
+    if (fstat(cfd, &cst) != 0 || !S_ISREG(cst.st_mode)) {
+        close(cfd);
+        log_line("bad connection file");
+        return -1;
+    }
+    size_t n = 0;
+    while (n < sizeof text - 1) {
+        ssize_t got = read(cfd, text + n, sizeof text - 1 - n);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        n += (size_t)got;
+    }
+    close(cfd);
     text[n] = 0;
     unsigned port = 0;
     char hex[2 * CAP_TOKEN_BYTES + 1] = {0};

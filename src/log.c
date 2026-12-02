@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,8 +27,11 @@ static _Atomic time_t app_seen;
 static _Atomic int writer_ready;
 static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t queue_wake = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t queue_drained = PTHREAD_COND_INITIALIZER;
 static char pending[64][512];
 static unsigned queue_head, queue_count;
+static int writer_busy;
+static int log_info_wait_ms = 200;
 static void file_line(const char *line);
 
 // Keep filesystem failures separate from LOG/the sink: either may already hold
@@ -60,10 +64,36 @@ static void *file_loop(void *unused)
         memcpy(line, pending[queue_head], sizeof line);
         queue_head = (queue_head + 1) % 64;
         queue_count--;
+        writer_busy = 1;
         pthread_mutex_unlock(&queue_lock);
         file_line(line); // filesystem delays never hold the queue lock or a LOG caller
+        pthread_mutex_lock(&queue_lock);
+        writer_busy = 0;
+        if (!queue_count)
+            pthread_cond_broadcast(&queue_drained);
+        pthread_mutex_unlock(&queue_lock);
     }
     return NULL;
+}
+
+void log_flush(int timeout_ms)
+{
+    if (!atomic_load(&writer_ready))
+        return;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += timeout_ms / 1000;
+    until.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&queue_lock);
+    while (queue_count > 0 || writer_busy) {
+        if (pthread_cond_timedwait(&queue_drained, &queue_lock, &until) != 0)
+            break;
+    }
+    pthread_mutex_unlock(&queue_lock);
 }
 
 static void queue_line(const char *line)
@@ -293,6 +323,13 @@ static void file_line(const char *line)
     pthread_mutex_unlock(&file_lock);
 }
 
+static int64_t log_mono_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 void log_info_printf(const char *fmt, ...)
 {
     char line[512] = "INFO ";
@@ -305,10 +342,23 @@ void log_info_printf(const char *fmt, ...)
 #else
     fprintf(stderr, "[discord] %s\n", line);
 #endif
-    // Cleanup must record each action even if the background queue is full.
-    pthread_mutex_lock(&file_lock);
-    file_line_locked(line);
-    pthread_mutex_unlock(&file_lock);
+    // Cleanup must record each action even if the background queue is full,
+    // but must never wait indefinitely behind a stalled file sink.
+    int locked = 0;
+    const int64_t deadline = log_mono_ms() + log_info_wait_ms;
+    for (;;) {
+        if (pthread_mutex_trylock(&file_lock) == 0) {
+            locked = 1;
+            break;
+        }
+        if (log_mono_ms() >= deadline)
+            break;
+        usleep(5000);
+    }
+    if (locked) {
+        file_line_locked(line);
+        pthread_mutex_unlock(&file_lock);
+    }
     status_log(line);
 }
 

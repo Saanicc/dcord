@@ -12,6 +12,8 @@
 
 // At core start: finishes a swap or a restore cut short, and starts the update thread.
 void update_init(const char *app_dir, const char *work_dir, const char *bad_file);
+// Gate Settings > Previous version until /data/ps5-discord rollback snapshot is verified complete.
+void update_set_rollback_ready(int ready);
 void update_check(int force);           // asks GitHub (at most once an hour unless forced)
 int update_start(char *why, size_t cap); // download and unpack the release found; 0 started
 int update_apply(void);                 // ready: swap once the app has closed; 0 accepted

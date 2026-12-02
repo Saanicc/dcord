@@ -7,6 +7,12 @@
 enum { DATA_MIGRATED = 1, DATA_BOTH_EXIST = 2, DATA_COPY_FAILED = 4, DATA_FAILED = 8, DATA_COPIED = 16 };
 int data_prepare(const char *legacy, const char *current);
 
+// True when data_prepare() succeeded and the rollback snapshot is verified complete.
+static inline int data_rollback_ready(int prepare_flags)
+{
+    return !(prepare_flags & (DATA_FAILED | DATA_COPY_FAILED));
+}
+
 // After data_prepare and log_init, before private data consumers start. Paths are
 // explicit for host tests. 0: both markers complete; 1: retry pending work next start.
 // .cleanup-v1 covers general leftovers; .cleanup-v1-overlay covers the guarded tree.
