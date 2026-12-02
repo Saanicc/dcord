@@ -20,8 +20,8 @@ namespace screens
 
 // What Quit does, for its question (Settings and Home).
 inline constexpr const char *kQuitText =
-    "The core stops: no calls or alerts until you open the app again. To keep alerts while you play, close "
-    "the app with the PS button instead.";
+    "Quit stops calls and alerts until you reopen Dcord. To keep them on, start a game or press the PS "
+    "button and choose Close app on Dcord in the console menu.";
 
 // Pending choice stays separate from the saved value until Cross accepts it.
 struct SettingsDropdown

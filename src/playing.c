@@ -107,18 +107,29 @@ int sceSystemServiceGetAppIdOfRunningBigApp(void);
 int sceSystemServiceGetAppTitleId(int app_id, char *title_id);
 #endif
 
+int playing_title(char title[16])
+{
+    int own = 0;
+    title[0] = 0;
+#ifdef __PROSPERO__
+    int id = sceSystemServiceGetAppIdOfRunningBigApp();
+    if (id < 0 || sceSystemServiceGetAppTitleId(id, title) != 0)
+        title[0] = 0;
+    own = strcmp(title, OWN_TITLE) == 0;
+    if (own || strncmp(title, "NPXS", 4) == 0)
+        title[0] = 0;
+#endif
+    return own;
+}
+
 void playing_now(char title[16], char *name, size_t cap)
 {
     name[0] = 0;
-    title[0] = 0;
+    playing_title(title);
 #ifdef __PROSPERO__
     static char last_title[16], last_name[128];
-    int id = sceSystemServiceGetAppIdOfRunningBigApp();
-    if (id < 0 || sceSystemServiceGetAppTitleId(id, title) != 0 || strcmp(title, OWN_TITLE) == 0 ||
-        strncmp(title, "NPXS", 4) == 0) {
-        title[0] = 0;
+    if (!title[0])
         return;
-    }
     if (strcmp(title, last_title) != 0) {
         snprintf(last_title, sizeof last_title, "%s", title);
         if (playing_title_name(APPMETA, title, last_name, sizeof last_name) != 0)

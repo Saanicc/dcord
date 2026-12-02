@@ -231,6 +231,7 @@ static void *watch_user(void *arg)
     for (;;) {
         sleep(2);
         check_user(rp_foreground());
+        web_app_close_tick();
     }
     return NULL;
 }

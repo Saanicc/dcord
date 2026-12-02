@@ -40,6 +40,8 @@
 #include "rp_pair.h"
 #include "stream.h"
 #include "browser_auth.h"
+#include "notify.h"
+#include "playing.h"
 
 #ifdef __PROSPERO__
 #include <ps5/kernel.h>
@@ -860,15 +862,44 @@ static void api_dlsym(int c, const char *query)
     reply(c, "200 OK", "application/json", json, strlen(json));
 }
 
-// The app polls every few seconds while it is on screen; a game in front suspends it
-// (or the PS button closes it), and then it is silent. Only the app sends the native
+// The app polls every few seconds; starting a game or Close app kills it,
+// and then it is silent. Only the app sends the native
 // header. The core stays either way, for alerts and calls; the app's Quit stops it.
 static _Atomic time_t app_seen;
 static _Atomic int app_front = 1; // its last X-App-Front: 0 on the home screen or under the PS menu
+#define APP_SEEN_TIMEOUT 8
 
 int web_app_on_screen(void)
 {
-    return app_front && app_seen && time(NULL) - app_seen <= 8;
+    return app_front && app_seen && time(NULL) - app_seen <= APP_SEEN_TIMEOUT;
+}
+
+// Only the user watcher calls this. Front/background is not a close: wait for silence.
+void web_app_close_tick(void)
+{
+    static time_t observed;
+    static int done;
+    time_t seen = atomic_load(&app_seen), now = time(NULL);
+    if (!seen)
+        return;
+    if (seen != observed) {
+        observed = seen;
+        done = 0;
+    }
+    if (done)
+        return;
+    char title[16];
+    if (playing_title(title)) // Dcord is still the running app: suspended, not closed
+        return;
+    // Latch suppression even before the heartbeat expires: a game may start and end.
+    if (voice_wanted() || title[0] || atomic_load(&quitting) != QUIT_NONE) {
+        done = 1;
+        return;
+    }
+    if (now - seen < 10 || atomic_load(&app_seen) != seen)
+        return;
+    done = 1;
+    notify_system("Dcord", "Dcord is still running for alerts. To stop it, open Dcord and choose Quit in Settings.", NULL);
 }
 
 // The line is among the headers: body text cannot impersonate one.

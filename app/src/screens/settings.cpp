@@ -190,7 +190,9 @@ std::vector<Row> build_rows(int section, const discord::Snapshot &s, const hui::
             {Kind::button, "Sign out",
              s.sign_out_error.empty() ? "Ends this session with Discord and forgets it here." : s.sign_out_error,
              "Sign out", 0, false, false, Act::sign_out},
-            {Kind::button, "Quit Dcord", "Stops calls and alerts. Closing with the PS button keeps them on.", "Quit",
+            {Kind::button, "Quit Dcord",
+             "Stops calls and alerts. To keep them on, start a game or press PS, then Close app on Dcord in the console menu.",
+             "Quit",
              0, false, false, Act::quit},
         };
     case 1: {
