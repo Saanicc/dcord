@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 static uint64_t launched_at;
-static int reloading, launching;
+static int reloading, launching, reload_result;
 static pthread_mutex_t launch_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int launch_state(uint64_t *at)
@@ -12,6 +12,15 @@ static int launch_state(uint64_t *at)
     pthread_mutex_unlock(&launch_mu);
     return busy;
 }
+static int launch_reload_result(void)
+{
+    pthread_mutex_lock(&launch_mu);
+    const int result = reload_result;
+    reload_result = 0;
+    pthread_mutex_unlock(&launch_mu);
+    return result;
+}
+
 // A payload from the app's assets to elfldr. Returns 1 when every byte was sent, 0 otherwise.
 static int send_elf(const char *path)
 {
@@ -37,30 +46,31 @@ static int send_elf(const char *path)
         to.sin_len = sizeof to;
 #endif
         to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        // PS5 may ignore O_NONBLOCK; keep socket admission best-effort.
         const int flags = fcntl(fd, F_GETFL, 0);
-        if (flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
-            int rc = connect(fd, (struct sockaddr *)&to, sizeof to);
-            if (rc == 0 || errno == EINPROGRESS) {
-                while (sent < n && mono_ms() < deadline) {
-                    struct pollfd p = {.fd = fd, .events = POLLOUT};
-                    const uint64_t now = mono_ms();
-                    if (now >= deadline)
-                        break;
-                    rc = poll(&p, 1, (int)(deadline - now));
-                    if (rc < 0 && errno == EINTR)
-                        continue;
-                    if (mono_ms() >= deadline || rc <= 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL)))
-                        break;
-                    int error = 0;
-                    socklen_t len = sizeof error;
-                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error)
-                        break;
-                    const ssize_t w = send(fd, elf + sent, n - sent, MSG_NOSIGNAL);
-                    if (w > 0)
-                        sent += (size_t)w;
-                    else if (w == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-                        break;
-                }
+        if (flags >= 0)
+            (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        int rc = connect(fd, (struct sockaddr *)&to, sizeof to);
+        if (rc == 0 || errno == EINPROGRESS) {
+            while (sent < n && mono_ms() < deadline) {
+                struct pollfd p = {.fd = fd, .events = POLLOUT};
+                const uint64_t now = mono_ms();
+                if (now >= deadline)
+                    break;
+                rc = poll(&p, 1, (int)(deadline - now));
+                if (rc < 0 && errno == EINTR)
+                    continue;
+                if (mono_ms() >= deadline || rc <= 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL)))
+                    break;
+                int error = 0;
+                socklen_t len = sizeof error;
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error)
+                    break;
+                const ssize_t w = send(fd, elf + sent, n - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (w > 0)
+                    sent += (size_t)w;
+                else if (w == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+                    break;
             }
         }
         close(fd);
@@ -113,6 +123,7 @@ static void *reload_thread(void *arg)
         LOG("overlay: reload failed, restart payload not uploaded");
         pthread_mutex_lock(&launch_mu);
         launched_at = 0;
+        reload_result = -1;
         reloading = 0;
         pthread_mutex_unlock(&launch_mu);
         return NULL;
@@ -122,6 +133,7 @@ static void *reload_thread(void *arg)
         LOG("overlay: reload failed, service payload not uploaded");
         pthread_mutex_lock(&launch_mu);
         launched_at = 0;
+        reload_result = -1;
         reloading = 0;
         pthread_mutex_unlock(&launch_mu);
         return NULL;
@@ -136,6 +148,7 @@ static void *reload_thread(void *arg)
     pthread_mutex_lock(&launch_mu);
     if (!ready)
         launched_at = 0;
+    reload_result = ready ? 1 : -1;
     reloading = 0;
     pthread_mutex_unlock(&launch_mu);
     return NULL;
@@ -148,11 +161,13 @@ int overlay_reload(void)
         pthread_mutex_unlock(&launch_mu);
         return -1;
     }
+    reload_result = 0;
     reloading = 1;
     pthread_mutex_unlock(&launch_mu);
     pthread_t t;
     if (pthread_create(&t, NULL, reload_thread, NULL) != 0) {
         pthread_mutex_lock(&launch_mu);
+        reload_result = -1;
         reloading = 0;
         pthread_mutex_unlock(&launch_mu);
         return -1;

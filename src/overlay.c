@@ -588,6 +588,7 @@ static _Atomic int feed_quitting;
 static pthread_mutex_t feed_write_mu = PTHREAD_MUTEX_INITIALIZER;
 static int feed_started, feed_exited, avatar_started, avatar_exited, mentions_started, mentions_exited;
 static pthread_t feed_tid, avatar_tid, mentions_tid;
+static int idle_pending;
 
 static int feed_wait_ms(unsigned ms)
 {
@@ -616,8 +617,63 @@ static void feed_mark_exited(int *flag)
     pthread_mutex_unlock(&feed_mu);
 }
 
+// The avatar's file stem: <id>_<hash>, or <id>_e<n> for Discord's default picture.
+static int avatar_key(const chat_person *p, char *out, size_t cap)
+{
+    if (cap)
+        out[0] = 0;
+    const size_t id_len = strnlen(p->id, sizeof p->id);
+    const size_t hash_len = strnlen(p->avatar, sizeof p->avatar);
+    if (!id_len || id_len == sizeof p->id || hash_len == sizeof p->avatar || !cap)
+        return 0;
+    for (size_t i = 0; i < id_len; i++)
+        if (p->id[i] < '0' || p->id[i] > '9')
+            return 0;
+    for (size_t i = 0; i < hash_len; i++) {
+        const char c = p->avatar[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+              (c >= 'A' && c <= 'Z') || c == '_'))
+            return 0;
+    }
+    int n;
+    if (p->avatar[0])
+        n = snprintf(out, cap, "%s_%s", p->id, p->avatar);
+    else
+        n = snprintf(out, cap, "%s_e%llu", p->id, (strtoull(p->id, NULL, 10) >> 22) % 6);
+    if (n < 0 || (size_t)n >= cap) {
+        out[0] = 0;
+        return 0;
+    }
+    return 1;
+}
+
+static int stop_service_at(const char *dir)
+{
+    char request_path[320], tmp[320], dst[320];
+    if (!dir || !dir[0] ||
+        snprintf(request_path, sizeof request_path, "%s/request.bin", dir) >= (int)sizeof request_path ||
+        snprintf(tmp, sizeof tmp, "%s/stop.bin.tmp", dir) >= (int)sizeof tmp ||
+        snprintf(dst, sizeof dst, "%s/stop.bin", dir) >= (int)sizeof dst)
+        return -1;
+    unsigned char request[24];
+    size_t got = 0;
+    if (!read_regular_file(request_path, request, sizeof request, &got, 0) || got != sizeof request)
+        return -1;
+    FILE *out = fopen(tmp, "wb");
+    if (!out)
+        return -1;
+    const int ok = fwrite(request + 16, 1, 8, out) == 8;
+    if (fclose(out) != 0 || !ok || rename(tmp, dst) != 0) {
+        remove(tmp);
+        return -1;
+    }
+    return 0;
+}
+
 static int write_line_unlocked(const char *dir, const char *line)
 {
+    if (!dir || !dir[0])
+        return -1;
     char tmp[320], dst[320];
     if (snprintf(tmp, sizeof tmp, "%s/text.tmp", dir) >= (int)sizeof tmp ||
         snprintf(dst, sizeof dst, "%s/text.bin", dir) >= (int)sizeof dst)
@@ -642,6 +698,37 @@ static int write_line_live_to(const char *dir, const char *line)
     pthread_mutex_unlock(&feed_write_mu);
     return rc;
 }
+
+static void *idle_writer(void *arg)
+{
+    pthread_mutex_lock(&feed_write_mu);
+    (void)write_line_unlocked(arg, IDLE_LINE);
+    pthread_mutex_unlock(&feed_write_mu);
+    free(arg);
+    pthread_mutex_lock(&feed_mu);
+    idle_pending = 0;
+    pthread_cond_broadcast(&feed_cv);
+    pthread_mutex_unlock(&feed_mu);
+    return NULL;
+}
+
+static void idle_write_start(const char *dir)
+{
+    if (!dir || !dir[0])
+        return;
+    char *owned_dir = strdup(dir);
+    if (!owned_dir)
+        return;
+    pthread_mutex_lock(&feed_mu);
+    pthread_t tid;
+    if (idle_pending || pthread_create(&tid, NULL, idle_writer, owned_dir) != 0)
+        free(owned_dir);
+    else {
+        idle_pending = 1;
+        pthread_detach(tid);
+    }
+    pthread_mutex_unlock(&feed_mu);
+}
 #endif
 
 #ifdef __PROSPERO__
@@ -660,15 +747,6 @@ static void clock_text(char *out, size_t cap, long s)
         snprintf(out, cap, "%ld:%02ld:%02ld", s / 3600, (s / 60) % 60, s % 60);
     else
         snprintf(out, cap, "%ld:%02ld", s / 60, s % 60);
-}
-
-// The avatar's file stem: <id>_<hash>, or <id>_e<n> for Discord's default picture.
-static void avatar_key(const chat_person *p, char *out, size_t cap)
-{
-    if (p->avatar[0])
-        snprintf(out, cap, "%s_%s", p->id, p->avatar);
-    else
-        snprintf(out, cap, "%s_e%llu", p->id, (strtoull(p->id, NULL, 10) >> 22) % 6);
 }
 
 static int discord_cdn(const char *host)
@@ -701,7 +779,8 @@ static void fetch_avatars(const chat_person *people, int count)
     static time_t failed_at[16];
     for (int i = 0; i < count; i++) {
         char key[64], path[160], url[200];
-        avatar_key(&people[i], key, sizeof key);
+        if (!avatar_key(&people[i], key, sizeof key))
+            continue;
         snprintf(path, sizeof path, OVERLAY_DIR "/av/%s.png", key);
         struct stat st;
         if (stat(path, &st) == 0)
@@ -902,6 +981,54 @@ static uint64_t fetch_seq;
 static char fetch_chan[24], fetch_around[24];
 static overlay_msg fetch_live[OVERLAY_MSGS];
 static int fetch_nlive;
+typedef struct fetch_change {
+    struct fetch_change *next;
+    char id[24], text[sizeof(((overlay_msg *)0)->text)];
+    int deleted;
+} fetch_change;
+static fetch_change *fetch_changes;
+static int fetch_changes_failed;
+
+static void fetch_changes_clear(void)
+{
+    while (fetch_changes) {
+        fetch_change *next = fetch_changes->next;
+        free(fetch_changes);
+        fetch_changes = next;
+    }
+    fetch_changes_failed = 0;
+}
+
+static void fetch_change_record(const char *id, const char *text)
+{
+    fetch_change *c;
+    for (c = fetch_changes; c; c = c->next)
+        if (strcmp(c->id, id) == 0)
+            break;
+    if (!c) {
+        c = calloc(1, sizeof *c);
+        if (!c) {
+            fetch_changes_failed = 1; // Retry rather than install a snapshot missing gateway changes.
+            return;
+        }
+        snprintf(c->id, sizeof c->id, "%s", id);
+        c->next = fetch_changes;
+        fetch_changes = c;
+    }
+    if (text)
+        snprintf(c->text, sizeof c->text, "%s", text);
+    else
+        c->deleted = 1;
+}
+
+static int fetch_deleted(const char *id)
+{
+    for (fetch_change *c = fetch_changes; c; c = c->next)
+        if (c->deleted && strcmp(c->id, id) == 0)
+            return 1;
+    return 0;
+}
+
 static char fail_chan[24];
 static time_t fail_at;
 static uint64_t account_gen = 1; // bumped on overlay_account_reset(): invalidates in-flight jobs and re-arms mentions
@@ -950,6 +1077,7 @@ void overlay_account_reset(void)
     fetch_seq++;
     fetch_chan[0] = fetch_around[0] = 0;
     fetch_nlive = 0;
+    fetch_changes_clear();
     open_rev++;
     pthread_mutex_unlock(&chat_mu);
     outgoing_drop_stale(next_gen);
@@ -1009,7 +1137,8 @@ static void on_message(const char *type, cJSON *d, int mention)
     if (strcmp(type, "MESSAGE_DELETE") == 0) {
         if (strcmp(chan, chat_chan) == 0)
             overlay_msg_remove(&chat_state, id);
-        if (fetch_busy && !fetch_around[0] && strcmp(chan, fetch_chan) == 0) {
+        if (fetch_busy && strcmp(chan, fetch_chan) == 0) {
+            fetch_change_record(id, NULL);
             for (int i = 0; i < fetch_nlive; i++)
                 if (strcmp(fetch_live[i].id, id) == 0) {
                     memmove(fetch_live + i, fetch_live + i + 1, (size_t)(fetch_nlive - i - 1) * sizeof *fetch_live);
@@ -1037,7 +1166,10 @@ static void on_message(const char *type, cJSON *d, int mention)
                 overlay_msg_edit(&chat_state, om.id, om.text);
             else
                 overlay_msg_add(&chat_state, &om);
-        } else if (fetch_busy && !fetch_around[0] && strcmp(m.channel, fetch_chan) == 0) {
+        }
+        if (fetch_busy && strcmp(m.channel, fetch_chan) == 0 && edit)
+            fetch_change_record(om.id, om.text);
+        if (fetch_busy && !fetch_around[0] && strcmp(m.channel, fetch_chan) == 0) {
             int found = 0;
             for (int i = 0; i < fetch_nlive; i++)
                 if (strcmp(fetch_live[i].id, om.id) == 0) {
@@ -1078,6 +1210,7 @@ static void *fetch_thread(void *arg)
             fetch_busy = 0;
             fetch_chan[0] = fetch_around[0] = 0;
             fetch_nlive = 0;
+            fetch_changes_clear();
         }
         pthread_mutex_unlock(&chat_mu);
         return NULL;
@@ -1104,9 +1237,10 @@ static void *fetch_thread(void *arg)
     if (job.gen == account_gen) {
         const char *want_chan = "", *want_around = "";
         current_chat_target_locked(&want_chan, &want_around);
-        const int matches = strcmp(job.chan, want_chan) == 0 && strcmp(job.around, want_around) == 0;
+        const int matches = (job.seq == 0 || job.seq == fetch_seq) &&
+                            strcmp(job.chan, want_chan) == 0 && strcmp(job.around, want_around) == 0;
         if (matches) {
-            if (ok) {
+            if (ok && !fetch_changes_failed) {
                 overlay_msg live[OVERLAY_MSGS];
                 int nlive = 0;
                 if (!job.around[0]) {
@@ -1120,11 +1254,15 @@ static void *fetch_thread(void *arg)
                 }
                 chat_state.nmsg = 0;
                 for (int i = n - 1; i >= 0; i--) // oldest first, the ids that came live meanwhile kept once
-                    overlay_msg_add(&chat_state, &got[i]);
+                    if (!fetch_deleted(got[i].id))
+                        overlay_msg_add(&chat_state, &got[i]);
                 const char *newest_got = n > 0 ? got[0].id : NULL;
                 for (int i = 0; i < nlive; i++)
-                    if (!newest_got || msg_id_newer(live[i].id, newest_got))
+                    if (!fetch_deleted(live[i].id) && (!newest_got || msg_id_newer(live[i].id, newest_got)))
                         overlay_msg_add(&chat_state, &live[i]);
+                for (fetch_change *c = fetch_changes; c; c = c->next)
+                    if (!c->deleted)
+                        overlay_msg_edit(&chat_state, c->id, c->text);
                 snprintf(chat_chan, sizeof chat_chan, "%s", job.chan);
                 snprintf(loaded_focus, sizeof loaded_focus, "%s", job.around);
             } else {
@@ -1137,6 +1275,7 @@ static void *fetch_thread(void *arg)
             fetch_busy = 0;
             fetch_chan[0] = fetch_around[0] = 0;
             fetch_nlive = 0;
+            fetch_changes_clear();
         }
     }
     pthread_mutex_unlock(&chat_mu);
@@ -1401,16 +1540,18 @@ static void overlay_stop_workers(const char *dir)
     pthread_cond_broadcast(&post_cv);
     pthread_mutex_unlock(&post_mu);
 
+    idle_write_start(dir);
     for (;;) {
         pthread_mutex_lock(&feed_mu);
         const int f_done = !feed_started || feed_exited;
         const int a_done = !avatar_started || avatar_exited;
         const int m_done = !mentions_started || mentions_exited;
+        const int idle_done = !idle_pending;
         pthread_mutex_unlock(&feed_mu);
         pthread_mutex_lock(&post_mu);
         const int p_done = !post_started || post_exited;
         pthread_mutex_unlock(&post_mu);
-        if ((f_done && a_done && m_done && p_done) || mono_ms() >= deadline)
+        if ((f_done && a_done && m_done && p_done && idle_done) || mono_ms() >= deadline)
             break;
         usleep(10000);
     }
@@ -1426,18 +1567,6 @@ static void overlay_stop_workers(const char *dir)
     overlay_join_or_detach(post_tid, &post_started, p_exited, "post");
     overlay_join_or_detach(avatar_tid, &avatar_started, a_exited, "avatar");
     overlay_join_or_detach(mentions_tid, &mentions_started, m_exited, "mentions");
-
-    if (dir && dir[0]) {
-        // A stalled live write must not hold up shutdown. Quit blocks subsequent writers.
-        int locked;
-        while ((locked = pthread_mutex_trylock(&feed_write_mu)) != 0 && mono_ms() < deadline)
-            usleep(10000);
-        if (locked == 0) {
-            (void)write_line_unlocked(dir, IDLE_LINE);
-            pthread_mutex_unlock(&feed_write_mu);
-        } else
-            LOG("overlay: skipping final IDLE write; feed writer still busy");
-    }
 }
 
 void overlay_shutdown(void)
@@ -1448,6 +1577,10 @@ void overlay_shutdown(void)
 static int overlay_start_workers(void *(*feed_fn)(void *), void *(*avatar_fn)(void *), void *(*mentions_fn)(void *))
 {
     pthread_mutex_lock(&feed_mu);
+    if (idle_pending) {
+        pthread_mutex_unlock(&feed_mu);
+        return -1;
+    }
     feed_quitting = 0;
     feed_started = feed_exited = 0;
     avatar_started = avatar_exited = 0;
@@ -1513,6 +1646,7 @@ typedef struct {
     int (*launch)(void);
     void (*stop_service)(void);
     int (*reload)(void);
+    int (*reload_result)(void);
     int (*running)(void);
     int (*outdated)(void);
     void (*notify)(const char *title, const char *body);
@@ -1524,9 +1658,18 @@ static void overlay_lifecycle_step(overlay_lifecycle *lc, uint64_t now, uint64_t
 {
     if (reload_busy) {
         lc->stopped_gen = 0;
-        lc->reload_toggle_gen = 0;
         lc->reload_at = 0;
+    }
+    const int result = !reload_busy && ops->reload_result ? ops->reload_result() : 0;
+    if (result > 0) {
         lc->launched = 1;
+        lc->reload_toggle_gen = 0;
+    } else if (result < 0) {
+        lc->launched = lc->auto_reloaded = 0;
+        if (lc->reload_toggle_gen)
+            lc->stopped_gen = lc->reload_toggle_gen;
+        lc->reload_toggle_gen = 0;
+        lc->launch_retry_at = now + 10000;
     }
     // Account switch must not inherit a prior user's stop or pending toggle-on reload.
     if (lc->stopped_gen && lc->stopped_gen != gen)
@@ -1550,7 +1693,7 @@ static void overlay_lifecycle_step(overlay_lifecycle *lc, uint64_t now, uint64_t
     lc->off_since = on ? 0 : lc->off_since ? lc->off_since : now; // switched off for a second, not a reload's blip
     lc->down_since = up || reload_busy ? 0 : lc->down_since ? lc->down_since : now; // a reload is not down
 
-    if (on && !up && !reload_busy && !lc->reload_at && gen && lc->stopped_gen == gen) {
+    if (on && !up && !reload_busy && !lc->reload_at && now >= lc->launch_retry_at && gen && lc->stopped_gen == gen) {
         // Stopped in this ShellUI session: parent.cpp enforces one attempt per ShellUI instance,
         // so turning Overlay back on triggers the existing reload path with its 5 s notice.
         lc->stopped_gen = 0;
@@ -1561,8 +1704,8 @@ static void overlay_lifecycle_step(overlay_lifecycle *lc, uint64_t now, uint64_t
         LOG("overlay: stopped earlier in this session, reloading the home screen in 5 s");
         if (ops->notify)
             ops->notify("Dcord", "Reloading the home screen in 5 seconds to load the overlay.");
-    } else if (on && !lc->launched && !lc->reload_at && lc->down_since && now >= lc->launch_retry_at &&
-               now - lc->down_since > 3000) {
+    } else if (on && !reload_busy && !lc->launched && !lc->reload_at && lc->stopped_gen != gen &&
+               lc->down_since && now >= lc->launch_retry_at && now - lc->down_since > 3000) {
         if (ops->launch()) // one already running (a core before this one loaded it) is used as it is
             lc->launched = 1;
         else
@@ -1572,7 +1715,7 @@ static void overlay_lifecycle_step(overlay_lifecycle *lc, uint64_t now, uint64_t
         lc->launched = 0;
         lc->stopped_gen = gen;
     } else if (on && lc->launched && !lc->auto_reloaded && !reload_busy && !lc->reload_at && autoload &&
-               now - lc->started < 60000 && lc->down_since && now - lc->down_since > 10000) {
+               now >= lc->launch_retry_at && now - lc->started < 60000 && lc->down_since && now - lc->down_since > 10000) {
         // Load at start: only while this core starts (it outlives the app), and only after the
         // overlay stayed down for 10 s (the launch was refused: this home screen had one).
         lc->auto_reloaded = 1;
@@ -1581,7 +1724,7 @@ static void overlay_lifecycle_step(overlay_lifecycle *lc, uint64_t now, uint64_t
         if (ops->notify)
             ops->notify("Dcord", "Reloading the home screen in 5 seconds to load the overlay.");
     } else if (on && up && !lc->auto_reloaded && !reload_busy && !lc->reload_at &&
-               now - lc->started < 60000 && ops->outdated && ops->outdated()) {
+               now >= lc->launch_retry_at && now - lc->started < 60000 && ops->outdated && ops->outdated()) {
         // An update came: the home screen still runs the old overlay. Reload it once, with notice.
         lc->auto_reloaded = 1;
         lc->reload_at = now + 5000;
@@ -1591,9 +1734,15 @@ static void overlay_lifecycle_step(overlay_lifecycle *lc, uint64_t now, uint64_t
     }
     if (lc->reload_at && now >= lc->reload_at) {
         lc->reload_at = 0;
-        lc->reload_toggle_gen = 0;
-        if (!ops->running() || (ops->outdated && ops->outdated()))
-            (void)ops->reload();
+        if (!ops->running() || (ops->outdated && ops->outdated())) {
+            if (ops->reload() != 0) {
+                lc->launched = lc->auto_reloaded = 0;
+                lc->stopped_gen = lc->reload_toggle_gen;
+                lc->reload_toggle_gen = 0;
+                lc->launch_retry_at = now + 10000;
+            }
+        } else
+            lc->reload_toggle_gen = 0;
     }
 }
 
@@ -1629,6 +1778,7 @@ static void chat_tick(void)
         snprintf(fetch_chan, sizeof fetch_chan, "%s", target);
         snprintf(fetch_around, sizeof fetch_around, "%s", around);
         fetch_nlive = 0;
+        fetch_changes_clear();
         fetch_busy = 1;
     }
     memcpy(&snap, &chat_state, sizeof snap);
@@ -1651,6 +1801,7 @@ static void chat_tick(void)
                 fetch_busy = 0;
                 fetch_chan[0] = fetch_around[0] = 0;
                 fetch_nlive = 0;
+                fetch_changes_clear();
             }
             pthread_mutex_unlock(&chat_mu);
         }
@@ -1809,15 +1960,7 @@ static void send_text(const char *text, const char *target)
 // go and the game keeps its controller.
 static void stop_service(void)
 {
-    unsigned char request[24];
-    size_t got = 0;
-    const int ok = read_regular_file(OVERLAY_DIR "/request.bin", request, sizeof request, &got, 0) &&
-                   got == sizeof request;
-    FILE *o = ok ? fopen(OVERLAY_DIR "/stop.bin", "wb") : NULL;
-    if (o) {
-        fwrite(request + 16, 1, 8, o);
-        fclose(o);
-    }
+    (void)stop_service_at(OVERLAY_DIR);
 }
 
 #include "overlay_launch.inc"
@@ -1886,6 +2029,7 @@ static void *feed(void *arg)
         .launch = launch,
         .stop_service = stop_service,
         .reload = overlay_reload,
+        .reload_result = launch_reload_result,
         .running = running,
         .outdated = outdated,
         .notify = feed_notify,
