@@ -15,6 +15,7 @@ extern "C" {
 #include <ps5/kernel.h>
 #include "../vendor/shellui-loader/pt.h"
 #include "../vendor/shellui-loader/payload_resources.h"
+#include "../vendor/shellui-loader/elf_bounds.h"
 }
 #define PAGE_SIZE 16384
 #ifndef IPV6_2292PKTOPTIONS
@@ -26,7 +27,42 @@ static intptr_t next_map;
 static int fail_write, writes, fail_socket, sockets, fail_option, options;
 static bool fail_stager_copy, rwx_seen, dirty;
 static bool helper_called, helper_runs_target;
+static constexpr size_t image_size = sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr) + 1;
+
+static void make_elf(uint8_t (&elf)[image_size])
+{
+    Elf64_Ehdr header{};
+    memcpy(header.e_ident, ELFMAG, SELFMAG);
+    header.e_ident[EI_CLASS] = ELFCLASS64;
+    header.e_ident[EI_DATA] = ELFDATA2LSB;
+    header.e_ident[EI_VERSION] = EV_CURRENT;
+    header.e_type = ET_DYN;
+    header.e_machine = EM_X86_64;
+    header.e_version = EV_CURRENT;
+    header.e_entry = image_size - 1;
+    header.e_ehsize = sizeof header;
+    header.e_phoff = sizeof header;
+    header.e_phentsize = sizeof(Elf64_Phdr);
+    header.e_phnum = 1;
+    Elf64_Phdr load{};
+    load.p_type = PT_LOAD;
+    load.p_flags = PF_R | PF_X;
+    load.p_filesz = load.p_memsz = image_size;
+    load.p_align = PAGE_SIZE;
+    memcpy(elf, &header, sizeof header);
+    memcpy(elf + header.e_phoff, &load, sizeof load);
+    elf[header.e_entry] = 0xc3; // ret: the entry lies in file-backed executable bytes.
+    assert(elf_image_valid(elf, sizeof elf, PAGE_SIZE));
+}
+
 static int kill_stub(pid_t, int) { return 0; }
+// Put an unrelated 0xcc before the end marker, inside the copied span.
+// The trap must come from its instruction label, not a raw byte count.
+asm(".pushsection .commonfps_stager.1,\"ax\",@progbits\n"
+    ".popsection\n"
+    ".pushsection .commonfps_stager.2,\"ax\",@progbits\n"
+    ".byte 0xcc\n"
+    ".popsection");
 #define kill kill_stub
 #include "../vendor/shellui-loader/stable_shellui_injector.cpp"
 #undef kill
@@ -113,12 +149,12 @@ int pt_close(pid_t, int fd)
 }
 int pt_close_cleanup(pid_t pid, int fd) { return pt_close(pid, fd); }
 void pt_perror(pid_t, const char*) {}
-intptr_t commonfps_stable_elfldr_load(pid_t pid, const uint8_t*, size_t image_size, intptr_t* base, size_t* size)
+intptr_t commonfps_stable_elfldr_load(pid_t pid, const uint8_t* image, size_t bytes, intptr_t* base, size_t* size)
 {
-    assert(image_size == 64);
+    assert(bytes == image_size && elf_image_valid(image, bytes, PAGE_SIZE));
     *size = 4096;
     *base = pt_mmap(pid, 0, *size, 0, 0, -1, 0);
-    return *base + 64;
+    return *base + image_size - 1;
 }
 intptr_t commonfps_stable_elfldr_payload_args(pid_t pid, elfldr_payload_resources* owned)
 {
@@ -131,12 +167,17 @@ unsigned commonfps_stable_import_unresolved_count() { return 0; }
 const char* commonfps_stable_first_unresolved() { return ""; }
 }
 namespace common_fps::ps5 {
-long call_until_breakpoint_on_private_stack(pid_t, uintptr_t, uint64_t, uint64_t,
-    uint64_t, uint64_t, uint64_t, uint64_t, uintptr_t, bool* registers_restored,
+long call_until_breakpoint_on_private_stack(pid_t, uintptr_t entry, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t, uint64_t, uintptr_t trap, bool* registers_restored,
     bool* target_executed) noexcept
 {
     // Never reached when the stager copy failed: nothing may have run.
     assert(!fail_stager_copy);
+    const auto begin = reinterpret_cast<uintptr_t>(&commonfps_stable_stager);
+    const auto local_trap = reinterpret_cast<uintptr_t>(commonfps_stable_stager_trap);
+    assert(local_trap >= begin && local_trap - begin < maps.at(entry));
+    assert(trap == entry + (local_trap - begin));
+    assert(*commonfps_stable_stager_trap == 0xcc);
     helper_called = true;
     if (registers_restored) *registers_restored = !dirty;
     if (target_executed) *target_executed = helper_runs_target;
@@ -147,7 +188,8 @@ int main()
 {
     reset();
     fail_stager_copy = true;
-    uint8_t elf[64]{};
+    uint8_t elf[image_size]{};
+    make_elf(elf);
     const auto result = common_fps::ps5::inject_shellui_stable(42, elf, sizeof elf);
     assert(rwx_seen && !result.remote_stager_ready && !result.bootstrap_started);
     assert(maps.empty() && fds.empty());
