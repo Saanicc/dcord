@@ -14,6 +14,10 @@
 #include <string_view>
 #include <vector>
 
+#include "sbc.h"
+static int initCalls = 0, failInit = 0;
+static int testMsbcInit(sbc_t*, unsigned long);
+#define sbc_init_msbc testMsbcInit
 // Exercise the production parsers and packet sizing with inert host ports.
 #define private public
 #include "../src/bt/hfp_ag.cpp"
@@ -23,9 +27,19 @@
 #include "../third_party/bluev/src/core/audio/a2dp_streamer.cpp"
 #include "../third_party/bluev/src/core/audio/a2dp_params.cpp"
 #undef private
+#undef sbc_init_msbc
 
 using namespace bluev;
-static int sends, commands, records, logs;
+static int sends, commands, records, logs, closes, disconnects;
+static std::uint16_t disconnectedHandle;
+static std::function<void()> waitHook;
+static int testMsbcInit(sbc_t* codec, unsigned long flags)
+{
+    if (++initCalls == failInit) return -1;
+    return sbc_init_msbc(codec, flags);
+}
+extern "C" int prefs_get(const char*) { return 100; }
+
 static std::vector<std::uint8_t> lastSend;
 
 struct Transport : IHciTransport
@@ -92,7 +106,13 @@ bool BtStack::hciSync(std::uint16_t op, const std::uint8_t*, std::uint8_t, int)
 }
 void BtStack::signaling(const std::uint8_t*, int) { ++records; }
 void BtStack::dispatch(std::uint32_t, const std::uint8_t*, int) { ++records; }
-bool BtStack::wait(const std::function<bool()>& done, std::uint32_t, bool) { return done(); }
+bool BtStack::wait(const std::function<bool()>& done, std::uint32_t, bool)
+{ if (waitHook) waitHook(); return done(); }
+bool BtStack::openChannel(L2Channel& ch, std::uint16_t, FrameHandler) { ch.accept(0x44); return true; }
+void BtStack::closeChannel(L2Channel& ch) { ++closes; ch.closed = true; }
+void BtStack::sendDisconnect(std::uint16_t h) { ++disconnects; disconnectedHandle = h; }
+IsoPort g_iso;
+
 bool BtStack::cmd(std::uint16_t, const std::uint8_t*, std::uint8_t) { ++commands; return true; }
 bool BtStack::isTarget(const std::uint8_t* p) const { return std::memcmp(p, m_target.data(), 6) == 0; }
 bool BtStack::hasBond(const BdAddr&) { return false; }
@@ -397,6 +417,169 @@ static void mediaBounds(BtStack& bt, Clock& clock)
     }
 }
 
+
+static void codecAndDlci(BtStack& bt)
+{
+    HfpAg ag(bt);
+    ag.onAt("AT+BAC=12,20");
+    assert(!ag.m_wideAvailable);
+    ag.onAt("AT+BAC=1,02");
+    assert(ag.m_wideAvailable && ag.m_codec == 0);
+    ag.m_offeredCodec = 1;
+    ag.onAt("AT+BCS=2");
+    assert(ag.m_codec == 0);
+    ag.onAt("AT+BCS=1junk");
+    assert(ag.m_codec == 0);
+    ag.onAt("AT+BCS=1");
+    assert(ag.m_codec == 1);
+    const auto agreed_codecs = ag.m_codecs;
+    const auto agreed_offer = ag.m_offeredCodec;
+    for (const char* invalid : {"", "1,", "1,junk", "0", "1,,2"}) {
+        ag.onAt(std::string("AT+BAC=") + invalid);
+        assert(ag.m_codec == 1 && ag.m_offeredCodec == agreed_offer);
+        assert(ag.m_codecs == agreed_codecs && ag.m_wideAvailable);
+        assert(std::string(lastSend.begin(), lastSend.end()).find("ERROR") != std::string::npos);
+    }
+    ag.onAt("AT+BAC=1");
+    assert(ag.m_codec == 0 && ag.m_offeredCodec == 0);
+    ag.m_line = "AT+BC";
+    ag.m_lineOverflow = ag.m_slc = ag.m_dlciOpen = true;
+    ag.m_dlci = 1;
+    const std::uint8_t disc[] = {7, kDisc, 1, 0};
+    ag.onFrame(disc, sizeof disc);
+    assert(ag.m_line.empty() && !ag.m_lineOverflow && !ag.m_slc && !ag.m_dlciOpen);
+    assert(ag.m_codecs.empty() && !ag.m_creditFlow);
+}
+
+static void voiceSafety()
+{
+    for (int fail : {1, 2})
+    {
+        initCalls = 0; failInit = fail;
+        HfpVoice voice(true, 1);
+        assert(!voice.ready());
+        voice.pump(); // failed initialization never encodes
+    }
+    failInit = 0;
+    HfpVoice voice(true, 1);
+    assert(voice.ready());
+    voice.m_out.assign(36, 0x5a); // one 24-byte packet already sent from 60-byte frame
+    const auto deadline = nowUs() - 60000;
+    voice.m_nextUs = deadline;
+    int packets = 0;
+    std::vector<std::uint8_t> bytes;
+    g_iso.write = [&](const std::uint8_t* p, int n) {
+        ++packets; bytes.insert(bytes.end(), p + 3, p + n); return true;
+    };
+    voice.pump(false);
+    assert(packets >= 30); // Catch up the 60 ms stall plus the 30 ms lead.
+    assert(voice.m_nextUs == deadline + packets * 3000LL);
+    assert(bytes.size() >= 36 && std::all_of(bytes.begin(), bytes.begin() + 36,
+                                           [](auto b) { return b == 0x5a; }));
+    HfpVoice cvsd(false, 1);
+    cvsd.m_play.assign(720, 1200); // 90 ms at 8 kHz, including the 60 ms stall.
+    const auto cvsdDeadline = nowUs() - 60000;
+    cvsd.m_nextUs = cvsdDeadline;
+    packets = 0;
+    cvsd.pump(true);
+    assert(packets >= 30 && cvsd.m_play.empty());
+    assert(cvsd.m_nextUs == cvsdDeadline + packets * 3000LL);
+    g_iso.write = {};
+}
+
+static std::vector<std::uint8_t> sdpPdu()
+{
+    return {7, 0, 1, 0, 10, 0, 7, 0x35, 5, 0x19, 0, 3, 8, 7, 0};
+}
+static void repeatedSdpBound(BtStack& bt)
+{
+    HfpAg ag(bt);
+    int transactions = 0;
+    waitHook = [&] {
+        ++transactions;
+        assert(transactions <= 8);
+        assert(lastSend.size() >= 3 && lastSend[0] == 6);
+        // A progressing peer can reuse its continuation token indefinitely.
+        ag.m_sdpReply = {7, 0, lastSend[2], 0, 5, 0, 1, 0, 1, 0xaa};
+    };
+    assert(ag.findHandsFreeChannel() == 0 && transactions == 8);
+    waitHook = {};
+}
+static void outgoingCleanup(BtStack& bt)
+{
+    bt.m_connDone = true; bt.m_connStatus = 0; bt.m_disconnected = false;
+    for (int timeout : {1, 2, 3})
+    {
+        HfpAg ag(bt);
+        int waits = 0;
+        waitHook = [&] {
+            if (waits++ == 0) { ag.m_sdpReply = sdpPdu(); return; }
+            if (waits > timeout) return;
+            ag.m_ua[0] = true;
+            if (waits >= 3) ag.m_pnDone = true;
+        };
+        closes = 0;
+        assert(!ag.connectOut());
+        assert(closes == 2 && ag.m_ch.theirCid == 0 && !ag.m_initiator);
+        assert(!ag.m_ua[0] && !ag.m_pnDone);
+    }
+    waitHook = {};
+}
+static void codecFallback(BtStack& bt)
+{
+    HfpAg ag(bt);
+    bt.m_connDone = true; bt.m_connStatus = 0; bt.m_disconnected = false;
+    ag.m_ch.up = ag.m_dlciOpen = ag.m_slc = true;
+    ag.onAt("AT+BAC=1,2");
+    int sco = 0;
+    waitHook = [&] {
+        if (ag.m_codec == 0) ag.onAt(ag.m_offeredCodec == 2 ? "AT+BCS=2" : "AT+BCS=1");
+        else { bt.m_scoDone = true; bt.m_scoStatus = ++sco <= 2 ? 1 : 0; }
+    };
+    assert(ag.openAudio(true, [] { return true; }) == 1 && sco == 3);
+    assert(ag.m_offeredCodec == 1);
+    ag.onAt("AT+BAC=1,2");
+    sco = 0;
+    assert(ag.openAudio(true, [&] { ag.onAt("AT+BAC=1"); return true; }) == 0);
+    assert(sco == 0); // beforeSco polling invalidated the codec snapshot
+    // AT+BAC= during mSBC setupSco that still succeeds must drop SCO and return 0.
+    ag.onAt("AT+BAC=1,2");
+    bt.m_scoHandle = 0; disconnects = 0; disconnectedHandle = 0; sco = 0;
+    waitHook = [&] {
+        if (ag.m_codec == 0) ag.onAt("AT+BCS=2");
+        else { ++sco; ag.onAt("AT+BAC=1"); bt.m_scoDone = true; bt.m_scoStatus = 0; bt.m_scoHandle = 0x2a; }
+    };
+    assert(ag.openAudio(true, [] { return true; }) == 0);
+    assert(sco == 1 && bt.scoHandle() == 0 && disconnects == 1 && disconnectedHandle == 0x2a);
+    // AT+BAC= during CVSD fallback setupSco that still succeeds must also drop SCO and return 0.
+    ag.onAt("AT+BAC=1,2");
+    bt.m_scoHandle = 0; disconnects = 0; disconnectedHandle = 0; sco = 0;
+    waitHook = [&] {
+        if (ag.m_codec == 0) ag.onAt(ag.m_offeredCodec == 2 ? "AT+BCS=2" : "AT+BCS=1");
+        else if (++sco <= 2) { bt.m_scoDone = true; bt.m_scoStatus = 1; }
+        else { ag.onAt("AT+BAC=1,2"); bt.m_scoDone = true; bt.m_scoStatus = 0; bt.m_scoHandle = 0x2b; }
+    };
+    assert(ag.openAudio(true, [] { return true; }) == 0);
+    assert(sco == 3 && bt.scoHandle() == 0 && disconnects == 1 && disconnectedHandle == 0x2b);
+    // RFCOMM disconnect during setupSco that succeeds must drop SCO and return 0.
+    ag.onAt("AT+BAC=1,2");
+    bt.m_scoHandle = 0; disconnects = 0; disconnectedHandle = 0; sco = 0;
+    waitHook = [&] {
+        if (ag.m_codec == 0) ag.onAt("AT+BCS=2");
+        else { ++sco; ag.discardPending(); bt.m_scoDone = true; bt.m_scoStatus = 0; bt.m_scoHandle = 0x2c; }
+    };
+    assert(ag.openAudio(true, [] { return true; }) == 0);
+    assert(sco == 1 && bt.scoHandle() == 0 && disconnects == 1 && disconnectedHandle == 0x2c);
+    // Legacy headset without AT+BAC= still opens CVSD.
+    ag.m_ch.up = ag.m_dlciOpen = ag.m_slc = true;
+    bt.m_scoHandle = 0; disconnects = 0; disconnectedHandle = 0; sco = 0;
+    waitHook = [&] { ++sco; bt.m_scoDone = true; bt.m_scoStatus = 0; bt.m_scoHandle = 0x2d; };
+    assert(ag.openAudio(true, [] { return true; }) == 1);
+    assert(sco == 1 && bt.scoHandle() == 0x2d && disconnects == 0);
+    bt.m_scoHandle = 0;
+    waitHook = {};
+}
+
 int main()
 {
     Transport transport;
@@ -405,6 +588,13 @@ int main()
     Firmware firmware;
     Clock clock;
     BtStack bt(transport, bonds, usb, firmware, clock);
+    codecAndDlci(bt);
+    voiceSafety();
+    repeatedSdpBound(bt);
+    outgoingCleanup(bt);
+    codecFallback(bt);
+    bt.m_connDone = bt.m_scoDone = false;
+    bt.m_handle = 0;
     mccBounds(bt);
     rfcommBounds(bt);
     eventBounds(bt);

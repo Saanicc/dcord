@@ -82,15 +82,19 @@ static void lease_actions(void)
     }
     for (int kernel = -1; kernel <= 1; kernel++) {
         struct uac_device d = {0};
-        const uint16_t ids[] = {0x0ce6, 0x0df2};
-        for (unsigned i = 0; i < 2; i++) {
-            assert(!strcmp(usb_audio_policy_reason(USB_AUDIO_ALWAYS, 0, 0,
-                0x054c, ids[i], &d, kernel), "Console handles controller audio"));
+        // DualSense (0ce6), DualSense Edge (0df2), and non-DualSense Sony audio (e.g. PULSE 3D 0cd3, 1234).
+        const uint16_t ids[] = {0x0ce6, 0x0df2, 0x0cd3, 0x1234};
+        for (unsigned i = 0; i < sizeof ids / sizeof *ids; i++) {
+            assert(usb_audio_is_sony(0x054c));
             assert(!usb_audio_inventory_visible(0x054c, ids[i]));
+            for (int mode = USB_AUDIO_AUTOMATIC; mode <= USB_AUDIO_OFF; mode++)
+                assert(!strcmp(usb_audio_policy_reason(mode, 0x054c, ids[i],
+                    0x054c, ids[i], &d, kernel), "Handled by the console"));
         }
     }
+    assert(!usb_audio_is_sony(0x0b0e));
     assert(usb_audio_inventory_visible(0x0b0e, 0x0e37));
-    assert(usb_audio_inventory_visible(0x054c, 0x1234));
+    assert(!usb_audio_inventory_visible(0x054c, 0x1234));
 }
 
 static void jabra_detach_list(void)
@@ -382,8 +386,90 @@ static void hardware_volume(void)
     assert(usb_audio_volume_value(5, -25*256, 0, 2*256) == -21*256);
 }
 
+static void wave3_helpers(void)
+{
+    // R2-3: saved directional USB IDs only apply when speaker/microphone == 4.
+    struct usb_audio_choices c = usb_audio_active_choices(0, 0, 0x1111, 1, 0x2222, 2);
+    assert(!c.out_vid && !c.out_pid && !c.in_vid && !c.in_pid);
+    c = usb_audio_active_choices(4, 1, 0x1111, 1, 0x2222, 2);
+    assert(c.out_vid == 0x1111 && c.out_pid == 1 && !c.in_vid && !c.in_pid);
+    c = usb_audio_active_choices(3, 4, 0x1111, 1, 0x2222, 2);
+    assert(!c.out_vid && !c.out_pid && c.in_vid == 0x2222 && c.in_pid == 2);
+    struct usb_audio_selection_candidate devs[] = {
+        {0x3333, 3, 1, 1, 1},
+    };
+    size_t picked[2];
+    // Stale absent out/in IDs with speaker=0, microphone=0 must NOT block Device 0.
+    c = usb_audio_active_choices(0, 0, 0x9999, 9, 0x8888, 8);
+    usb_audio_select(USB_AUDIO_AUTOMATIC, 0, 0, &c, devs, 1, picked);
+    assert(picked[0] == 0 && picked[1] == 0);
+
+    // R2-6: global stream cap.
+    assert(USB_AUDIO_MAX_STREAMS >= 4u);
+    for (size_t n = 0; n < USB_AUDIO_MAX_STREAMS; n++) assert(usb_audio_can_open_stream(n));
+    assert(!usb_audio_can_open_stream(USB_AUDIO_MAX_STREAMS));
+    assert(!usb_audio_can_open_stream(USB_AUDIO_MAX_STREAMS + 5));
+
+    // R2-16: capture candidates must obey speed-specific geometry filtering.
+    uint8_t cap_desc[] = {
+        9, 2, 0, 0, 2, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 0, 1, 1, 0, 0,
+        9, 0x24, 1, 0, 1, 0, 0, 1, 1,
+        9, 4, 1, 0, 0, 1, 2, 0, 0,
+        // Alt 1: mono S16, 24 B/packet (HS-only: FS needs 96 B).
+        9, 4, 1, 1, 1, 1, 2, 0, 0,
+        7, 0x24, 1, 4, 1, 1, 0,
+        11, 0x24, 2, 1, 1, 2, 16, 1, 0x80, 0xbb, 0,
+        9, 5, 0x81, 5, 24, 0, 1, 0, 0,
+        // Alt 2: stereo S16, 192 B/packet (fits both FS and HS).
+        9, 4, 1, 2, 1, 1, 2, 0, 0,
+        7, 0x24, 1, 4, 1, 1, 0,
+        11, 0x24, 2, 1, 2, 2, 16, 1, 0x80, 0xbb, 0,
+        9, 5, 0x81, 5, 192, 0, 1, 0, 0,
+    };
+    cap_desc[2] = (uint8_t)(sizeof cap_desc & 0xffu);
+    cap_desc[3] = (uint8_t)(sizeof cap_desc >> 8);
+    struct uac_device parsed;
+    assert(usb_audio_parse(cap_desc, sizeof cap_desc, &parsed, USB_AUDIO_HIGH) == 1);
+    assert(parsed.capture.present && parsed.capture.alt_setting == 1 && parsed.capture.channels == 1);
+    assert(usb_audio_parse(cap_desc, sizeof cap_desc, &parsed, USB_AUDIO_FULL) == 1);
+    assert(parsed.capture.present && parsed.capture.alt_setting == 2 && parsed.capture.channels == 2 &&
+           parsed.capture.packet_capacity == 192);
+
+    // R2-17: resolve ambiguous interval-4 timing for HS-only geometry.
+    struct uac_format iv4 = {.present = 1, .endpoint = 0x81, .interval = 4, .sync_type = 1,
+        .channels = 1, .subslot = 2, .bits = 16, .max_packet_size = 96, .packet_capacity = 96};
+    assert(usb_audio_measured_speed(4, 32000, 32) == USB_AUDIO_UNKNOWN);
+    assert(usb_audio_resolve_speed(&iv4, 32000, 32) == USB_AUDIO_HIGH);
+    assert(usb_audio_resolve_speed(&iv4, 256000, 32) == USB_AUDIO_UNKNOWN);
+
+    // R2-23: confirm speed across two pipelined transfers; collection stall fails closed.
+    struct uac_format iv1 = {.present = 1, .endpoint = 0x01, .interval = 1, .sync_type = 3,
+        .channels = 2, .subslot = 2, .bits = 16, .max_packet_size = 192, .packet_capacity = 192};
+    assert(usb_audio_confirm_speed(&iv1, 8000, 8000, 64) == USB_AUDIO_HIGH);
+    assert(usb_audio_confirm_speed(&iv1, 64000, 64000, 64) == USB_AUDIO_FULL);
+    // 35 ms userspace collection stall on HS transfer 0 makes transfer 0 look like FS (43 ms)
+    // while already-completed transfer 1 collects immediately (~50 us): must NOT misclassify as FS.
+    assert(usb_audio_confirm_speed(&iv1, 43000, 50, 64) == USB_AUDIO_UNKNOWN);
+    assert(usb_audio_confirm_speed(&iv1, 8000, 43000, 64) == USB_AUDIO_UNKNOWN);
+    assert(usb_audio_confirm_speed(&iv4, 64000, 64000, 64) == USB_AUDIO_HIGH);
+
+    // R2-24: stale age limit constant.
+    assert(USB_AUDIO_STALE_MS > 0u && USB_AUDIO_STALE_MS <= 100u);
+
+    // R2-25: busy discovery probes back off instead of stopping permanently after 5 tries.
+    assert(usb_audio_busy_backoff_ms(1) == 1000u);
+    assert(usb_audio_busy_backoff_ms(4) == 1000u);
+    assert(usb_audio_busy_backoff_ms(5) == 5000u);
+    assert(usb_audio_busy_backoff_ms(6) == 10000u);
+    assert(usb_audio_busy_backoff_ms(7) == 20000u);
+    assert(usb_audio_busy_backoff_ms(8) == 30000u);
+    assert(usb_audio_busy_backoff_ms(50) == 30000u);
+}
+
 int main(void)
 {
+    wave3_helpers();
     directional_selection();
     latency_trim();
     trim_crossfade();
@@ -448,8 +534,13 @@ int main(void)
 
     struct uac_device d = {.playback = f};
     assert(!*usb_audio_reason(&d));
-    assert(!*usb_audio_policy_reason(USB_AUDIO_ALWAYS, 0, 0, 0x054c, 0x1234, &d, 0));
-    assert(*usb_audio_policy_reason(USB_AUDIO_ALWAYS, 0, 0, 0x054c, 0x0ce6, &d, 0));
+    assert(!*usb_audio_policy_reason(USB_AUDIO_ALWAYS, 0, 0, 0x0b0e, 0x0e37, &d, 0));
+    assert(!strcmp(usb_audio_policy_reason(USB_AUDIO_ALWAYS, 0, 0, 0x054c, 0x1234, &d, 0),
+                   "Handled by the console"));
+    assert(!strcmp(usb_audio_policy_reason(USB_AUDIO_MANUAL, 0x054c, 0x0cd3, 0x054c, 0x0cd3, &d, 0),
+                   "Handled by the console"));
+    assert(!strcmp(usb_audio_policy_reason(USB_AUDIO_ALWAYS, 0, 0, 0x054c, 0x0ce6, &d, 0),
+                   "Handled by the console"));
 
     d.playback.sync_type = 1; d.playback.feedback_endpoint = 0x83;
     assert(!strcmp(usb_audio_reason(&d), "asynchronous output with feedback not supported yet"));

@@ -223,11 +223,38 @@ std::string room_title(const discord::Snapshot &s, const std::string &channel)
     return "Voice";
 }
 
+int VoiceRoom::find_audio_focus(const std::vector<discord::AudioDeviceChoice> &devices) const
+{
+    if (audio_focus_.choice < 0)
+        return -1;
+    for (std::size_t i = 0; i < devices.size(); ++i)
+    {
+        const auto &d = devices[i];
+        if (d.choice != audio_focus_.choice)
+            continue;
+        if (d.choice == 4 && (d.vid != audio_focus_.vid || d.pid != audio_focus_.pid))
+            continue;
+        if (d.choice == 3 && d.name != audio_focus_.bt_name)
+            continue;
+        return static_cast<int>(i);
+    }
+    return -1;
+}
+
+void VoiceRoom::set_audio_focus(const discord::AudioDeviceChoice &device)
+{
+    audio_focus_.choice = device.choice;
+    audio_focus_.vid = device.choice == 4 ? device.vid : 0;
+    audio_focus_.pid = device.choice == 4 ? device.pid : 0;
+    audio_focus_.bt_name = device.choice == 3 ? device.name : std::string();
+}
+
 void VoiceRoom::open(const std::string &channel_id)
 {
     channel_ = channel_id;
     focus_ = kMute;
     audio_open_ = audio_list_ = relay_prompt_ = false;
+    audio_focus_ = {};
 }
 
 bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input, float dt, hui::ui::Feedback &feedback,
@@ -279,18 +306,39 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     {
         const bool input_device = audio_row_ == 0;
         const auto devices = discord::audio_devices(s, input_device);
-        audio_at_ = std::clamp(audio_at_, 0, static_cast<int>(devices.size()) - 1);
+        const int n = static_cast<int>(devices.size());
+        const int focused_idx = audio_list_ ? find_audio_focus(devices) : -1;
+        if (focused_idx >= 0)
+            audio_at_ = focused_idx;
         if (input.is_pressed(Action::back))
         {
-            if (audio_list_) audio_list_ = false;
-            else audio_open_ = false;
+            if (audio_list_)
+            {
+                audio_list_ = false;
+                audio_focus_ = {};
+            }
+            else
+                audio_open_ = false;
             feedback.play(hui::audio::Cue::back);
         }
         else if (input.nav == Direction::up || input.nav == Direction::down)
         {
             const int move = input.nav == Direction::down ? 1 : -1;
-            if (audio_list_) audio_at_ = (audio_at_ + move + devices.size()) % devices.size();
-            else audio_row_ ^= 1;
+            if (audio_list_)
+            {
+                if (n > 0)
+                {
+                    if (focused_idx >= 0)
+                        audio_at_ = (focused_idx + move + n) % n;
+                    else if (move > 0)
+                        audio_at_ = audio_at_ >= 0 && audio_at_ < n ? audio_at_ : 0;
+                    else
+                        audio_at_ = audio_at_ > 0 ? std::min(audio_at_ - 1, n - 1) : n - 1;
+                    set_audio_focus(devices[audio_at_]);
+                }
+            }
+            else
+                audio_row_ ^= 1;
             feedback.play(hui::audio::Cue::focus);
         }
         else if (input.is_pressed(Action::confirm))
@@ -299,16 +347,21 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
             {
                 audio_list_ = true;
                 audio_at_ = discord::audio_device_selected(s, input_device, devices);
+                if (audio_at_ >= 0 && audio_at_ < n)
+                    set_audio_focus(devices[audio_at_]);
+                else
+                    audio_focus_ = {};
             }
-            else
+            else if (focused_idx >= 0)
             {
-                const auto &d = devices[audio_at_];
+                const auto &d = devices[focused_idx];
                 if (relay_wait_ || s.overlay_pick.result == "pending") return true;
                 if (d.choice == 1 && !s.prefs.overlay)
                 {
                     relay_prompt_ = true;
                     relay_input_ = input_device;
                     audio_list_ = false;
+                    audio_focus_ = {};
                     audio_at_ = discord::audio_device_selected(s, input_device, devices);
                     feedback.play(hui::audio::Cue::focus);
                     return true;
@@ -327,6 +380,7 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
                 }
                 pref(input_device ? "microphone" : "speaker", d.choice);
                 audio_list_ = false;
+                audio_focus_ = {};
                 feedback.play(hui::audio::Cue::toggle);
             }
         }
@@ -415,6 +469,7 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
         {
             audio_open_ = true;
             audio_list_ = false;
+            audio_focus_ = {};
             audio_row_ = 0;
             feedback.play(hui::audio::Cue::modal_open);
         }
@@ -607,10 +662,12 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
     {
         const bool input_device = audio_row_ == 0;
         const auto devices = discord::audio_devices(s, input_device);
+        const int n = static_cast<int>(devices.size());
         const int selected = discord::audio_device_selected(s, input_device, devices);
-        const int at = std::clamp(audio_at_, 0, static_cast<int>(devices.size()) - 1);
-        const int first = at / 6 * 6;
-        const int count = audio_list_ ? std::min(6, static_cast<int>(devices.size()) - first) : 2;
+        const int focused_idx = audio_list_ ? find_audio_focus(devices) : -1;
+        const int anchor = focused_idx >= 0 ? focused_idx : (n > 0 ? std::clamp(audio_at_, 0, n - 1) : 0);
+        const int first = anchor / 6 * 6;
+        const int count = audio_list_ ? std::min(6, std::max(0, n - first)) : 2;
         const Rect panel{650.0f, kCtrlY - 136.0f - count * 68.0f, 620.0f, 76.0f + count * 68.0f};
         list.shadow(panel, 20.0f, 40.0f, Color::rgb(0, 0.5f));
         list.rounded_rect(panel, 20.0f, kRaised);
@@ -619,7 +676,7 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         for (int i = 0; i < count; ++i)
         {
             const Rect r{panel.x + 16.0f, panel.y + 68.0f + i * 68.0f, panel.w - 32.0f, 60.0f};
-            const bool focused = audio_list_ ? first + i == at : i == audio_row_;
+            const bool focused = audio_list_ ? (focused_idx >= 0 && first + i == focused_idx) : i == audio_row_;
             if (focused) list.rounded_rect(r, 12.0f, kRaisedHigh);
             if (audio_list_)
             {

@@ -49,6 +49,7 @@
 //          legacy vid.pid prefixes remain readable
 // The worker is built without the C++ library: plain buffers only.
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include "live_pill.hpp"
@@ -253,6 +254,23 @@ float live_time_w=0,live_count_w=0;
 int live_cached_corner=-1;float live_cached_width=-1;
 bool live_background_ready=false;
 char live_image_path[200]{};
+// Bounded single-slot SPSC handoff for LIVE pill PNG generation (UI thread never writes files).
+struct LiveRasterReq {
+    std::uint64_t gen=0;
+    int corner=0,width_half=0;
+    pill::Shape shape{};
+};
+struct LiveRasterRes {
+    std::uint64_t gen=0;
+    bool ok=false;
+    char path[200]{};
+};
+std::atomic<int> live_io_state{0}; // 0 idle (UI owns), 1 queued (worker owns), 2 done (UI owns)
+LiveRasterReq live_io_req{};
+LiveRasterRes live_io_res{};
+std::uint64_t live_want_gen=0;
+bool live_want_pending=false;
+LiveRasterReq live_want_req{};
 void* talk_avatar[kTalkRows]={}; void* talk_ring[kTalkRows]={}; void* talk_name[kTalkRows]={};
 void* talk_bars[kTalkRows]={};
 // The mini settings.
@@ -404,7 +422,14 @@ bool parse(const char* line,State& s){
     field(&p,s.quality,sizeof s.quality);
     char values[128];field(&p,values,sizeof values);
     const char* v=values;
-    for(int i=0;i<kSettingCount&&*v;i++){char one[8];field(&v,one,sizeof one,'.');std::sscanf(one,"%d",&s.set[i]);}
+    for(int i=0;i<kSettingCount&&*v;i++){
+        char one[16];field(&v,one,sizeof one,'.');
+        int parsed=s.set[i];
+        if(std::sscanf(one,"%d",&parsed)==1){
+            const Setting& set=kSettings[i];
+            s.set[i]=parsed<set.min?set.min:parsed>set.max?set.max:parsed;
+        }
+    }
     char bt[400];field(&p,bt,sizeof bt);
     const char* q=bt;
     field(&q,f,sizeof f,'~');s.bt_on=f[0]=='1'||f[0]=='2';s.airpods=f[0]=='2';
@@ -741,7 +766,7 @@ void render_settings(Builder& b){
             b.set_rect(drop_word[j],{kRowX+48,dy+6+kOptionH*j+6,kRowW-120,34});
             b.set_text(drop_word[j],names[j]);}}
     show(b,drop_bg,settings&&expanded);show(b,drop_on,settings&&expanded);
-    show(b,drop_check,settings&&expanded&&current<count);
+    show(b,drop_check,settings&&expanded&&current>=0&&current<count);
     for(int j=0;j<kOptions;j++)show(b,drop_word[j],settings&&expanded&&j<count);
     const bool note=settings&&nitro_choice();
     if(note){
@@ -806,6 +831,45 @@ int kb_page=0;   // 0 letters, 1 symbols
 int kb_row=1,kb_col=0; // the highlighted key (row 4: an index into kFuncs)
 float kb_x=0.5f; // the column it was last moved to along a row: up and down keep it
 int kb_sx=0,kb_sy=0; // the stick's last direction
+// Per-channel drafts: switching channels never reuses another channel's draft.
+struct KbDraft {
+    char channel[24]{};
+    char text[kKbMax*4+1]{};
+    int len=0,chars=0,caret=0;
+    std::uint64_t stamp=0;
+};
+constexpr int kKbDraftSlots=4;
+KbDraft kb_drafts[kKbDraftSlots];
+std::uint64_t kb_draft_clock=0;
+void kb_clear_draft_slot(const char* chan){
+    if(!chan||!chan[0])return;
+    for(KbDraft& d:kb_drafts)if(!std::strcmp(d.channel,chan)){d=KbDraft{};return;}
+}
+void kb_save_draft(const char* chan){
+    if(!chan||!chan[0])return;
+    if(!kb_len){kb_clear_draft_slot(chan);return;}
+    KbDraft* target=nullptr;
+    for(KbDraft& d:kb_drafts)if(!std::strcmp(d.channel,chan)){target=&d;break;}
+    if(!target)for(KbDraft& d:kb_drafts)if(!d.channel[0]){target=&d;break;}
+    if(!target){
+        target=&kb_drafts[0];
+        for(int i=1;i<kKbDraftSlots;i++)if(kb_drafts[i].stamp<target->stamp)target=&kb_drafts[i];
+    }
+    std::snprintf(target->channel,sizeof target->channel,"%s",chan);
+    std::memcpy(target->text,kb_text,std::size_t(kb_len)+1);
+    target->len=kb_len;target->chars=kb_chars;target->caret=kb_caret;
+    target->stamp=++kb_draft_clock;
+}
+void kb_load_draft(const char* chan){
+    kb_text[0]=0;kb_len=kb_chars=kb_caret=0;
+    if(!chan||!chan[0])return;
+    for(KbDraft& d:kb_drafts)if(!std::strcmp(d.channel,chan)){
+        std::memcpy(kb_text,d.text,std::size_t(d.len)+1);
+        kb_len=d.len;kb_chars=d.chars;kb_caret=d.caret;
+        d.stamp=++kb_draft_clock;
+        return;
+    }
+}
 
 int key_count(int row){return row<4?kKbCols:kFuncCount;}
 float key_left(int row,int i){return row<4?float(i):kFuncs[i].x;}
@@ -877,8 +941,8 @@ void render_kb(Builder& b){
     static char text[kKbMax*4+16]; // off the stack
     int caret_at=0;
     if(kb_len)field_text(text,sizeof text,&caret_at);
-    else if(kb_channel[0])std::snprintf(text,sizeof text,"Message %s",chat.title);
     else if(kb_title[0])std::snprintf(text,sizeof text,"Message %s",kb_title);
+    else if(kb_channel[0])std::snprintf(text,sizeof text,"Message %s",chat.title);
     else std::snprintf(text,sizeof text,"Message");
     if(kb_style!=(kb_len?1:0)){kb_style=kb_len?1:0;b.set_text_style(kb_input,kKbTextSize,3,kb_len?kWhite:kDim,0);}
     if(std::strcmp(text,kb_shown)){std::snprintf(kb_shown,sizeof kb_shown,"%s",text);b.set_text(kb_input,text);}
@@ -1018,9 +1082,13 @@ float render_pages(Builder& b){
         }
     }else if(rows_men){
         if(men_sel>=chat.nmen)men_sel=chat.nmen-1;
+        if(men_sel<0)men_sel=0;
+        shown_rows=men_shown();
+        const int max_top=chat.nmen-shown_rows;
+        if(men_top>max_top)men_top=max_top;
+        if(men_top<0)men_top=0;
         if(men_sel<men_top)men_top=men_sel;
         if(men_sel>=men_top+kMsgRows)men_top=men_sel-kMsgRows+1;
-        shown_rows=men_shown();
         for(int i=0;i<shown_rows;i++){
             const Men& m=chat.men[men_top+i];MsgRow& r=mrow[i];
             art(b,r.bg,"men_row");
@@ -1065,8 +1133,9 @@ void place_timer(Builder& b){
 
 // ponytail: files from older builds are not swept (one ~80 KB PNG per corner/width per build);
 // a sweep needs opendir/readdir/unlink, which no worker has run in ShellUI yet.
-bool live_raster(const pill::Layout& layout,Builder& b){
-    if(!live_background)return false;
+// Runs on the background worker thread only (pump_io), never on ShellUI's UI thread.
+bool live_raster_io(const LiveRasterReq& req,char (&out)[200]){
+    out[0]=0;
 #ifndef LIVE_PILL_HOST
     (void)mkdir("/user/data/dcord",0700);
     (void)mkdir("/user/data/dcord/overlay",0700);
@@ -1077,7 +1146,7 @@ bool live_raster(const pill::Layout& layout,Builder& b){
     char next[200],temp[208];
     // Half-pixel units preserve the exact layout width in a bounded integer key.
     const int n=std::snprintf(next,sizeof next,"%s/%016llx_%d_%d.png",LIVE_PILL_DIR,
-        (unsigned long long)OVERLAY_BUILD,layout.corner,int(layout.background.w*2));
+        (unsigned long long)OVERLAY_BUILD,req.corner,req.width_half);
     if(n<0||std::size_t(n)>=sizeof next)return false;
     struct stat info{};
     if(stat(next,&info)!=0){
@@ -1086,14 +1155,32 @@ bool live_raster(const pill::Layout& layout,Builder& b){
         // Reject a pre-existing temp symlink/non-regular entry before opening it.
         if(stat(temp,&info)==0&&!S_ISREG(info.st_mode))return false;
         FILE* f=std::fopen(temp,"wb");if(!f)return false;
-        bool ok=pill::png(f,pill::shape(layout.background.w,layout.divider_x,layout.corner));
+        bool ok=pill::png(f,req.shape);
         if(std::fflush(f)!=0)ok=false;
         if(std::fclose(f)!=0)ok=false;
         if(ok)ok=std::rename(temp,next)==0;
         if(!ok){std::remove(temp);return false;}
     }else if(!S_ISREG(info.st_mode)||info.st_size<=0)return false;
-    if(!b.set_image(live_background,next))return false;
-    std::snprintf(live_image_path,sizeof live_image_path,"%s",next);return true;
+    std::snprintf(out,sizeof out,"%s",next);return true;
+}
+void poll_live_io(Builder& b){
+    if(live_io_state.load(std::memory_order_acquire)==2){
+        const LiveRasterRes res=live_io_res;
+        live_io_state.store(0,std::memory_order_release);
+        if(res.gen==live_want_gen){
+            if(res.ok&&live_background&&b.set_image(live_background,res.path)){
+                live_background_ready=true;
+                std::snprintf(live_image_path,sizeof live_image_path,"%s",res.path);
+            }else live_background_ready=false;
+            const bool live_on=!open&&st.state!='x'&&st.live[0];
+            show(b,live_background,live_on&&live_background_ready);
+        }
+    }
+    if(live_want_pending&&live_io_state.load(std::memory_order_acquire)==0){
+        live_io_req=live_want_req;
+        live_want_pending=false;
+        live_io_state.store(1,std::memory_order_release);
+    }
 }
 Color pill_color(pill::Id r,pill::Id g,pill::Id b,pill::Id a){
     const auto c=pill::ink(r,g,b,a);return {c.r,c.g,c.b,c.a};
@@ -1102,8 +1189,14 @@ void place_live(Builder& b){
     const auto layout=pill::layout(st.set[kPillCorner],pill::get(pill::InsetX),pill::get(pill::InsetY),live_time_w,live_count_w);
     if(layout.corner!=live_cached_corner||layout.background.w!=live_cached_width){
         live_cached_corner=layout.corner;live_cached_width=layout.background.w;
-        live_background_ready=live_raster(layout,b);
+        // Keep the previous background shown until the new PNG replaces it: no flicker.
+        if(live_background){
+            live_want_req=LiveRasterReq{++live_want_gen,layout.corner,int(layout.background.w*2),
+                pill::shape(layout.background.w,layout.divider_x,layout.corner)};
+            live_want_pending=true;
+        }
     }
+    poll_live_io(b);
     // Raster failure must not hide native labels/icons or display an old-corner shape.
     show(b,live_background,live_background_ready);
     if(live_background)b.set_rect(live_background,layout.background);
@@ -1256,7 +1349,9 @@ void reset(){
     for(void*& w:page_word)w=nullptr;
     for(MsgRow& r:mrow)r=MsgRow{};
     rows_layout=0;strip_page=-1;title_mode=1;for(bool& m:row_mine)m=false;
-    kb_channel[0]=0;
+    kb_channel[0]=0;kb_title[0]=0;
+    for(KbDraft& d:kb_drafts)d=KbDraft{};
+    kb_draft_clock=0;
     open=false;focus=0;stick=0;settings=false;settings_help=false;tab=row=option=0;expanded=false;frame_now=0;alive_at=0;seen[0]=0;
     for(Pending& p:pending)p=Pending{};
     audio_pick=AudioPick{};
@@ -1277,6 +1372,8 @@ void reset(){
     for(void*& w:live_count_probes)w=nullptr;
     live_time_len=live_count_len=live_probe_wait=0;live_time_w=live_count_w=0;
     live_cached_corner=-1;live_cached_width=-1;live_background_ready=false;live_image_path[0]=0;
+    live_io_state.store(0,std::memory_order_relaxed);live_io_req=LiveRasterReq{};live_io_res=LiveRasterRes{};
+    live_want_gen=0;live_want_pending=false;live_want_req=LiveRasterReq{};
     for(int i=0;i<kRows;i++)row_bg[i]=row_avatar[i]=row_ring[i]=row_name[i]=row_icon[i]=nullptr;
     for(int i=0;i<kTiles;i++)tile[i]=tile_icon[i]=tile_label[i]=nullptr;
     for(int i=0;i<4;i++)hint_icon[i]=hint_text[i]=nullptr;
@@ -1420,20 +1517,33 @@ bool build(Builder& b){
 }
 
 namespace {
+bool audio_option_present(int dir,const AudioOption& d){
+    if(dir<0||dir>1)return false;
+    const AudioList& list=st.audio[dir];
+    for(int i=0;i<list.count;i++){
+        const AudioOption& o=list.options[i];
+        if(o.choice==d.choice&&(d.choice!=4||(o.vid==d.vid&&o.pid==d.pid)))return true;
+    }
+    return false;
+}
 // cmd.bin holds one command: wait for the core's echoed identity before the next write.
 void send_audio(Builder& b){
     if(!audio_pick.active)return;
-    if(frame_now>=audio_pick.until||!st.audio_wire){audio_pick.active=false;return;}
+    if(frame_now>=audio_pick.until||!st.audio_wire||!audio_option_present(audio_pick.direction,audio_pick.device)){
+        audio_pick.active=false;return;
+    }
     if(frame_now<audio_pick.next)return;
     const AudioOption& d=audio_pick.device;
     char command[48];
+    bool final_step=false;
     if(d.choice==4&&st.audio_vid[audio_pick.direction]!=d.vid)std::snprintf(command,sizeof command,"set usb_%s_vid %d",audio_pick.direction?"out":"in",d.vid);
     else if(d.choice==4&&st.audio_pid[audio_pick.direction]!=d.pid)std::snprintf(command,sizeof command,"set usb_%s_pid %d",audio_pick.direction?"out":"in",d.pid);
     else{
         std::snprintf(command,sizeof command,"set %s %d",audio_pick.direction?"speaker":"microphone",d.choice);
-        audio_pick.active=false;
+        final_step=true;
     }
-    b.send(command);audio_pick.next=frame_now+30;
+    if(b.send(command)&&final_step)audio_pick.active=false;
+    audio_pick.next=frame_now+30;
 }
 
 void apply(int s,int v,Builder& b){
@@ -1471,7 +1581,8 @@ void kb_shift_key(){if(!kb_page)kb_shift=kb_shift==0?1:kb_shift==1?2:0;} // twic
 
 void kb_send(Builder& b){
     if(!kb_len)return;
-    b.send_text(kb_text,kb_channel);
+    if(!b.send_text(kb_text,kb_channel))return;
+    kb_clear_draft_slot(kb_channel);
     kb_text[0]=0;kb_len=kb_chars=kb_caret=0;kb_shift=0;kb_page=0;
     kb=false;
 }
@@ -1532,15 +1643,19 @@ void settings_pad(std::uint32_t down,Builder& b){
     const int move=((down&kDown)?1:0)-((down&kUp)?1:0);
     const int change=((down&kRight)?1:0)-((down&kLeft)?1:0);
     if(expanded){
+        if(!can_open(s)){expanded=false;render(b);return;}
         const char* names[kOptions];int current=0;
         const int count=choices(s,names,current);
+        if(!count){expanded=false;render(b);return;}
+        if(option<0)option=0;
+        if(option>=count)option=count-1;
         // Above 720p · 30 fps the note under the choices says what it needs; one Select picks.
         if(down&kCircle)expanded=false;
         else if(move&&count)option=((option+move)%count+count)%count;
         else if(down&kCross){
             if(s==kInput||s==kOutput){
                 const int dir=s==kOutput;
-                if(option<st.audio[dir].count){
+                if(option>=0&&option<st.audio[dir].count){
                     const AudioOption d=st.audio[dir].options[option];
                     if(d.choice==4){audio_pick={true,dir,d,frame_now,frame_now+600};send_audio(b);}
                     else{
@@ -1578,7 +1693,7 @@ void settings_pad(std::uint32_t down,Builder& b){
         else if(can_open(s)){
             const char* names[kOptions];int current=0;
             const int count=choices(s,names,current);
-            expanded=true;option=current<count?current:0;}}
+            if(count>0){expanded=true;option=(current>=0&&current<count)?current:0;}}}
     if(move||change||(down&kCross))render(b);
 }
 }  // namespace
@@ -1608,7 +1723,14 @@ void set_page(int to,Builder& b){
 }
 
 void open_kb(const char* channel,const char* name,Builder& b){
-    kb=true;std::snprintf(kb_channel,sizeof kb_channel,"%s",channel);std::snprintf(kb_title,sizeof kb_title,"%s",name);
+    const char* next_chan=channel?channel:"";
+    const char* next_name=name?name:"";
+    if(std::strcmp(kb_channel,next_chan)!=0){
+        kb_save_draft(kb_channel);
+        kb_load_draft(next_chan);
+        kb_shift=0;kb_page=0;
+    }
+    kb=true;std::snprintf(kb_channel,sizeof kb_channel,"%s",next_chan);std::snprintf(kb_title,sizeof kb_title,"%s",next_name);
     kb_x=key_center(kb_row,kb_col);render(b);
 }
 
@@ -1692,10 +1814,18 @@ void on_text(const char* line,Builder& b){
         if(frame_now>=p.until||st.set[i]==p.value)p.until=0;else st.set[i]=p.value;}
     Pending& bt=pending[kSettingCount];
     if(bt.until){if(frame_now>=bt.until||st.bt_on==(bt.value!=0))bt.until=0;else st.bt_on=bt.value!=0;}
+    if(audio_pick.active&&(!st.audio_wire||!audio_option_present(audio_pick.direction,audio_pick.device)))
+        audio_pick.active=false;
     if(expanded){
-        const char* names[kOptions];int current=0;
-        const int count=choices(setting_at(kTabs[tab],row),names,current);
-        if(!count)expanded=false;else if(option>=count)option=count-1;
+        const int s=setting_at(kTabs[tab],row);
+        if(!can_open(s))expanded=false;
+        else{
+            const char* names[kOptions];int current=0;
+            const int count=choices(s,names,current);
+            if(!count)expanded=false;
+            else if(option<0)option=0;
+            else if(option>=count)option=count-1;
+        }
     }
     if(row>=rows_in(kTabs[tab])){row=rows_in(kTabs[tab])-1;expanded=false;}
     if(st.set[5]!=hold)b.set_hold((st.set[5]+3)*100);
@@ -1728,7 +1858,7 @@ void on_chat(const char* feed,Builder& b){
     if(pend_chan[0]&&!std::strcmp(chat.chan,pend_chan))pend_chan[0]=0; // it arrived
     men_sel=0;
     for(int i=0;i<chat.nmen;i++)if(!std::strcmp(chat.men[i].id,sel)){men_sel=i;break;}
-    if(chat.nmen)std::snprintf(men_id,sizeof men_id,"%s",chat.men[men_sel].id);else men_id[0]=0;
+    if(chat.nmen)std::snprintf(men_id,sizeof men_id,"%s",chat.men[men_sel].id);else{men_id[0]=0;men_top=0;}
     if(open&&page==2&&chat.unseen>0){chat.unseen=0;b.send("seen");} // read as they come in
     overlay::hook_diag::stage(overlay::hook_diag::chat_feed,5); // widget updates
     render(b);
@@ -1759,6 +1889,7 @@ void on_tick(std::uint64_t frame,Builder& b){
         pill_x=pill_from+(pill_target()-pill_from)*e;
         b.set_rect(tab_on,{pill_x,kStripY+4,167,56});}
     if(reveal&&open&&!--reveal)render(b); // the content, laid out by now
+    poll_live_io(b);
     if(live_probe_wait&&!open&&st.state!='x'&&st.live[0]&&!--live_probe_wait){
         float tw=0,cw=0;
         for(int i=0;i<10;i++){
@@ -1780,6 +1911,14 @@ void on_tick(std::uint64_t frame,Builder& b){
         st.state='x';
         go_inert(b);
         render(b);}
+}
+
+bool pump_io(){
+    if(live_io_state.load(std::memory_order_acquire)!=1)return false;
+    live_io_res.ok=live_raster_io(live_io_req,live_io_res.path);
+    live_io_res.gen=live_io_req.gen;
+    live_io_state.store(2,std::memory_order_release);
+    return true;
 }
 
 }}  // namespace oui::app

@@ -50,11 +50,10 @@ void BtStack::resetCredits()
 
 void BtStack::dropAllLinks(std::uint32_t pauseMs)
 {
-    for (int h = 1; h <= 8; h++)
-    {
-        sendDisconnect(static_cast<std::uint16_t>(h));
-        poll(pauseMs);
-    }
+    if (m_lastLinkHandle == 0 || m_retired) return;
+    m_retired = false;
+    sendDisconnect(m_lastLinkHandle);
+    wait([this] { return m_retired; }, pauseMs, false);
 }
 
 void BtStack::sendDisconnect(std::uint16_t handle)
@@ -116,7 +115,7 @@ bool BtStack::hciSync(std::uint16_t opcode, const std::uint8_t* params, std::uin
 {
     const int tries = attempts < 1 ? 1 : attempts;
 
-    for (int attempt = 1;; attempt++)
+    for (int attempt = 1; !cancelled(); attempt++)
     {
         m_ccOp = 0;
         if (!cmd(opcode, params, length))
@@ -139,7 +138,7 @@ bool BtStack::hciSync(std::uint16_t opcode, const std::uint8_t* params, std::uin
             return false;
         }
     }
-    return m_cc[5] == 0 && m_ccLen > 5;
+    return !cancelled() && m_ccLen > 5 && m_cc[5] == 0;
 }
 
 bool BtStack::wait(const std::function<bool()>& done, std::uint32_t timeoutMs, bool stopOnLinkLoss)
@@ -160,6 +159,7 @@ bool BtStack::wait(const std::function<bool()>& done, std::uint32_t timeoutMs, b
 
     while (!done())
     {
+        if (cancelled()) return false;
         std::int64_t left = static_cast<std::int64_t>(deadline - m_clock.nowMs());
 
         if (left < 1)
@@ -199,6 +199,8 @@ bool BtStack::refuseNestedPoll()
 
 bool BtStack::queueSend(std::uint32_t cid, const std::uint8_t* data, int length)
 {
+    for (int i = 0; i < m_channelCount; ++i)
+        if (m_channels[i]->theirCid == cid && m_channels[i]->psm != 1 && !m_encOn) return false;
     if (length < 0 || length > maxFrame() || m_outgoing.size() >= 64 || m_disconnected)
     {
         logLine("bt: control send queue refused frame");
@@ -293,6 +295,22 @@ bool BtStack::send(std::uint32_t cid, const std::uint8_t* data, int len, std::ui
 
     if (!m_transport.sendAcl(pkt, len + 8, timeoutMs))
     {
+        if (m_transport.aclOutBusy())
+        {
+            const auto now = m_clock.nowMs();
+            if (!m_busyLogged || now - m_busyLogAt >= 1000)
+            {
+                m_busyLogged = true;
+                m_busyLogAt = now;
+                const auto age = m_ifCount > 0 ? now - m_inflight[m_ifHead] : 0;
+                const char* channel = cid == 1 ? "signaling" : "unregistered";
+                for (int i = 0; i < m_channelCount; ++i)
+                    if (m_channels[i]->theirCid == cid) channel = m_channels[i]->name;
+                logLine("hci: ACL out still busy: in-flight=%d credits=%d oldest=%llu ms queue=%zu channel=%s cid=%#x",
+                        m_ifCount, m_credits, static_cast<unsigned long long>(age), m_outgoing.size(),
+                        channel, static_cast<unsigned>(cid));
+            }
+        }
         return false;
     }
 

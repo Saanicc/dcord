@@ -99,13 +99,12 @@ void notify_tv(int muted, const char *device)
     pthread_mutex_unlock(&lock);
 }
 
-void notify_call_audio(void)
+void notify_call_audio(const char *text)
 {
     pthread_once(&pacer_once, start_pacer);
     pthread_mutex_lock(&lock);
-    snprintf(call_audio_notice, sizeof call_audio_notice,
-             "Overlay not loaded. Call audio works only in the app.\n"
-             "Pick another audio device for games.");
+    snprintf(call_audio_notice, sizeof call_audio_notice, "%s",
+             text && *text ? text : "Overlay not loaded. Load it to hear calls in games.");
     pthread_cond_signal(&wake);
     pthread_mutex_unlock(&lock);
 }

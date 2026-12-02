@@ -55,16 +55,25 @@ class StreamRing
     std::size_t read(float *stereo, std::size_t frames)
     {
         const std::size_t tail = tail_.load(std::memory_order_relaxed);
+        const std::size_t floor = discard_before_.load(std::memory_order_acquire);
         const std::size_t head = head_.load(std::memory_order_acquire);
-        const std::size_t count = std::min(frames, head - tail);
+        const std::size_t start = std::max(tail, floor);
+        const std::size_t count = std::min(frames, head - start);
         for (std::size_t i = 0; i < count; ++i)
         {
-            const std::size_t at = ((tail + i) % capacity_) * 2;
+            const std::size_t at = ((start + i) % capacity_) * 2;
             stereo[i * 2] = samples_[at];
             stereo[i * 2 + 1] = samples_[at + 1];
         }
-        tail_.store(tail + count, std::memory_order_release);
+        tail_.store(start + count, std::memory_order_release);
         return count;
+    }
+
+    // Producer requests a discard without writing the consumer's tail. New samples
+    // after this boundary remain readable; only the consumer reclaims capacity.
+    void discard_buffered()
+    {
+        discard_before_.store(head_.load(std::memory_order_relaxed), std::memory_order_release);
     }
 
     // Consumer side only: drops everything buffered.
@@ -86,6 +95,7 @@ class StreamRing
     std::vector<float> samples_;
     std::size_t capacity_;
     std::atomic<std::size_t> head_{0}; // frames written, ever
+    std::atomic<std::size_t> discard_before_{0};
     std::atomic<std::size_t> tail_{0}; // frames read, ever
 };
 

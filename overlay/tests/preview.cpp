@@ -117,6 +117,7 @@ int main(int argc,char** argv){
     auto snapshot=[&](const char* name){
         lab_host_ms+=200;on_tick(1,b);on_tick(2,b);on_tick(3,b);
         lab_host_ms+=200;on_tick(4,b);
+        while(pump_io()){on_tick(5,b);}
         // The app retires its previous PNG after swapping. Preserve each snapshot's art.
         auto* image=static_cast<Widget*>(background);
         char archived[200];std::snprintf(archived,sizeof archived,"%s/%s-pill.png",dir,name);
@@ -153,7 +154,7 @@ int main(int argc,char** argv){
         std::snprintf(line,sizeof line,"3|c|%c|%d|%s|%d|Raid Night|42:10|720p \xc2\xb7 30 fps|%s|2~68:A5~68:A5^AirPods Pro;00:1B^Buds|%s",
             me,glance,live,live[0]?viewers:0,set,people);
         std::strcat(line,"|4660.22136;in:0:0.0.0~Automatic (TV / Controller),1.0.0~TV / Controller,3.0.0~AirPods Pro,4.4660.22136~USB microphone;out:0:0.0.0~Automatic (Headphone Zone x ddHiFi DAC),1.0.0~TV / Controller,3.0.0~AirPods Pro,4.4660.22136~USB headset");
-        on_text(line,b);};
+        on_text(line,b);while(pump_io())poll_live_io(b);};
     const char* four="11~11_ab~Mira~t,12~~Theo~-,13~13_cd~Ana~m,14~~Kenji~d";
 
     feed("11~11_ab~Mira~t,12~~Kenji~t");dump(dir,"card-two");

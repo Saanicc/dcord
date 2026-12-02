@@ -47,10 +47,11 @@ int hold_ms=600;
 bool set_hold(void*,int ms){hold_ms=ms;return true;}
 bool capturing=false;
 char sent[64]="";
+bool fail_send=false,fail_send_text=false;
 bool set_capture(void*,bool on){capturing=on;return true;}
-bool send(void*,const char* t){std::snprintf(sent,sizeof sent,"%s",t);return true;}
+bool send(void*,const char* t){if(fail_send)return false;std::snprintf(sent,sizeof sent,"%s",t);return true;}
 char sent_text[9000]="",sent_channel[32]="";int sent_texts=0;
-bool send_text(void*,const char* t,const char* c){std::snprintf(sent_text,sizeof sent_text,"%s",t);std::snprintf(sent_channel,sizeof sent_channel,"%s",c);++sent_texts;return true;}
+bool send_text(void*,const char* t,const char* c){if(fail_send_text)return false;std::snprintf(sent_text,sizeof sent_text,"%s",t);std::snprintf(sent_channel,sizeof sent_channel,"%s",c);++sent_texts;return true;}
 float text_width(void*,void* l){return 15.f*float(std::strlen(static_cast<Widget*>(l)->text));} // 15 px a byte
 bool set_valign(void*,void* l,int v){static_cast<Widget*>(l)->valign=v;return true;}
 std::uint32_t fake_held=0;
@@ -192,6 +193,7 @@ int main(){
 
     // Live and muted: independent compact pill; one-talker card below it.
     on_text("3|c|m|1|18:42|3|Raid Night|1:02:03|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|11~11_ab~Mira~t",b);
+    while(pump_io())poll_live_io(b);
     assert(w(live_background)->visible&&shows("18:42")&&shows("3")&&!shows("Raid Night")&&!shows("You \xc2\xb7 muted"));
     assert(w(card)->r.h==88&&w(card)->r.y==pill::get(pill::Height)+14&&ends(w(live_mic)->path,"mic_off.png"));
     assert(w(live_background)->r.y==0&&w(live_background)->r.h==pill::get(pill::Height)&&w(live_background)->r.x+w(live_background)->r.w==1920);
@@ -288,6 +290,7 @@ int main(){
     on_tick(30,b);assert(!std::strcmp(sent,"set usb_in_vid 4660")); // Not echoed: retry, no overwrite.
     st.audio_vid[0]=4660;on_tick(60,b);assert(!std::strcmp(sent,"set usb_in_pid 22136"));
     st.audio_pid[0]=22136;on_tick(90,b);assert(!std::strcmp(sent,"set microphone 4")&&!audio_pick.active);
+    st.audio[1].options[st.audio[1].count++]={4,1739,5525,"DAC"}; // R9-17: a pick needs a listed device
     audio_pick={true,1,{4,1739,5525,"DAC"},0,1000};
     on_tick(120,b);assert(!std::strcmp(sent,"set usb_out_vid 1739"));
     st.audio_vid[1]=1739;
@@ -814,6 +817,7 @@ int main(){
         std::snprintf(line,sizeof line,"3|c|%c|%d|%s|%d|Raid Night|||0.5.5.%d.0.3.1.1.1.0.0.%d.%d|0~~|%s",
                       me,glance,duration,viewers,mode,pc,cc,people);
         on_text(line,b);
+        while(pump_io())poll_live_io(b);
     };
     // Card Off never suppresses live status, even with talkers.
     live_feed(0,0,1,1,"11~~Mira~t");
@@ -861,6 +865,7 @@ int main(){
     assert(shows("1:02:45")&&shows("128"));
     assert(w(live_count)->r.x+w(live_count)->r.w<pill::layout(live_time_w,live_count_w).divider.x);
     on_tick(frame_now+1,b);on_tick(frame_now+1,b);on_tick(frame_now+1,b);
+    while(pump_io())poll_live_io(b);
     assert(live_time_w==105.5f&&live_count_w==45.5f&&live_time_w>short_width&&live_count_w>short_viewers); // shared lab measurement slack
     assert(w(live_background)->r.x+w(live_background)->r.w==1920);
     live_feed(1,1,1,1,"11~~Mira~t","1:02:46",129);
@@ -964,6 +969,133 @@ int main(){
     // Core disappearance always releases game capture, even during recording.
     fake_held=kCross;on_pad(kCross,0,0,b);assert(recording);
     on_text("3|x|o|0||0|||||0~~|",b);assert(!recording&&!recorder_active&&!capturing);
+
+    // ---- Wave 3 regressions: R9-15, R9-19, R9-10, R9-11, R9-17, R9-18, R9-31 ----
+    // R9-15: on_text()/render() queues LIVE pill PNG generation without writing on the UI thread.
+    {
+        char async_dir[160];
+        std::snprintf(async_dir,sizeof async_dir,"%s/async_pill",temp_dir);
+        std::snprintf(pill_test_dir,sizeof pill_test_dir,"%s",async_dir);
+        reset();used=0;assert(build(b));
+        on_text("3|c|o|0|4:56|7|Raid Night|||0.5.5.0.0.3.1.1.1.0.0.0.1|0~~|",b);
+        // Before worker pump_io(), no directory or PNG has been created synchronously.
+        struct stat st_dir{};
+        assert(!live_background_ready&&!w(live_background)->visible&&stat(async_dir,&st_dir)!=0);
+        // Worker thread executes raster I/O, then UI on_tick publishes the asset.
+        assert(pump_io());
+        assert(!live_background_ready); // still not published until UI tick
+        on_tick(frame_now+1,b);
+        assert(live_background_ready&&w(live_background)->visible&&live_image_path[0]);
+        assert(stat(live_image_path,&st_dir)==0&&S_ISREG(st_dir.st_mode));
+        assert(unlink(live_image_path)==0&&rmdir(async_dir)==0);
+    }
+    // R9-19 & R9-10: per-channel drafts never leak across channels; failed send_text keeps draft/kb open.
+    {
+        reset();used=0;assert(build(b));
+        on_text("3|c|o|0||0|Raid Night|||0.5.5.1.0.3.1.1.1.0.0.1.1|0~~|",b);
+        on_chat("H\tc\t111\t#alpha\tGuild\t\t0\t\t1\n",b);
+        on_gesture(oui::Gesture::Chord,b);assert(open);
+        on_pad(kR1,0,0,b);assert(page==1); // Chat tab
+        on_pad(kTriangle,0,0,b);assert(kb&&!std::strcmp(kb_channel,"111"));
+        kb_type("secret alpha");render_kb(b);
+        on_pad(kCircle,0,0,b);assert(!kb&&!std::strcmp(kb_text,"secret alpha"));
+        // Switch to channel 222: opening keyboard must NOT carry over channel 111's draft.
+        on_chat("H\tc\t222\t#beta\tGuild\t\t0\t\t2\n",b);
+        on_pad(kTriangle,0,0,b);assert(kb&&!std::strcmp(kb_channel,"222"));
+        assert(kb_len==0&&kb_text[0]==0);
+        kb_type("hello beta");
+        // R9-10: failed send_text must preserve draft and keep keyboard open.
+        fail_send_text=true;sent_texts=0;
+        on_pad(kR2,0,0,b);
+        assert(kb&&kb_len==10&&!std::strcmp(kb_text,"hello beta")&&sent_texts==0);
+        fail_send_text=false;
+        // Close keyboard on beta (keeps beta draft), return to alpha: alpha draft restored.
+        on_pad(kCircle,0,0,b);assert(!kb);
+        on_chat("H\tc\t111\t#alpha\tGuild\t\t0\t\t3\n",b);
+        on_pad(kTriangle,0,0,b);assert(kb&&!std::strcmp(kb_channel,"111")&&!std::strcmp(kb_text,"secret alpha"));
+        // Send alpha: succeeds, clears alpha draft; returning to beta still has beta draft.
+        on_pad(kR2,0,0,b);
+        assert(!kb&&sent_texts==1&&!std::strcmp(sent_channel,"111")&&!std::strcmp(sent_text,"secret alpha"));
+        on_chat("H\tc\t222\t#beta\tGuild\t\t0\t\t4\n",b);
+        on_pad(kTriangle,0,0,b);assert(kb&&!std::strcmp(kb_channel,"222")&&!std::strcmp(kb_text,"hello beta"));
+    }
+    // R9-11: settings from text.bin are clamped; mentions shrink clamps men_top cleanly.
+    {
+        State clamped;
+        assert(parse("3|c|o|0||0|Call||720p|-5.99.-1.-2.42.-9.-1.99.-1.99.-4.-3.99.-1.99.-10|0~~|",clamped));
+        for(int i=0;i<kSettingCount;i++){
+            assert(clamped.set[i]>=kSettings[i].min&&clamped.set[i]<=kSettings[i].max);
+        }
+        reset();used=0;assert(build(b));
+        on_text("3|c|o|0||0|Call||720p|-5.5.5.1.0.3.1.1.1.0.0.1.1|0~~|",b);
+        assert(st.set[0]==0);
+        on_gesture(oui::Gesture::Chord,b);
+        on_pad(kOptionsButton,0,0,b);on_pad(kR1,0,0,b); // Go Live tab, quality row
+        on_pad(kCross,0,0,b);assert(expanded&&option==0);
+        // Mentions shrink: 8 mentions scrolled to bottom (men_top=4, men_sel=6), then shrink to 5 keeping id "m5" at index 4.
+        on_pad(kCircle,0,0,b);on_pad(kCircle,0,0,b);assert(!settings);
+        on_pad(kL1,0,0,b);assert(page==2); // Mentions tab
+        on_chat("H\t-\t\t\t\t\t0\t\t1\n"
+                "N\tm1\t10\tS\t\tA\t1m\tt1\nN\tm2\t10\tS\t\tA\t2m\tt2\n"
+                "N\tm3\t10\tS\t\tA\t3m\tt3\nN\tm4\t10\tS\t\tA\t4m\tt4\n"
+                "N\tm5\t10\tS\t\tA\t5m\tt5\nN\tm6\t10\tS\t\tA\t6m\tt6\n"
+                "N\tm7\t10\tS\t\tA\t7m\tt7\nN\tm8\t10\tS\t\tA\t8m\tt8\n",b);
+        for(int i=0;i<7;i++)on_pad(kDown,0,0,b);
+        assert(men_sel==7&&men_top==4);
+        on_pad(kUp,0,0,b);assert(men_sel==6&&men_top==4); // men_id == "m7"
+        // Now feed shrinks to 5 mentions with "m7" at index 4: men_top must clamp to 5-4=1 (not stay 4).
+        on_chat("H\t-\t\t\t\t\t0\t\t2\n"
+                "N\tm1\t10\tS\t\tA\t1m\tt1\nN\tm2\t10\tS\t\tA\t2m\tt2\n"
+                "N\tm3\t10\tS\t\tA\t3m\tt3\nN\tm4\t10\tS\t\tA\t4m\tt4\n"
+                "N\tm7\t10\tS\t\tA\t7m\tt7\n",b);
+        assert(chat.nmen==5&&men_sel==4&&men_top==1);
+        assert(!std::strcmp(w(mrow[3].text)->text,"t7"));
+    }
+    // R9-18: quality dropdown closes when stream goes live and refuses apply if locked.
+    {
+        reset();used=0;assert(build(b));
+        on_text("3|c|o|0||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|0~~|",b);
+        on_gesture(oui::Gesture::Chord,b);
+        on_pad(kOptionsButton,0,0,b);on_pad(kR1,0,0,b); // Go Live tab
+        on_pad(kCross,0,0,b);assert(expanded);
+        on_pad(kDown,0,0,b);assert(option==1);
+        // Stream becomes live: on_text must close the newly locked quality dropdown.
+        sent[0]=0;
+        on_text("3|c|o|0|0:05|1|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|0~~|",b);
+        assert(!expanded);
+        // Even if expanded were still set when Cross arrives while live, settings_pad must refuse apply.
+        expanded=true;option=2;sent[0]=0;
+        on_pad(kCross,0,0,b);
+        assert(!expanded&&sent[0]==0&&st.set[0]==0);
+    }
+    // R9-17 & R9-31: pending USB pick cancels when device disappears, and retries final route on send failure.
+    {
+        reset();used=0;assert(build(b));
+        on_text("3|c|o|0||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|0~~||0.0.0.0;in:0:0.0.0~Automatic,4.4660.22136~USB Mic;out:0:0.0.0~Automatic",b);
+        on_gesture(oui::Gesture::Chord,b);
+        on_pad(kOptionsButton,0,0,b);assert(settings&&tab==0);
+        row=3; // Input row
+        on_pad(kCross,0,0,b);assert(expanded);
+        on_pad(kDown,0,0,b);assert(option==1);
+        sent[0]=0;
+        on_pad(kCross,0,0,b); // picks USB Mic (4.4660.22136) -> starts audio_pick, sends usb_in_vid
+        assert(audio_pick.active&&!std::strcmp(sent,"set usb_in_vid 4660"));
+        // R9-17: device disappears from latest directional options -> pending pick cancelled, no further writes.
+        sent[0]=0;
+        on_text("3|c|o|0||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|0~~||4660.0.4660.0;in:0:0.0.0~Automatic;out:0:0.0.0~Automatic",b);
+        assert(!audio_pick.active);
+        on_tick(frame_now+40,b);assert(sent[0]==0);
+        // R9-31: final route write keeps audio_pick.active when b.send fails, then succeeds on retry.
+        on_text("3|c|o|0||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|0~~||0.0.4660.22136;in:0:0.0.0~Automatic,4.4660.22136~USB Mic;out:0:0.0.0~Automatic",b);
+        row=3;on_pad(kCross,0,0,b);on_pad(kDown,0,0,b);
+        fail_send=true;sent[0]=0;
+        on_pad(kCross,0,0,b); // vid/pid already match -> attempts final "set microphone 4" and fails
+        assert(audio_pick.active&&sent[0]==0);
+        fail_send=false;
+        on_tick(frame_now+30,b);
+        assert(!audio_pick.active&&!std::strcmp(sent,"set microphone 4"));
+    }
+
     // Bounded removal of this test's own flat temporary cache .
     DIR* dir=opendir(temp_dir);assert(dir);
     for(unsigned i=0;i<256;i++){

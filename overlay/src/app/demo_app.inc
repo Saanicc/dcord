@@ -42,6 +42,7 @@ void on_text(const char* line,Builder& b){
 void on_chat(const char*,Builder&){}
 
 void on_tick(std::uint64_t,Builder&){}
+bool pump_io(){return false;}
 
 void on_pad(std::uint32_t,float,float,Builder&){}
 

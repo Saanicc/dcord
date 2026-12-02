@@ -32,6 +32,31 @@ static void early_recovery()
     auto busy = std::vector<Reply>(76, Reply::responding);
     busy[0] = Reply::quitting;
     check(busy, 0, 15000);
+
+    // R10-4: remaining startup budget is forwarded to budget-aware launchers.
+    {
+        std::int64_t now = 0;
+        std::size_t probes = 0;
+        std::int64_t passed_budget = -1;
+        const std::vector<Reply> replies = {Reply::quitting, Reply::quitting, Reply::refused};
+        discord::ensure_core_started(
+            [&] { return replies[probes++]; },
+            [&](std::int64_t remaining) { passed_budget = remaining; },
+            [&] { return now; },
+            [&](std::int64_t ms) { now += ms; });
+        assert(passed_budget == 14600);
+    }
+    {
+        // If probe itself consumed the whole 15 s startup budget, do not launch.
+        std::int64_t now = 0;
+        int launched = 0;
+        discord::ensure_core_started(
+            [&] { now += 15000; return Reply::refused; },
+            [&](std::int64_t) { ++launched; },
+            [&] { return now; },
+            [&](std::int64_t ms) { now += ms; });
+        assert(launched == 0);
+    }
 }
 
 int main()

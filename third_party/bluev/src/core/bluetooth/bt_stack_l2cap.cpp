@@ -104,6 +104,7 @@ BtStack::Request BtStack::requestChannel(L2Channel& ch, std::uint16_t psm)
 
     for (;;)
     {
+        if (cancelled()) return Request::Failed;
         ch.connDone = false;
         if (!sendSignal(0x02, m_sigId++, {psm, ch.ourCid})) // connection request
         {
@@ -145,6 +146,7 @@ bool BtStack::configureChannel(L2Channel& ch)
     ch.up = false;
     for (;;)
     {
+        if (cancelled()) return false;
         if (ch.up && ch.configured)
         {
             return true;
@@ -253,7 +255,6 @@ void BtStack::onChannelRequest(std::uint8_t id, const std::uint8_t* d)
 {
     const std::uint16_t psm = getLe16(d);
     const std::uint16_t scid = getLe16(d + 2);
-    std::uint16_t our;
     bool sdpIn = false;
     Inbound* bound = nullptr;
 
@@ -295,38 +296,57 @@ void BtStack::onChannelRequest(std::uint8_t id, const std::uint8_t* d)
         return;
     }
 
-    if (psm == 0x0001)
-    { // SDP: always accept, cid 0x50
-        m_sdp.psm = 1;
-        m_sdp.accept(scid);
-        our = 0x50;
-        sdpIn = true;
-    }
-    else if (bound == nullptr)
+    if (bound != nullptr && bound->channel->theirCid != 0 && !bound->channel->closed)
     {
-        // a device keeps asking for a channel every few seconds; say it twice
-        // per link, not every time
+        if (bound->channel->theirCid != scid) sendSignal(0x03, id, {0, scid, 4, 0});
+        else sendSignal(0x03, id, {bound->channel->ourCid, scid, 0, 0});
+        return;
+    }
+    if (psm != 1 && bound == nullptr)
+    {
         if (m_rejectedGen != m_connGen)
         {
             m_rejectedGen = m_connGen;
             m_rejectedCount = 0;
         }
-        if (m_rejectedCount++ < 2)
-        {
-            logLine("l2cap: rejected psm %#x", psm);
-        }
-        sendSignal(0x03, id, {0, scid, 2, 0}); // connection response: no channel, PSM denied
+        if (m_rejectedCount++ < 2) logLine("l2cap: rejected psm %#x", psm);
+        sendSignal(0x03, id, {0, scid, 2, 0});
         return;
+    }
+    // Keep admission pending until both Success and Configure can be queued.
+    if (m_outgoing.size() > 62)
+    {
+        for (auto& pending : m_pendingChannels)
+        {
+            if (pending.psm == psm || pending.psm == 0)
+            {
+                pending = {id, psm, scid, m_clock.nowMs() + 60000};
+                return;
+            }
+        }
+        return;
+    }
+    const std::uint16_t local = psm == 1 ? 0x50 : static_cast<std::uint16_t>(bound->channel->ourCid);
+    std::uint8_t success[12] = {3, id, 8, 0};
+    putLe16(success + 4, local);
+    putLe16(success + 6, scid);
+    std::uint8_t config[8] = {4, m_sigId++, 4, 0};
+    putLe16(config + 4, scid);
+    if (!queueSend(1, success, sizeof success) || !queueSend(1, config, sizeof config)) return;
+    for (auto& pending : m_pendingChannels)
+        if (pending.psm == psm) pending = {};
+    if (psm == 0x0001)
+    {
+        m_sdp.psm = 1;
+        m_sdp.accept(scid);
+        sdpIn = true;
     }
     else
     {
         bound->channel->psm = psm;
         bound->channel->accept(scid);
         addChannel(*bound->channel, bound->handler);
-        our = static_cast<std::uint16_t>(bound->channel->ourCid);
     }
-    sendSignal(0x03, id, {our, scid, 0, 0}); // connection response: successful
-    sendSignal(0x04, m_sigId++, {scid, 0});  // configure request, no flags
     if (!sdpIn)
     {
         logLine("l2cap: accepted inbound psm %#x", psm);
@@ -347,12 +367,14 @@ void BtStack::servicePendingChannels()
         {
             const auto request = pending;
             pending = {};
-            if (m_encOn)
+            if (m_encOn && m_clock.nowMs() < request.deadline)
             {
                 std::uint8_t params[4];
                 putLe16(params, request.psm);
                 putLe16(params + 2, request.scid);
                 onChannelRequest(request.id, params);
+                for (auto& deferred : m_pendingChannels)
+                    if (deferred.psm == request.psm) deferred.deadline = request.deadline;
             }
             else
             {

@@ -42,7 +42,7 @@ void BtStack::dropStaleLinks()
     m_disconnected = false;
     clearConnectResult();
     m_handle = 0;
-    logLine("radio: leftover links cleared");
+    logLine("radio: tracked link teardown finished");
 }
 
 void BtStack::useAdapter(const std::string& node)

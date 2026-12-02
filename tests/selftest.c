@@ -535,6 +535,7 @@ static void test_bin_frame(void)
 
 // The voice state machine without a socket: a join, the server's confirmation (no server
 // details yet, so no thread starts), a leave. Runs before any thread exists.
+void voice_test_join_timeout(void);
 static void test_voice_state(void)
 {
     voice_op4 op;
@@ -585,6 +586,18 @@ static void test_voice_state(void)
     assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "state")), "idle") == 0);
     assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "channel")), "") == 0);
     cJSON_Delete(j);
+
+    // R6-2: timed-out unconfirmed intent must never rejoin on a later READY.
+    voice_join("9", "denied");assert(voice_take_request(&op));
+    voice_test_join_timeout();
+    assert(voice_take_request(&op) && !op.channel[0]);
+    j = parse_free(voice_state_json());
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "state")), "error"));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "channel")), ""));
+    cJSON_Delete(j);
+    cJSON *later_ready = cJSON_Parse("{\"session_id\":\"after-timeout\",\"guilds\":[]}");
+    voice_on_ready(later_ready);cJSON_Delete(later_ready);
+    assert(!voice_take_request(&op));voice_leave();(void)voice_take_request(&op);
 
     // A fresh gateway session leaves only the ghost our own previous run left, and
     // rejoins the wanted call. The same account in a call elsewhere is left alone.
@@ -971,6 +984,25 @@ static void test_overlay_line(void)
     int commas = 0;
     for (const char *p = line; *p; p++) commas += *p == ',';
     assert(commas == 10); // Six per direction, with saved device retained despite inventory order.
+    // R14-9: overlay audio picker applies the same USB policy filter as app audio_devices.hpp.
+    {
+        usb_headset_device pol[2] = {{0}};
+        pol[0].vid = 0x1111; pol[0].pid = 0x0001; pol[0].can_play = pol[0].can_record = 1; pol[0].kernel_driver_attached = 0;
+        snprintf(pol[0].name, sizeof pol[0].name, "RawDAC");
+        pol[1].vid = 0x2222; pol[1].pid = 0x0002; pol[1].can_play = pol[1].can_record = 1; pol[1].kernel_driver_attached = 1;
+        snprintf(pol[1].name, sizeof pol[1].name, "Ps5Headset");
+        // Policy 0 (Automatic / unsupported only): shows RawDAC, hides PS5-held Ps5Headset.
+        overlay_audio_field_policy(line, sizeof line, 0, "", 0, pol, 2, 0, 0, 0, 0, 0, 0, 0, NULL, NULL);
+        assert(strstr(line, "RawDAC") && !strstr(line, "Ps5Headset"));
+        // Policy 1 (Always) and 2 (Manual): show both devices.
+        overlay_audio_field_policy(line, sizeof line, 0, "", 0, pol, 2, 1, 0, 0, 0, 0, 0, 0, NULL, NULL);
+        assert(strstr(line, "RawDAC") && strstr(line, "Ps5Headset"));
+        overlay_audio_field_policy(line, sizeof line, 0, "", 0, pol, 2, 2, 0, 0, 0, 0, 0, 0, NULL, NULL);
+        assert(strstr(line, "RawDAC") && strstr(line, "Ps5Headset"));
+        // Policy 3 (Off): hides all USB devices.
+        overlay_audio_field_policy(line, sizeof line, 0, "", 0, pol, 2, 3, 0, 0, 0, 0, 0, 0, NULL, NULL);
+        assert(!strstr(line, "RawDAC") && !strstr(line, "Ps5Headset"));
+    }
 
     // Exercise the same full-line assembly as compose(), with real and worst-case names.
     const char *airpods = "Abhiram’s AirPods Pro - Find";
@@ -1265,6 +1297,13 @@ static void test_overlay_feed(void)
     snprintf(m.id, sizeof m.id, "22");
     m.at = 200;
     assert(overlay_mention_add(&c, &m) == 1 && c.nmen == 1 && !strcmp(c.men[0].id, "22"));
+    // R8-15: an older DM message (or same-second lower id) must not replace a newer live DM entry.
+    snprintf(m.id, sizeof m.id, "19");
+    m.at = 100;
+    assert(overlay_mention_add(&c, &m) == 0 && c.nmen == 1 && !strcmp(c.men[0].id, "22"));
+    snprintf(m.id, sizeof m.id, "20");
+    m.at = 200;
+    assert(overlay_mention_add(&c, &m) == 0 && c.nmen == 1 && !strcmp(c.men[0].id, "22"));
     m.dm = 0;
     snprintf(m.id, sizeof m.id, "23");
     m.at = 150; // a channel mention is its own entry

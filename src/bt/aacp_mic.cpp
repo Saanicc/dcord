@@ -36,9 +36,9 @@ AacpMic::~AacpMic()
     close();
 }
 
-void AacpMic::send(const std::uint8_t* d, int n)
+bool AacpMic::send(const std::uint8_t* d, int n)
 {
-    m_bt.queueSend(m_ch.theirCid, d, n);
+    return m_bt.queueSend(m_ch.theirCid, d, n);
 }
 
 bool AacpMic::open()
@@ -108,8 +108,9 @@ void AacpMic::stop()
     }
     send(kStopAudio, sizeof kStopAudio);
     const auto restore = aacp_conversation_command(m_conversation.previous);
-    send(restore.data(), restore.size());
-    logLine("aacp: Conversation Awareness restored to %s", m_conversation.previous == 1 ? "enabled" : "disabled");
+    const bool queued = send(restore.data(), restore.size());
+    logLine("aacp: Conversation Awareness restore %s (%s)", queued ? "queued" : "refused",
+            m_conversation.previous == 1 ? "enabled" : "disabled");
     m_conversation.active = false;
     m_running = false;
     logLine("aacp: mic stopped: %ld frames, %ld errors, %.0f us per frame", m_frames, m_errors, decodeUs());
@@ -163,6 +164,12 @@ void AacpMic::decode(const std::uint8_t* au, int length)
         }
         static const std::uint8_t asc[4] = {0xf8, 0xe6, 0x30, 0x00};
         m_ctx->extradata = static_cast<std::uint8_t*>(av_mallocz(4 + AV_INPUT_BUFFER_PADDING_SIZE));
+        if (m_ctx->extradata == nullptr)
+        {
+            avcodec_free_context(&m_ctx);
+            m_errors++;
+            return;
+        }
         std::memcpy(m_ctx->extradata, asc, 4);
         m_ctx->extradata_size = 4;
         m_ctx->sample_rate = 48000;

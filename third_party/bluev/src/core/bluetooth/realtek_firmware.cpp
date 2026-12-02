@@ -96,7 +96,7 @@ int projectIdOf(const std::vector<std::uint8_t>& firmware, std::size_t floor)
         {
             break;
         }
-        if (length == 0 || length > at)
+        if (length == 0 || length > at - floor)
         {
             return -1;
         }

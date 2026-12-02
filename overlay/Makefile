@@ -111,7 +111,7 @@ $(HOST_BUILD)/safety-test: tests/safety.cpp src/core/protocol.hpp src/core/hook.
 	$(CXX) $(HOST_CXXFLAGS) $(HOST_LDFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror -Wno-misleading-indentation $(HOST_LEGACY_ASAN) $(HOST_FUNCTION_SAN) -fno-omit-frame-pointer tests/safety.cpp -o $@
 $(HOST_BUILD)/worker-test: src/core/hook_diagnostics.hpp src/core/relay_worker.inc src/core/relay_audio.hpp ../src/voice_relay.h tests/worker.cpp src/core/worker.cpp src/core/protocol.hpp src/core/hook.hpp src/core/log_rotation.hpp src/app/demo_app.inc
 	@mkdir -p $(@D)
-	$(CXX) $(HOST_CXXFLAGS) $(HOST_LDFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror -Wno-misleading-indentation $(HOST_LEGACY_ASAN) $(HOST_FUNCTION_SAN) -fno-omit-frame-pointer -DOVERLAY_APP_DEMO tests/worker.cpp -o $@
+	$(CXX) $(HOST_CXXFLAGS) $(HOST_LDFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror -Wno-misleading-indentation -pthread $(HOST_LEGACY_ASAN) $(HOST_FUNCTION_SAN) -fno-omit-frame-pointer -DOVERLAY_APP_DEMO tests/worker.cpp -o $@
 $(HOST_BUILD)/discord-app-test: src/core/hook_diagnostics.hpp tests/discord_app.cpp ../src/settings_help.h ../src/settings_help_lookup.h src/app/discord_app.inc src/app/overlay_ui.hpp src/app/overlay_buttons.hpp src/app/live_pill.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) $(HOST_LDFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror $(HOST_LEGACY_ASAN) -fno-omit-frame-pointer -DOVERLAY_BUILD=0x$(BUILD_ID)ULL tests/discord_app.cpp -o $@

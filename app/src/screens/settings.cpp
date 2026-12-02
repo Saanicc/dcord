@@ -626,9 +626,17 @@ void SettingsScreen::open()
     confirm_ = Confirm::none;
     pair_ = Pair::none;
     bt_open_ = false;
+    bt_at_ = 0;
+    bt_has_focus_ = false;
+    bt_focus_addr_.clear();
     bt_connecting_addr_.clear();
     bt_connect_deadline_ = 0.0f;
+    bt_connect_voice_seq_ = 0;
+    bt_connect_awaiting_poll_ = false;
     usb_open_ = false;
+    usb_at_ = 0;
+    usb_has_focus_ = false;
+    usb_focus_vid_ = usb_focus_pid_ = 0;
     sections_scroll_.scroll_to(0.0f, 0.0f, true);
     rows_scroll_.scroll_to(0.0f, 0.0f, true);
 }
@@ -838,13 +846,40 @@ bool bt_pending_valid(const discord::Bluetooth &b, const std::string &addr, floa
 }
 
 bool bt_row_connecting(const discord::Bluetooth &b, const discord::Bluetooth::Device &device,
-                       const std::string &pending)
+                       const std::string &pending, bool awaiting_poll = false)
 {
     const std::string &target = b.connecting_addr.empty() ? pending : b.connecting_addr;
-    return b.state == "connecting" && !target.empty() && device.addr == target &&
+    const bool active = b.state == "connecting" || (awaiting_poll && b.connecting_addr.empty() && b.state == "idle");
+    return active && !target.empty() && device.addr == target &&
            (b.addr.empty() || b.addr == target);
 }
 } // namespace
+
+int SettingsScreen::find_bt_focus(const discord::Bluetooth &b, int n) const
+{
+    if (!bt_has_focus_)
+        return -1;
+    for (int i = 0; i < n; ++i)
+        if (b.devices[i].addr == bt_focus_addr_)
+            return i;
+    return -1;
+}
+
+int SettingsScreen::find_usb_focus(const std::vector<discord::UsbAudioDevice> &devices) const
+{
+    if (!usb_has_focus_)
+        return -1;
+    for (int i = 0; i < static_cast<int>(devices.size()); ++i)
+        if (devices[i].vid == usb_focus_vid_ && devices[i].pid == usb_focus_pid_)
+            return i;
+    return -1;
+}
+
+bool SettingsScreen::bt_pending_awaiting(const discord::Bluetooth &b) const
+{
+    return bt_connect_awaiting_poll_ && !bt_connecting_addr_.empty() && time_ < bt_connect_deadline_ && b.on &&
+           b.state == "idle" && (b.addr.empty() || b.addr == bt_connecting_addr_);
+}
 
 // The headset dialog. One headset at a time: while one is connected, the others wait.
 void SettingsScreen::update_bt(const discord::Snapshot &s, const hui::InputFrame &input, hui::ui::Feedback &feedback,
@@ -852,7 +887,7 @@ void SettingsScreen::update_bt(const discord::Snapshot &s, const hui::InputFrame
 {
     const discord::Bluetooth &b = s.bt;
     const int n = std::min(5, static_cast<int>(b.devices.size()));
-    const bool busy = b.state == "scanning" || b.state == "connecting";
+    const bool busy = b.state == "scanning" || b.state == "connecting" || bt_pending_awaiting(b);
     auto send = [&](const char *what, const std::string &addr = {}) {
         discord::Request r;
         r.kind = discord::Request::Kind::bt;
@@ -860,19 +895,32 @@ void SettingsScreen::update_bt(const discord::Snapshot &s, const hui::InputFrame
         r.user_id = addr;
         requests.push_back(r);
     };
-    bt_at_ = std::clamp(bt_at_, 0, std::max(0, n - 1));
-    const discord::Bluetooth::Device *d = bt_at_ < n ? &b.devices[bt_at_] : nullptr;
-    const bool this_one = b.state != "connecting" && d && d->addr == b.addr;
+    const int focused_idx = find_bt_focus(b, n);
+    if (focused_idx >= 0)
+        bt_at_ = focused_idx;
+    const discord::Bluetooth::Device *d = focused_idx >= 0 ? &b.devices[focused_idx] : nullptr;
+    const bool this_one = b.state != "connecting" && !bt_pending_awaiting(b) && d && d->addr == b.addr;
     if (input.is_pressed(Action::back) || !b.on)
     {
         bt_open_ = false;
+        bt_has_focus_ = false;
+        bt_focus_addr_.clear();
         bt_connecting_addr_.clear();
         bt_connect_deadline_ = 0.0f;
+        bt_connect_voice_seq_ = 0;
+        bt_connect_awaiting_poll_ = false;
         feedback.play(hui::audio::Cue::modal_close);
     }
     else if ((input.nav == Direction::up || input.nav == Direction::down) && n > 0)
     {
-        bt_at_ = (bt_at_ + (input.nav == Direction::down ? 1 : n - 1)) % n;
+        if (focused_idx >= 0)
+            bt_at_ = (focused_idx + (input.nav == Direction::down ? 1 : n - 1)) % n;
+        else if (input.nav == Direction::down)
+            bt_at_ = (bt_has_focus_ && bt_at_ >= 0 && bt_at_ < n) ? bt_at_ : 0;
+        else
+            bt_at_ = (bt_has_focus_ && bt_at_ > 0) ? std::min(bt_at_ - 1, n - 1) : n - 1;
+        bt_has_focus_ = true;
+        bt_focus_addr_ = b.devices[bt_at_].addr;
         feedback.play(hui::audio::Cue::focus);
     }
     else if (input.is_pressed(Action::confirm) && d)
@@ -882,8 +930,6 @@ void SettingsScreen::update_bt(const discord::Snapshot &s, const hui::InputFrame
         else if (busy || !b.addr.empty())
             feedback.play(hui::audio::Cue::error);
         else {
-            bt_connecting_addr_ = d->addr;
-            bt_connect_deadline_ = time_ + 20.0f;
             send("connect", d->addr);
             feedback.play(hui::audio::Cue::select);
         }
@@ -909,9 +955,32 @@ bool SettingsScreen::update(const discord::Snapshot &s, const hui::InputFrame &i
 {
     time_ += dt;
     sent_time_ += dt;
-    if (!bt_open_ || !bt_pending_valid(s.bt, bt_connecting_addr_, time_, bt_connect_deadline_)) {
+    if (s.bt_connect.seq != bt_connect_seen_)
+    {
+        bt_connect_seen_ = s.bt_connect.seq;
+        if (bt_open_ && s.bt_connect.accepted && !s.bt_connect.addr.empty())
+        {
+            bt_connecting_addr_ = s.bt_connect.addr;
+            bt_connect_deadline_ = time_ + 20.0f;
+            bt_connect_voice_seq_ = s.bt_connect.voice_seq;
+            bt_connect_awaiting_poll_ = (s.voice_seq == s.bt_connect.voice_seq && s.bt.state == "idle");
+        }
+        else
+        {
+            bt_connecting_addr_.clear();
+            bt_connect_deadline_ = 0.0f;
+            bt_connect_voice_seq_ = 0;
+            bt_connect_awaiting_poll_ = false;
+        }
+    }
+    if (bt_connect_awaiting_poll_ && (s.voice_seq != bt_connect_voice_seq_ || s.bt.state != "idle"))
+        bt_connect_awaiting_poll_ = false;
+    if (!bt_open_ || !s.bt.on ||
+        (!bt_pending_awaiting(s.bt) && !bt_pending_valid(s.bt, bt_connecting_addr_, time_, bt_connect_deadline_))) {
         bt_connecting_addr_.clear();
         bt_connect_deadline_ = 0.0f;
+        bt_connect_voice_seq_ = 0;
+        bt_connect_awaiting_poll_ = false;
     }
     const int previous_section = section_;
     const bool stay = handle_input(s, input, feedback, requests, app, changed);
@@ -1169,21 +1238,36 @@ bool SettingsScreen::handle_input(const discord::Snapshot &s, const hui::InputFr
             confirm_ = Confirm::overlay_reload;
             feedback.play(hui::audio::Cue::modal_open);
             break;
-        case Act::usb_devices:
+        case Act::usb_devices: {
             usb_open_ = true;
             usb_at_ = 0;
-            for (int i = 0; const auto &d : usb_choices(s))
+            usb_has_focus_ = false;
+            usb_focus_vid_ = usb_focus_pid_ = 0;
+            const auto choices = usb_choices(s);
+            if (!choices.empty())
             {
-                if (d.vid == s.prefs.usb_headset_vid && d.pid == s.prefs.usb_headset_pid) usb_at_ = i;
-                ++i;
+                for (int i = 0; const auto &d : choices)
+                {
+                    if (d.vid == s.prefs.usb_headset_vid && d.pid == s.prefs.usb_headset_pid) usb_at_ = i;
+                    ++i;
+                }
+                usb_has_focus_ = true;
+                usb_focus_vid_ = choices[usb_at_].vid;
+                usb_focus_pid_ = choices[usb_at_].pid;
             }
             feedback.play(hui::audio::Cue::modal_open);
             break;
+        }
         case Act::bt_devices:
             bt_open_ = true;
             bt_at_ = 0;
+            bt_has_focus_ = !s.bt.devices.empty();
+            bt_focus_addr_ = bt_has_focus_ ? s.bt.devices[0].addr : std::string();
             bt_connecting_addr_.clear();
             bt_connect_deadline_ = 0.0f;
+            bt_connect_seen_ = s.bt_connect.seq;
+            bt_connect_voice_seq_ = 0;
+            bt_connect_awaiting_poll_ = false;
             feedback.play(hui::audio::Cue::modal_open);
             break;
         case Act::restore:
@@ -1395,20 +1479,32 @@ void SettingsScreen::update_usb(const discord::Snapshot &s, const hui::InputFram
 {
     const auto devices = usb_choices(s);
     const int n = static_cast<int>(devices.size());
-    usb_at_ = std::clamp(usb_at_, 0, std::max(0, n - 1));
+    const int focused_idx = find_usb_focus(devices);
+    if (focused_idx >= 0)
+        usb_at_ = focused_idx;
     if (input.is_pressed(Action::back))
     {
         usb_open_ = false;
+        usb_has_focus_ = false;
+        usb_focus_vid_ = usb_focus_pid_ = 0;
         feedback.play(hui::audio::Cue::modal_close);
     }
     else if ((input.nav == Direction::up || input.nav == Direction::down) && n > 0)
     {
-        usb_at_ = (usb_at_ + (input.nav == Direction::down ? 1 : n - 1)) % n;
+        if (focused_idx >= 0)
+            usb_at_ = (focused_idx + (input.nav == Direction::down ? 1 : n - 1)) % n;
+        else if (input.nav == Direction::down)
+            usb_at_ = (usb_has_focus_ && usb_at_ >= 0 && usb_at_ < n) ? usb_at_ : 0;
+        else
+            usb_at_ = (usb_has_focus_ && usb_at_ > 0) ? std::min(usb_at_ - 1, n - 1) : n - 1;
+        usb_has_focus_ = true;
+        usb_focus_vid_ = devices[usb_at_].vid;
+        usb_focus_pid_ = devices[usb_at_].pid;
         feedback.play(hui::audio::Cue::focus);
     }
-    else if (input.is_pressed(Action::confirm) && n > 0)
+    else if (input.is_pressed(Action::confirm) && focused_idx >= 0)
     {
-        const auto &d = devices[usb_at_];
+        const auto &d = devices[focused_idx];
         for (const auto &[key, value] : {std::pair{"usb_headset_vid", d.vid}, std::pair{"usb_headset_pid", d.pid}})
         {
             discord::Request r;
@@ -1418,6 +1514,8 @@ void SettingsScreen::update_usb(const discord::Snapshot &s, const hui::InputFram
             requests.push_back(r);
         }
         usb_open_ = false;
+        usb_has_focus_ = false;
+        usb_focus_vid_ = usb_focus_pid_ = 0;
         feedback.play(hui::audio::Cue::select);
     }
 }
@@ -1433,8 +1531,10 @@ void SettingsScreen::draw_usb(const discord::Snapshot &s, DrawList &list) const
     ui::text(list, ink_.fonts.regular, "Select the USB headset Dcord takes over.",
              left, card.y + 146.0f, 25.0f, kDim);
     const auto devices = usb_choices(s);
-    const int n = static_cast<int>(devices.size()), at = std::clamp(usb_at_, 0, std::max(0, n - 1));
-    const int first = at / 5 * 5;
+    const int n = static_cast<int>(devices.size());
+    const int focused_idx = find_usb_focus(devices);
+    const int anchor = focused_idx >= 0 ? focused_idx : (n > 0 ? std::clamp(usb_at_, 0, n - 1) : 0);
+    const int first = anchor / 5 * 5;
     if (n == 0)
         ui::text(list, ink_.fonts.regular, "Connect a USB headset, microphone or DAC.", left, card.y + 230.0f, 26.0f, kDim);
     for (int i = first; i < n && i < first + 5; ++i)
@@ -1451,17 +1551,23 @@ void SettingsScreen::draw_usb(const discord::Snapshot &s, DrawList &list) const
                  r.x + 28.0f, r.y + 68.0f, 22.0f, kDim);
         if (saved)
             ui::text(list, ink_.fonts.regular, "Saved", r.x + r.w - 28.0f, r.cy() + 9.0f, 24.0f, kOnline, gfx::Align::right);
-        if (i == at) focus_outline(list, r, kCardRadius, 1.0f);
+        if (focused_idx >= 0 && i == focused_idx) focus_outline(list, r, kCardRadius, 1.0f);
     }
     if (n > 5)
-        ui::text(list, ink_.fonts.regular, std::to_string(at + 1) + " / " + std::to_string(n),
+        ui::text(list, ink_.fonts.regular, std::to_string(anchor + 1) + " / " + std::to_string(n),
                  left, card.y + 700.0f, 22.0f, kDim);
-    const ui::Hint hints[] = {{ui::Button::dpad, "Move"}, {ui::Button::cross, "Use"}, {ui::Button::circle, "Close"}};
+    std::vector<ui::Hint> hints;
+    if (n > 0)
+        hints.push_back({ui::Button::dpad, "Move"});
+    if (focused_idx >= 0)
+        hints.push_back({ui::Button::cross, "Use"});
+    hints.push_back({ui::Button::circle, "Close"});
     ui::HintLayout layout;
     layout.size = 34.0f;
     layout.text_size = 23.0f;
     layout.cy = card.y + card.h - 44.0f;
-    ui::draw_hints(list, ink_.fonts, hint_glyphs(), hints, 3, card.x + card.w - 48.0f, true, layout);
+    ui::draw_hints(list, ink_.fonts, hint_glyphs(), hints.data(), static_cast<int>(hints.size()),
+                   card.x + card.w - 48.0f, true, layout);
 }
 
 void SettingsScreen::draw_bt(const discord::Snapshot &s, DrawList &list, float animation_time) const
@@ -1473,14 +1579,16 @@ void SettingsScreen::draw_bt(const discord::Snapshot &s, DrawList &list, float a
     const discord::Bluetooth &b = s.bt;
     const float left = card.x + 58.0f, width = card.w - 116.0f;
     ui::text(list, ink_.fonts.display, "Headsets", card.x + 56.0f, card.y + 92.0f, 50.0f, kText);
-    const bool failed = b.state == "idle" && !b.message.empty() && std::isupper(static_cast<unsigned char>(b.message[0]));
-    const bool linking = b.state == "connecting";
+    const bool pending_awaiting = bt_pending_awaiting(b);
+    const bool failed = !pending_awaiting && b.state == "idle" && !b.message.empty() &&
+                        std::isupper(static_cast<unsigned char>(b.message[0]));
+    const bool linking = b.state == "connecting" || pending_awaiting;
     const bool busy = b.state == "scanning" || linking;
-    const std::string status = b.state == "scanning"     ? "Searching for 30 seconds…"
-                               : b.state == "connecting" ? "Connecting…"
-                               : failed                  ? b.message
-                               : !b.name.empty()         ? "Disconnect this one to use another."
-                                                         : "Select one to connect it.";
+    const std::string status = b.state == "scanning" ? "Searching for 30 seconds…"
+                               : linking             ? "Connecting…"
+                               : failed              ? b.message
+                               : !b.name.empty()     ? "Disconnect this one to use another."
+                                                     : "Select one to connect it.";
     if (busy)
         spinner(list, left + 14.0f, card.y + 137.0f, 12.0f, animation_time);
     const float status_indent = busy ? 42.0f : 0.0f;
@@ -1488,13 +1596,13 @@ void SettingsScreen::draw_bt(const discord::Snapshot &s, DrawList &list, float a
              left + status_indent, card.y + 146.0f, 25.0f,
              failed ? kDnd : kDim);
     const int n = std::min(5, static_cast<int>(b.devices.size()));
-    const int at = n > 0 ? std::clamp(bt_at_, 0, n - 1) : 0;
+    const int focused_idx = find_bt_focus(b, n);
     if (n == 0)
         ui::text(list, ink_.fonts.regular, "None yet.", left, card.y + 230.0f, 26.0f, kDim);
     for (int i = 0; i < n; ++i)
     {
         const discord::Bluetooth::Device &d = b.devices[i];
-        const bool connecting = bt_row_connecting(b, d, bt_connecting_addr_);
+        const bool connecting = bt_row_connecting(b, d, bt_connecting_addr_, pending_awaiting);
         const bool connected = !linking && d.addr == b.addr;
         const Rect r{card.x + 56.0f, card.y + 180.0f + i * 84.0f, card.w - 112.0f, 72.0f};
         list.rounded_rect(r, kCardRadius, kRaisedHigh);
@@ -1506,16 +1614,16 @@ void SettingsScreen::draw_bt(const discord::Snapshot &s, DrawList &list, float a
                                           : connected ? "Connected" : d.paired ? "Paired" : "New",
                  r.x + r.w - (connecting ? 68.0f : 28.0f),
                  r.cy() + 9.0f, 24.0f, connected ? kOnline : kDim, gfx::Align::right);
-        if (i == at)
+        if (focused_idx >= 0 && i == focused_idx)
             focus_outline(list, r, kCardRadius, 1.0f);
     }
-    const bool on_connected = !linking && at < n && b.devices[at].addr == b.addr;
+    const bool on_connected = !linking && focused_idx >= 0 && b.devices[focused_idx].addr == b.addr;
     std::vector<ui::Hint> hints;
-    if (n > 0 && (on_connected || (!busy && b.name.empty())))
+    if (focused_idx >= 0 && (on_connected || (!busy && b.addr.empty())))
         hints.push_back({ui::Button::cross, on_connected ? "Disconnect" : "Connect"});
-    if (!busy && b.name.empty())
+    if (!busy && b.addr.empty())
         hints.push_back({ui::Button::square, "Search"});
-    if (at < n && !busy && !on_connected && b.devices[at].paired)
+    if (focused_idx >= 0 && !busy && !on_connected && b.devices[focused_idx].paired)
         hints.push_back({ui::Button::triangle, "Forget"});
     hints.push_back({ui::Button::circle, "Close"});
     ui::HintLayout layout;

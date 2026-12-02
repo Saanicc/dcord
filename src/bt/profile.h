@@ -12,3 +12,9 @@ static inline struct bt_profile bt_profile_decide(int out_is_bt, int in_is_bt, i
     struct bt_profile p = {!sco, sco, mic && !sco, out_is_bt && in_call};
     return p;
 }
+
+// disconnect() can preserve a confirmed incoming reconnection and its channels.
+static inline int bt_profile_reset_after_disconnect(int link_up)
+{
+    return !link_up;
+}
