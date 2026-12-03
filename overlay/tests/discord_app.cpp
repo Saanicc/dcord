@@ -1171,15 +1171,30 @@ int main(){
         char vbuf[16]{};assert(std::fread(vbuf,1,sizeof vbuf-1,vf)==8&&!std::strcmp(vbuf,"sentinel"));
         std::fclose(vf);
         assert(unlink(temp_sym)==0);
-        // Second failure doubled backoff to 2*kLiveRetryMin; advancing past it succeeds.
+        // Second failure doubled backoff to 2*kLiveRetryMin; FIFO at temp must fail without blocking.
         const std::uint64_t retry2=live_retry_at;
         assert(retry2==retry1+1+kLiveRetryMin*2);
+        assert(mkfifo(temp_sym,0600)==0);
         on_tick(retry2-1,b);
         assert(!pump_io());
         on_tick(retry2,b);
-        assert(pump_io());
+        assert(pump_io()); // hits FIFO at temp and rejects without blocking
         on_tick(retry2+1,b);
+        assert(!live_background_ready);
+        assert(unlink(temp_sym)==0);
+        // Stale regular temp file is removed before exclusive fopen("wbx") creation.
+        FILE* stale=std::fopen(temp_sym,"wb");assert(stale);
+        assert(std::fwrite("stale",1,5,stale)==5&&std::fclose(stale)==0);
+        const std::uint64_t retry3=live_retry_at;
+        assert(retry3==retry2+1+kLiveRetryMin*4);
+        on_tick(retry3-1,b);
+        assert(!pump_io());
+        on_tick(retry3,b);
+        assert(pump_io());
+        on_tick(retry3+1,b);
         assert(live_background_ready&&w(live_background)->visible&&live_image_path[0]);
+        struct stat st_tmp{};
+        assert(stat(temp_sym,&st_tmp)!=0);
         assert(unlink(live_image_path)==0&&rmdir(real_dir)==0);
     }
 

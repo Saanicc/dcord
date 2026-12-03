@@ -578,7 +578,7 @@ int main(){
         for(auto& c:hook_diag::counters)assert(c.in==c.out&&c.stage==0);}
     // Custom closing chord: fake pad presses cannot reach on_pad before the
     // hold completes; an abandoned chord delivers each member exactly once.
-    {scenario=0;reset_runtime();bind();request.mode=Mode::Input;
+    {scenario=0;reset_runtime();fake_time=true;bind();request.mode=Mode::Input;
         enabled=true;input_enabled=true;pad_original=&fake_pad;
         oui::Builder b=ui_builder();b.set_capture(true);
         engine_set_open(nullptr,1,0x80|bit_l3);
@@ -636,17 +636,17 @@ int main(){
         // A pad timestamp newer than update's clock read is fresh input, not an unsigned wrap.
         b.set_capture(true);oui::app::shown=true;
         assert(capture.load()&&holding.load());
-        last_input_ms=now_ms()+60000;update_hook(nullptr);
+        last_input_ms=test_ms+60000;update_hook(nullptr);
         assert(capture.load()&&holding.load()&&oui::app::shown);
         for(bool shown:{true,false})for(bool recording:{false,true}){
             b.set_capture(true);oui::app::shown=shown;
             b.set_recording(recording); // forced close must cancel even an active recorder
             gesture_requested=true;pending_down=0x80; // stale chord must never reopen
-            last_input_ms=now_ms()-hold_idle_ms-1;update_hook(nullptr);
+            test_ms+=hold_idle_ms+1;update_hook(nullptr);
             assert(!capture.load()&&!holding.load()&&!oui::app::shown);
             assert(!recording_buttons.load()&&!gesture_requested.load()&&pending_down.load()==0);
             assert(focus_now==0x60000001&&impose_now==0);
-            update_hook(nullptr); // hidden stays hidden on the next update too
+            test_ms+=16;update_hook(nullptr); // hidden stays hidden on the next update too
             assert(!capture.load()&&!holding.load()&&!oui::app::shown);
         }
         // Repeatable combo members also stay reserved until release.

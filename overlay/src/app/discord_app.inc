@@ -1172,26 +1172,19 @@ bool live_raster_io(const LiveRasterReq& req,char (&out)[200]){
     if(::stat(next,&info)==0)return false; // symlink or non-openable entry at destination
     const int t=std::snprintf(temp,sizeof temp,"%s.tmp",next);
     if(t<0||std::size_t(t)>=sizeof temp)return false;
-    int tfd=::open(temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
-    if(tfd<0){
+    FILE* f=std::fopen(temp,"wbx");
+    if(!f){
         // Only remove a stale regular temp file; reject pre-existing symlinks/FIFOs/dirs.
         const int stale=::open(temp,O_RDONLY|O_NONBLOCK|O_NOFOLLOW);
         if(stale<0)return false;
         const bool regular=::fstat(stale,&info)==0&&S_ISREG(info.st_mode);
         ::close(stale);
         if(!regular||std::remove(temp)!=0)return false;
-        tfd=::open(temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
-        if(tfd<0)return false;
+        f=std::fopen(temp,"wbx");
+        if(!f)return false;
     }
-    struct stat created{};
-    const bool created_ok=::fstat(tfd,&created)==0&&S_ISREG(created.st_mode);
-    ::close(tfd);
-    if(!created_ok){std::remove(temp);return false;}
-    FILE* f=std::fopen(temp,"wb");
-    if(!f){std::remove(temp);return false;}
     struct stat opened{};
-    bool ok=::fstat(fileno(f),&opened)==0&&S_ISREG(opened.st_mode)&&
-        opened.st_dev==created.st_dev&&opened.st_ino==created.st_ino;
+    bool ok=::fstat(fileno(f),&opened)==0&&S_ISREG(opened.st_mode);
     if(ok)ok=pill::png(f,req.shape);
     if(std::fflush(f)!=0)ok=false;
     if(std::fclose(f)!=0)ok=false;

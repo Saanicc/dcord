@@ -429,6 +429,7 @@ pt_run_call(pid_t pid, struct reg* jmp_reg, const struct reg* bak_reg,
             uint64_t deadline, int cleanup, pt_call_result* out) {
   unsigned steps = 0;
   int failed = 0;
+  int regs_fresh = 1;
   if(out) {
     out->completed = 0;
     out->value = -1;
@@ -449,15 +450,19 @@ pt_run_call(pid_t pid, struct reg* jmp_reg, const struct reg* bak_reg,
         g_pt_regs_dirty = 1;
         return -1;
       }
+      // The final remote step may have already completed before timeout/cancellation fired.
+      if(pt_getregs(pid, jmp_reg))
+        regs_fresh = 0;
       failed = 1;
       break;
     }
     if(pt_getregs(pid, jmp_reg)) {
+      regs_fresh = 0;
       failed = 1;
       break;
     }
   }
-  if(!failed && jmp_reg->r_rsp > bak_reg->r_rsp && out) {
+  if(regs_fresh && jmp_reg->r_rsp > bak_reg->r_rsp && out) {
     out->completed = 1;
     out->value = jmp_reg->r_rax;
   }
