@@ -5,7 +5,9 @@
 #include <stddef.h>
 #include <string.h>
 #define VOICE_RELAY_MAX 4096
-/* Shared by relay :9046 and framed app :9042 ("@" before the 64-byte key).
+#define VOICE_RELAY_VERSION 2
+/* Shared by relay :9046 and framed app :9042 ("@", version byte, 64-byte key).
+ * Relay uses the same hello; "#" + version + key declares non-console raw PCM.
  * C: flags bit 0 playback, bit 1 exclusive mic grant; LE32 revoke generation.
  * A: LE32 generation acknowledged after close or bounded close-failure retirement.
  * P/M: stereo playback / mono capture S16 PCM. S: relay port status.
@@ -13,8 +15,7 @@
  * L: core -> framed app only, flags 0, LE16 min(1, selected-input raw RMS/6000) * 65535,
  * measured before gain/AGC, ~15 Hz while mic wanted and linked.
  * App expires L after 500 ms without capture, and clears on mute/link loss.
- * Native clients must ship with the matching core; legacy raw PCM has no
- * AudioIn ownership protocol and is retained for non-native PCM producers.
+ * Unversioned producers are rejected; raw PCM producers must never open AudioIn.
  */
 /* Incremental, bounded framing; unknown types still consume their whole payload. */
 typedef struct {

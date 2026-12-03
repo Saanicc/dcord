@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#define _POSIX_C_SOURCE 200809L
 #include "../src/pcm_clients.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+
+#include "socket_deadline.h"
 
 static void pair(int fds[2])
 {
@@ -30,9 +33,9 @@ int main(void)
     pcm_clients_discard(&c.app);
     assert(c.app.mic_phase == 1 && c.controller.mic_phase == 0);
     char bytes[32];
-    assert(recv(app[0], bytes, sizeof bytes, MSG_DONTWAIT) < 0 &&
+    assert(test_recv_deadline(app[0], bytes, sizeof bytes, MSG_DONTWAIT) < 0 &&
            (errno == EAGAIN || errno == EWOULDBLOCK));
-    assert(recv(c.controller.fd, bytes, sizeof bytes, 0) == 5 && memcmp(bytes, "voice", 5) == 0);
+    assert(test_recv_deadline(c.controller.fd, bytes, 5, MSG_WAITALL) == 5 && memcmp(bytes, "voice", 5) == 0);
     assert(pcm_clients_take(&c, busy[0], 1) == -1);
     assert(c.app.fd == app[0] && c.controller.fd == usb[0]);
     close(busy[0]);
@@ -40,14 +43,14 @@ int main(void)
     assert(pcm_clients_take(&c, next[0], 0) == 1);
     assert(c.app.mic_phase == 0 && c.app.playback_phase == 0);
     assert(c.controller.playback_phase == 2);
-    assert(recv(app[1], bytes, sizeof bytes, 0) == 0);
+    assert(test_recv_deadline(app[1], bytes, sizeof bytes, 0) == 0);
     close(app[1]);
     pcm_clients_drop(&c, 1);
     assert(c.app.fd == next[0] && c.controller.fd == -1);
-    assert(recv(usb[1], bytes, sizeof bytes, 0) == 0);
+    assert(test_recv_deadline(usb[1], bytes, sizeof bytes, 0) == 0);
     close(usb[1]);
     assert(send(next[1], "fresh", 5, 0) == 5);
-    assert(recv(c.app.fd, bytes, sizeof bytes, 0) == 5 && memcmp(bytes, "fresh", 5) == 0);
+    assert(test_recv_deadline(c.app.fd, bytes, 5, MSG_WAITALL) == 5 && memcmp(bytes, "fresh", 5) == 0);
     pcm_clients_drop(&c, 0);
     close(next[1]);
 
@@ -74,7 +77,7 @@ int main(void)
     assert(send(app[1], backlog, sizeof backlog, MSG_DONTWAIT) == sizeof backlog);
     pcm_clients_discard(&c.app);
     assert(c.app.mic_phase == 1 && c.controller.fd == usb[0]);
-    assert(recv(c.app.fd, bytes, sizeof bytes, MSG_DONTWAIT) < 0 &&
+    assert(test_recv_deadline(c.app.fd, bytes, sizeof bytes, MSG_DONTWAIT) < 0 &&
            (errno == EAGAIN || errno == EWOULDBLOCK));
     pcm_clients_drop(&c, 1);
     assert(c.app.mic_phase == 1); // Controller disconnect cannot reset the app parser.

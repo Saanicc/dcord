@@ -349,6 +349,38 @@ static void test_rtcp(void)
     assert(rtcp_parse_nacks(p, sizeof p - 3, ours, &other, nacks, RTCP_NACK_MAX, &n_nacks) == -1);
     assert(n_nacks == 0); // a valid NACK before a malformed compound tail must not trigger RTX
 
+    rtcp_stats before = st;
+    nacks[0] = 0xbeef;
+    assert(rtcp_parse_nacks(p, sizeof p - 1, ours, &st, nacks, RTCP_NACK_MAX, &n_nacks) == -1);
+    assert(!memcmp(&st, &before, sizeof st) && nacks[0] == 0xbeef && !n_nacks);
+    uint8_t report[52] = {0x81, 200, 0, 12};
+    assert(rtcp_parse(report, sizeof report, ours, &st) == 0);
+    for (unsigned pt = 200; pt <= 201; ++pt) {
+        unsigned fixed = pt == 200 ? 28 : 8;
+        report[0] = 0x81; report[1] = pt; report[3] = fixed / 4 - 1;
+        assert(rtcp_parse(report, fixed, ours, &st) == -1);
+        report[0] = 0x80; report[3] = 0;
+        assert(rtcp_parse(report, 4, ours, &st) == -1);
+    }
+    uint8_t remb[] = {0x8f,206,0,5,0,0,0,1,0,0,0,0,'R','E','M','B',1,0,0,1,0,0,0x22,0x38};
+    const uint32_t mantissas[] = {0, 1, 2, 0x20000, 0x3ffff};
+    for (unsigned i = 0; i < sizeof mantissas / sizeof *mantissas; ++i) {
+        uint64_t expected = mantissas[i];
+        for (unsigned exp = 0; exp < 64; ++exp) {
+            remb[17] = (exp << 2) | (mantissas[i] >> 16);
+            remb[18] = mantissas[i] >> 8; remb[19] = mantissas[i];
+            assert(rtcp_parse(remb, sizeof remb, ours, &st) == 0 && st.remb_bps == expected);
+            expected *= 2;
+            if (expected > UINT32_MAX) expected = UINT32_MAX;
+        }
+    }
+    remb[18] = remb[19] = 0; remb[17] = 63 << 2;
+    assert(rtcp_parse(remb, sizeof remb, ours, &st) == 0 && !st.remb_bps);
+    remb[19] = 1; before = st;
+    assert(rtcp_parse(remb, sizeof remb, 1234, &st) == 0 && !memcmp(&st, &before, sizeof st));
+    remb[16] = 2;
+    assert(rtcp_parse(remb, sizeof remb, ours, &st) == -1 && !memcmp(&st, &before, sizeof st));
+
     uint8_t wrap[] = {0x81, 205, 0, 3, 0, 0, 0, 1, 0, 0, 0x22, 0x38, 0xff, 0xff, 0x80, 0x03};
     rtcp_stats wrapped = {0};
     assert(rtcp_parse_nacks(wrap, sizeof wrap, ours, &wrapped, nacks, RTCP_NACK_MAX, &n_nacks) == 0);

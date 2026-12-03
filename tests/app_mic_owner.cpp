@@ -31,7 +31,7 @@ static int fake_input(int handle, void *buffer)
 {
     assert(handle == 17);
     ++reads;
-    std::memset(buffer, 0, hui::ps5::VoiceAudio::kGrainFrames * 2);
+    std::fill_n(static_cast<std::int16_t *>(buffer), hui::ps5::VoiceAudio::kGrainFrames, foreground_user);
     if (read_fails) return -1;
     if (switch_user_during_read) { foreground_user = 9;switch_user_during_read = false;return 0; }
     if (stop_during_input) {
@@ -135,7 +135,7 @@ static void selected_input_meter()
 }
 
 // R12-2: connect_core_with_key uses bounded non-blocking connect and hello send,
-// respects stop, and delivers the full "@" + key framing on loopback.
+// respects stop, and delivers the full "@" + version + key hello on loopback.
 static void bounded_core_link()
 {
     const std::string key(64, 'a');
@@ -152,13 +152,13 @@ static void bounded_core_link()
     assert(listen(srv, 4) == 0);
     const std::uint16_t port = ntohs(addr.sin_port);
 
-    // 1. Valid loopback server receives "@" + 64-byte key and returns a non-blocking fd.
+    // 1. Valid loopback server receives versioned hello and returns a non-blocking fd.
     std::string received;
     std::thread server([&] {
         int c = accept(srv, nullptr, nullptr);
         assert(c >= 0);
         char buf[128];
-        while (received.size() < 65) {
+        while (received.size() < 66) {
             ssize_t r = recv(c, buf, sizeof buf, 0);
             if (r <= 0) break;
             received.append(buf, static_cast<std::size_t>(r));
@@ -171,7 +171,7 @@ static void bounded_core_link()
     assert((fcntl(fd, F_GETFL, 0) & O_NONBLOCK) != 0);
     close(fd);
     server.join();
-    assert(received == "@" + key);
+    assert(received == std::string("@") + char(VOICE_RELAY_VERSION) + key);
 
     // 2. Pre-set stop cancels immediately; empty key fails immediately.
     stop.store(true);
@@ -217,11 +217,15 @@ int main()
     mic.mic_run();
     assert(last_open_user == 9 && opens == 1);
     // Account switch during a blocking input closes old handle before reopening new user.
+    mic.mic_ring_.clear();
     foreground_user = 7;switch_user_during_read = true;
     mic.stop_.store(false);mic.mic_finished_.store(false);mic.mic_closed_.store(256);
     mic.mic_command_.store(2);opens = reads = closes = sleeps = 0;
     mic.mic_run();
     assert(opens == 2 && reads == 2 && closes == 2 && last_open_user == 9);
+    std::int16_t switched[hui::ps5::VoiceAudio::kGrainFrames * 2];
+    assert(mic.mic_ring_.pop(switched, std::size(switched)) == hui::ps5::VoiceAudio::kGrainFrames);
+    for (auto i = 0; i < hui::ps5::VoiceAudio::kGrainFrames; ++i) assert(switched[i] == 9);
     // Missing foreground symbol: attempt once, then capture with startup user.
     foreground_missing = true;foreground_resolutions = 0;reads_before_revoke = 4;
     mic.user_ = 11;
