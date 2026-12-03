@@ -69,9 +69,10 @@ int A2dpSession::command(std::uint8_t signal, const std::uint8_t* params, int le
         const auto now = m_clock.nowMs();
         if (now >= deadline) break;
         const auto left = static_cast<std::uint32_t>(std::min<std::uint64_t>(8000, deadline - now));
-        if (m_bt.wait([this, generation] { return m_responseReady || m_streamGeneration != generation; }, left))
+        if (m_bt.wait([this, generation, signal] { return m_responseReady || m_streamGeneration != generation ||
+                (signal == avdtp::kStart && stopRequested()); }, left))
         {
-            if (m_streamGeneration != generation) break;
+            if (m_streamGeneration != generation || (signal == avdtp::kStart && stopRequested())) break;
             return m_response[0] & 3;
         }
         if (m_bt.linkLost()) break;
@@ -171,39 +172,56 @@ bool A2dpSession::start(bool initiatedByUs)
     }
     waitForPeerSetup(openedByUs);
     if (m_bt.cancelled()) return false;
-    const bool ready = m_peerConfigured ? followPeer() : driveSetup();
-    if (ready) return true;
-    // A peer release during setup is an idle stream, not a lost ACL session.
-    return m_peerReleased && resumeAfterPeerClose();
+    const auto deadline = m_clock.nowMs() + 20000;
+    for (unsigned attempt = 0; attempt < 3 && m_clock.nowMs() < deadline; ++attempt)
+    {
+        if (m_bt.cancelled() || m_bt.linkLost() || stopRequested()) return false;
+        const auto generation = m_streamGeneration;
+        if (m_peerConfigured) m_peerReleased = false;
+        else if (m_peerReleased) return false; // caller has not installed its session tick yet
+        if (m_peerConfigured ? followPeer(deadline) : driveSetup()) return true;
+        if (m_streamGeneration == generation || !m_peerConfigured) return false;
+        // An accepted peer configuration superseded our setup: follow it boundedly.
+    }
+    return false;
 }
 
-// Close/Abort release the stream, not the Bluetooth session. Keep servicing
-// HFP, control traffic and cancellation while the peer is idle. A fresh stream
-// gets a fresh encoder through the caller's next streamer.run().
+// Resume is called only from Radio's active session loop, with tick handling up.
 bool A2dpSession::resumeAfterPeerClose()
 {
-    for (;;)
+    const auto deadline = m_clock.nowMs() + 20000;
+    for (unsigned attempt = 0; attempt < 3 && m_clock.nowMs() < deadline; ++attempt)
     {
         while (m_peerReleased && !m_peerConfigured && !m_bt.cancelled() &&
                !m_bt.linkLost() && !stopRequested())
-            if (!m_bt.poll(50)) return false;
-        if (!m_peerConfigured || m_bt.cancelled() || m_bt.linkLost() || stopRequested()) return false;
-        // Consume the old release before polling. A new Close/Abort belongs to
-        // the next stream generation and must survive this attempt.
+        {
+            const auto now = m_clock.nowMs();
+            if (now >= deadline) break;
+            if (!m_bt.poll(static_cast<std::uint32_t>(std::min<std::uint64_t>(50, deadline - now)))) return false;
+        }
+        if (!m_peerConfigured || m_bt.cancelled() || m_bt.linkLost() || stopRequested() ||
+            m_clock.nowMs() >= deadline) return false;
+        const auto generation = m_streamGeneration;
         m_peerReleased = false;
-        if (followPeer()) return true;
-        if (!m_peerReleased) return false;
+        if (followPeer(deadline)) return true;
+        if (!m_peerReleased && (m_streamGeneration == generation || !m_peerConfigured)) return false;
     }
+    return false;
 }
 
 // the device configured the stream itself
-bool A2dpSession::followPeer()
+bool A2dpSession::followPeer(std::uint64_t deadline)
 {
     const auto generation = m_streamGeneration;
     const auto released = [this, generation] {
-        return m_streamGeneration != generation || m_peerReleased || !m_peerConfigured || m_media.closed;
+        return m_streamGeneration != generation || m_peerReleased || !m_peerConfigured || m_media.closed ||
+            m_bt.cancelled() || m_bt.linkLost() || stopRequested();
     };
-    if (released()) return false;
+    const auto budget = [this, deadline](std::uint64_t wanted) {
+        const auto now = m_clock.nowMs();
+        return static_cast<std::uint32_t>(now < deadline ? std::min(wanted, deadline - now) : 0);
+    };
+    if (released() || m_clock.nowMs() >= deadline) return false;
     logLine("avdtp: the device configured the stream itself (%02x %02x, bitpool %u-%u)", m_peerCaps & 0xff,
             m_peerCaps >> 8 & 0xff, m_peerCaps >> 16 & 0xff, m_peerCaps >> 24);
     if (!chooseA2dpParams(m_peerCaps, m_quality.load(), m_config))
@@ -212,33 +230,33 @@ bool A2dpSession::followPeer()
     }
 
     // it opens the media channel towards us; wait for that, and for its Start
-    m_bt.wait([this, &released] { return m_peerOpened || released(); }, 6000);
+    m_bt.wait([this, &released] { return m_peerOpened || released(); }, budget(6000));
     if (released()) return false;
     m_bt.bindInbound(kAvdtpPsm, m_media, ignoreMedia);
-    m_bt.wait([this, &released] { return (m_media.up && m_media.configured) || released(); }, 6000);
+    m_bt.wait([this, &released] { return (m_media.up && m_media.configured) || released(); }, budget(6000));
     if (released() || !(m_media.up && m_media.configured))
     {
         logLine("avdtp: the media channel did not open");
         return false;
     }
-    m_bt.wait([this, &released] { return m_peerStarted || released(); }, 300);
-    if (released()) return false;
+    m_bt.wait([this, &released] { return m_peerStarted || released(); }, budget(300));
+    if (released() || m_clock.nowMs() >= deadline) return false;
     if (!m_peerStarted)
     {
-        const bool started = sendStart(m_peerSeid);
+        const bool started = sendStart(m_peerSeid, deadline);
         if (released()) return false;
         m_peerStarted = started && !m_suspended;
     }
     logLine("avdtp: streaming SBC %d Hz, bitpool %d (the device drove it, started=%d)", m_config.rate, m_config.bitpool,
             m_peerStarted);
-    return !released();
+    return !released(); // like driveSetup: a device that ignores Start is streamed to anyway
 }
 
 // Sends Start for the endpoint `seidByte` (seid << 2). A device that refuses is
 // streamed to anyway.
-bool A2dpSession::sendStart(std::uint8_t seidByte)
+bool A2dpSession::sendStart(std::uint8_t seidByte, std::uint64_t deadline)
 {
-    const int status = command(avdtp::kStart, &seidByte, 1);
+    const int status = command(avdtp::kStart, &seidByte, 1, deadline);
 
     if (status != 2)
     {
@@ -390,7 +408,7 @@ bool A2dpSession::driveSetup()
         const auto now = m_clock.nowMs();
         return static_cast<std::uint32_t>(now < deadline ? std::min(wanted, deadline - now) : 0);
     };
-    m_bt.wait([this, &released] { return m_media.up || released(); }, budget(1500));
+    m_bt.wait([this, &released] { return (m_media.up && m_media.configured) || released(); }, budget(1500));
     if (released()) return false;
     if (!(m_media.connDone && m_media.up && m_media.configured) && !m_bt.openChannel(m_media, kAvdtpPsm, ignoreMedia, deadline))
     {

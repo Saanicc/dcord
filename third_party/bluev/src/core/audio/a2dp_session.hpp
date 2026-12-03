@@ -73,11 +73,11 @@ class A2dpSession
     int command(std::uint8_t signal, const std::uint8_t* params, int len, std::uint64_t deadline = ~std::uint64_t{0}); // the answer's type (2 = accept), or -1
     bool openSignaling(bool initiatedByUs, bool& openedByUs);
     void waitForPeerSetup(bool openedByUs);
-    bool followPeer(); // the device configured the stream itself
+    bool followPeer(std::uint64_t deadline); // the device configured the stream itself
     bool driveSetup(); // we configure it
     bool findSbcSink(std::uint32_t& caps, std::uint64_t tried, std::uint64_t deadline);
     bool configureSink(std::uint32_t caps, std::uint64_t deadline);
-    bool sendStart(std::uint8_t seidByte);
+    bool sendStart(std::uint8_t seidByte, std::uint64_t deadline);
 
     BtStack& m_bt;
     IClock& m_clock;

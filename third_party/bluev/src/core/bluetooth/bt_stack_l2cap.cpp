@@ -156,7 +156,6 @@ bool BtStack::configureChannel(L2Channel& ch, std::uint64_t outerDeadline)
     const std::uint64_t deadline = std::min(outerDeadline, m_clock.nowMs() + 14000);
     std::uint64_t upSince = 0;
 
-    ch.up = false;
     for (;;)
     {
         if (cancelled()) return false;
@@ -206,9 +205,12 @@ bool BtStack::openChannel(L2Channel& ch, std::uint16_t psm, FrameHandler handler
         return false;
     }
     if (m_clock.nowMs() >= deadline) return false;
-    ch.reset(); // A fresh outgoing attempt must not inherit a retired channel's state.
+    // Accepted inbound channels may still be finishing configuration. Preserve
+    // their CID and progress; reset only an unbound or retired attempt.
+    if (ch.theirCid == 0 || ch.closed) ch.reset();
     ch.psm = psm;
     addChannel(ch, std::move(handler));
+    if (ch.connDone && ch.theirCid != 0) return configureChannel(ch, deadline);
 
     switch (requestChannel(ch, psm, deadline))
     {

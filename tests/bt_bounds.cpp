@@ -737,6 +737,11 @@ static void reviewedCodecRecovery(BtStack& bt)
     unsigned waits = 0;
     waitHook = [&] { ++waits; ag.m_sdpOut.closed = true; };
     assert(ag.findHandsFreeChannel() == 0 && waits == 1 && bt.linkUp());
+    waits = 0;
+    waitHook = [&] {
+        ++waits; ag.m_sdpReply = sdpPdu(); ag.m_sdpOut.closed = true;
+    };
+    assert(ag.findHandsFreeChannel() == 7 && waits == 1); // final reply wins over same-batch close
     waitHook = {};
     bt.m_scoHandle = 0;
 }

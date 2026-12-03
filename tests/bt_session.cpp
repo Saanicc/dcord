@@ -1144,12 +1144,110 @@ static void avdtpDriveReleaseInterleavings()
     }
 }
 
+static void inboundChannelSurvivesOpen()
+{
+    for (bool alreadyUp : {false, true})
+    {
+        Fixture f;
+        L2Channel media{"media", 0x42}; media.psm = 0x19; media.accept(0x51);
+        media.up = alreadyUp; media.configAttempts = 3; media.receiveMtu = 128; media.omitMtu = true;
+        f.bt.addChannel(media, {});
+        unsigned polls = 0;
+        f.transport.onPump = [&] {
+            ++polls; f.clock.now += 100;
+            assert(media.theirCid == 0x51 && media.connDone && media.up == alreadyUp);
+            if (!alreadyUp)
+            {
+                const std::uint8_t response[] = {0x42,0,0,0,0,0};
+                f.bt.onConfigureResponse(response, sizeof response);
+            }
+            const std::uint8_t request[] = {0x42,0,0,0};
+            f.bt.onConfigureRequest(1, request, sizeof request);
+        };
+        assert(f.bt.openChannel(media, 0x19, {}));
+        assert(polls == 1 && media.theirCid == 0x51 && media.up && media.configured && !media.closed);
+        assert(media.configAttempts == (alreadyUp ? 3u : 4u) && media.receiveMtu == 128 && media.omitMtu);
+        for (const auto& packet : f.transport.sent) assert(packet[8] != 2); // no outgoing connection collision
+        const auto sent = f.transport.sent.size();
+        assert(f.bt.openChannel(media, 0x19, {})); // already live: return without a reset or another request
+        assert(polls == 1 && f.transport.sent.size() == sent && media.theirCid == 0x51);
+    }
+}
+
+static void startReleaseDoesNotResume()
+{
+    Fixture f;
+    A2dpSession session(f.bt, f.clock); session.m_sig.accept(0x44);
+    session.m_sig.up = session.m_sig.configured = true;
+    session.m_peerConfigured = session.m_peerOpened = true; session.m_peerCaps = 0x28281511;
+    session.m_media.accept(0x45); session.m_media.up = session.m_media.configured = true;
+    unsigned polls = 0;
+    f.transport.onPump = [&] {
+        assert(++polls == 1); // start must not enter an idle resume wait without the Radio tick
+        f.clock.now += 100;
+        const std::uint8_t close[] = {0,8,4}; session.onSignal(close, sizeof close);
+    };
+    assert(!session.start(false) && session.peerReleased() && polls == 1 && f.bt.linkUp());
+    const auto began = f.clock.now;
+    f.transport.onPump = [&] { f.clock.now += 50; assert(f.clock.now - began <= 20000); };
+    assert(!session.resumeAfterPeerClose());
+    assert(f.clock.now - began == 20000); // active-session idle resume also has a deadline
+}
+
+static void peerConfigurationSupersedesSetup()
+{
+    // Fresh peer configuration during our Discover, during initial following,
+    // and during active-session resume must all lead to the new stream.
+    for (unsigned scenario : {0u, 1u, 2u})
+    {
+        Fixture f;
+        A2dpSession session(f.bt, f.clock); session.m_sig.accept(0x44);
+        session.m_sig.up = session.m_sig.configured = true;
+        if (scenario != 0)
+        {
+            session.m_peerConfigured = true; session.m_peerCaps = 0x28281511;
+            session.m_peerReleased = scenario == 2;
+        }
+        unsigned configurations = 0;
+        f.transport.onPump = [&] {
+            f.clock.now += 100; f.bt.m_ifCount = 0; f.bt.m_credits = 7;
+            if (scenario == 0 && (f.transport.sent.empty() || f.transport.sent.back()[9] != avdtp::kDiscover)) return;
+            assert(++configurations == 1);
+            const std::uint8_t configure[] = {0,3,4,8,1,0,7,6,0,0,0x21,0x15,40,40};
+            const std::uint8_t open[] = {0,6,4}, start[] = {0,7,4};
+            session.onSignal(configure, sizeof configure); session.onSignal(open, sizeof open);
+            session.m_media.accept(0x45); session.m_media.up = session.m_media.configured = true;
+            session.onSignal(start, sizeof start);
+        };
+        assert(scenario == 2 ? session.resumeAfterPeerClose() : session.start(false));
+        assert(configurations == 1 && session.config().freqMode == 0x21 && !session.peerReleased() && f.bt.linkUp());
+    }
+    for (bool resume : {false, true})
+    {
+        Fixture f;
+        A2dpSession session(f.bt, f.clock); session.m_sig.accept(0x44);
+        session.m_sig.up = session.m_sig.configured = true;
+        session.m_peerConfigured = true; session.m_peerCaps = 0x28281511; session.m_peerReleased = resume;
+        unsigned configurations = 0;
+        f.transport.onPump = [&] {
+            f.clock.now += 100; assert(++configurations <= 3);
+            const std::uint8_t configure[] = {0,3,4,8,1,0,7,6,0,0,0x21,0x15,40,40};
+            session.onSignal(configure, sizeof configure);
+        };
+        assert(!(resume ? session.resumeAfterPeerClose() : session.start(false)));
+        assert(configurations == 3); // repeated reconfiguration cannot create unbounded work
+    }
+}
+
 int main()
 {
     discoveryHintsAndBonds();
     configurationCounteroffers();
     retiredChannelDisconnects();
     outgoingChannelStateReset();
+    inboundChannelSurvivesOpen();
+    startReleaseDoesNotResume();
+    peerConfigurationSupersedesSetup();
     configureResponseGuards();
     avdtpFallbackPriorityAndDeadline();
     avdtpLifecycle();
