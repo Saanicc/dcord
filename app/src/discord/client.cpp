@@ -517,12 +517,18 @@ class CoreStartup
         if (started_)
             return;
         work_ = work;
-        started_ = pthread_create(&thread_, nullptr, [](void *arg) -> void * {
+        // Explicit stack: a payload thread's default can be 64 KiB, and the ELF read
+        // (read_bounded) alone keeps a 64 KiB buffer on it (console crash 2026-12-03).
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 1u << 20);
+        started_ = pthread_create(&thread_, &attr, [](void *arg) -> void * {
             auto &self = *static_cast<CoreStartup *>(arg);
             guarded("core startup", [&] { self.work_(); });
             self.done_.store(true, std::memory_order_release);
             return nullptr;
         }, this) == 0;
+        pthread_attr_destroy(&attr);
     }
     bool pending() const { return started_ && !done_.load(std::memory_order_acquire); }
 
