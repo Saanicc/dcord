@@ -29,17 +29,27 @@ elfldr_payload_args_owned(pid_t pid, elfldr_payload_resources* owned) {
   intptr_t args, rwpipe, rwpair, kpipe_addr, payloadout, getpid;
   *owned = (elfldr_payload_resources){0, -1, -1, -1, -1, 0};
 
-  if((buf=pt_mmap(pid, 0, PAGE_SIZE, PROT_READ | PROT_WRITE,
-		  MAP_ANONYMOUS | MAP_PRIVATE, -1, 0)) == -1) {
+  pt_call_result res = {0, -1};
+  if(pt_mmap_ex(pid, 0, PAGE_SIZE, PROT_READ | PROT_WRITE,
+                MAP_ANONYMOUS | MAP_PRIVATE, -1, 0, &res) != 0 ||
+     !res.completed || res.value <= 0) {
+    if(res.completed && res.value > 0) {
+      owned->page = (intptr_t)res.value;
+      goto fail;
+    }
     pt_perror(pid, "pt_mmap");
     return 0;
   }
+  buf = (intptr_t)res.value;
 
   owned->page = buf;
-  if((master_sock=pt_socket(pid, AF_INET6, SOCK_DGRAM, IPPROTO_UDP)) < 0) {
-    pt_perror(pid, "pt_socket");
+  if(pt_socket_ex(pid, AF_INET6, SOCK_DGRAM, IPPROTO_UDP, &res) != 0 ||
+     !res.completed || res.value < 0) {
+    if(res.completed && res.value >= 0) owned->master = (int)res.value;
+    else pt_perror(pid, "pt_socket");
     goto fail;
   }
+  master_sock = (int)res.value;
 
   owned->master = master_sock;
   if(pt_setint(pid, buf+0x00, 20)) goto fail;
@@ -53,10 +63,13 @@ elfldr_payload_args_owned(pid_t pid, elfldr_payload_resources* owned) {
     goto fail;
   }
 
-  if((victim_sock=pt_socket(pid, AF_INET6, SOCK_DGRAM, IPPROTO_UDP)) < 0) {
-    pt_perror(pid, "pt_socket");
+  if(pt_socket_ex(pid, AF_INET6, SOCK_DGRAM, IPPROTO_UDP, &res) != 0 ||
+     !res.completed || res.value < 0) {
+    if(res.completed && res.value >= 0) owned->victim = (int)res.value;
+    else pt_perror(pid, "pt_socket");
     goto fail;
   }
+  victim_sock = (int)res.value;
 
   owned->victim = victim_sock;
   if(pt_setint(pid, buf+0x00, 0)) goto fail;
@@ -74,8 +87,17 @@ elfldr_payload_args_owned(pid_t pid, elfldr_payload_resources* owned) {
     goto fail;
   }
 
-  if(pt_pipe(pid, buf)) {
-    pt_perror(pid, "pt_pipe");
+  if(pt_pipe_ex(pid, buf, &res) != 0 || !res.completed || res.value != 0) {
+    if(res.completed && res.value == 0) {
+      owned->pipe_unknown = 1;
+      if(!pt_regs_dirty() && pt_copyout(pid, buf, pipes, sizeof(pipes)) == 0) {
+        owned->pipe_unknown = 0;
+        owned->pipe0 = pipes[0];
+        owned->pipe1 = pipes[1];
+      }
+    } else {
+      pt_perror(pid, "pt_pipe");
+    }
     goto fail;
   }
   owned->pipe_unknown = 1;

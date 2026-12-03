@@ -25,7 +25,8 @@ static std::map<intptr_t, size_t> maps;
 static std::vector<int> fds, closed;
 static intptr_t next_map;
 static int fail_write, writes, fail_socket, sockets, fail_option, options;
-static bool fail_stager_copy, rwx_seen, dirty;
+static int cancel_after_mmap, mmaps, cancel_after_socket, munmap_cleanup_calls;
+static bool fail_stager_copy, rwx_seen, dirty, dirty_after_mmap, fail_munmap_once;
 static std::uint64_t startup_epoch;
 static bool helper_called, helper_runs_target;
 static constexpr size_t image_size = sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr) + 1;
@@ -75,7 +76,8 @@ static void reset()
     assert(maps.empty() && fds.empty());
     next_map = 0x100000;
     fail_write = writes = fail_socket = sockets = fail_option = options = 0;
-    fail_stager_copy = rwx_seen = dirty = false;
+    cancel_after_mmap = mmaps = cancel_after_socket = munmap_cleanup_calls = 0;
+    fail_stager_copy = rwx_seen = dirty = dirty_after_mmap = fail_munmap_once = false;
     helper_called = helper_runs_target = false;
     closed.clear();
 }
@@ -97,6 +99,17 @@ int pt_detach(pid_t, int) { return 0; }
 void pt_clear_regs_dirty() { dirty = false; }
 int pt_regs_dirty() { return dirty; }
 int pt_wait_stop(pid_t, int*, unsigned) { return 0; }
+int pt_mmap_ex(pid_t pid, intptr_t addr, size_t len, int prot, int flags, int fd, off_t off, pt_call_result* out)
+{
+    const intptr_t mapped = pt_mmap(pid, addr, len, prot, flags, fd, off);
+    ++mmaps;
+    if (out) { out->completed = 1; out->value = static_cast<long>(mapped); }
+    if (cancel_after_mmap && mmaps == cancel_after_mmap) {
+        if (dirty_after_mmap) dirty = true;
+        return -1;
+    }
+    return 0;
+}
 intptr_t pt_mmap(pid_t, intptr_t, size_t len, int, int, int, off_t)
 {
     const intptr_t addr = next_map;
@@ -112,6 +125,11 @@ int pt_munmap(pid_t, intptr_t addr, size_t len)
 }
 int pt_munmap_cleanup(pid_t pid, intptr_t addr, size_t len)
 {
+    ++munmap_cleanup_calls;
+    if (fail_munmap_once) {
+        fail_munmap_once = false;
+        return -1;
+    }
     return pt_munmap(pid, addr, len);
 }
 int pt_copyin(pid_t, const void* bytes, intptr_t at, size_t size)
@@ -132,6 +150,13 @@ int pt_copyout(pid_t, intptr_t, void* out, size_t len)
 }
 int pt_setint(pid_t, intptr_t, int) { return ++writes == fail_write ? -1 : 0; }
 int pt_setlong(pid_t, intptr_t, long) { return ++writes == fail_write ? -1 : 0; }
+int pt_socket_ex(pid_t pid, int domain, int type, int protocol, pt_call_result* out)
+{
+    const int fd = pt_socket(pid, domain, type, protocol);
+    if (out) { out->completed = 1; out->value = fd; }
+    if (fd < 0) return -1;
+    return (cancel_after_socket && sockets == cancel_after_socket) ? -1 : 0;
+}
 int pt_socket(pid_t, int, int, int)
 {
     if (++sockets == fail_socket) return -1;
@@ -142,6 +167,12 @@ int pt_socket(pid_t, int, int, int)
 int pt_setsockopt(pid_t, int, int, int, intptr_t, uint32_t)
 {
     return ++options == fail_option ? -1 : 0;
+}
+int pt_pipe_ex(pid_t pid, intptr_t pipefd, pt_call_result* out)
+{
+    const int rc = pt_pipe(pid, pipefd);
+    if (out) { out->completed = 1; out->value = rc; }
+    return rc;
 }
 int pt_pipe(pid_t, intptr_t) { fds.push_back(12); fds.push_back(13); return 0; }
 int pt_close(pid_t, int fd)
@@ -157,8 +188,24 @@ void pt_perror(pid_t, const char*) {}
 intptr_t commonfps_stable_elfldr_load(pid_t pid, const uint8_t* image, size_t bytes, intptr_t* base, size_t* size)
 {
     assert(bytes == image_size && elf_image_valid(image, bytes, PAGE_SIZE));
-    *size = 4096;
-    *base = pt_mmap(pid, 0, *size, 0, 0, -1, 0);
+    *base = 0;
+    *size = 0;
+    pt_call_result map_res{0, -1};
+    const int map_rc = pt_mmap_ex(pid, 0, 4096, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, &map_res);
+    if (map_res.completed && map_res.value > 0) {
+        *base = static_cast<intptr_t>(map_res.value);
+        *size = 4096;
+    }
+    if (map_rc != 0 || *base <= 0) {
+        if (*base > 0 && !pt_regs_dirty()) {
+            if (pt_munmap_cleanup(pid, *base, *size) == 0) {
+                *base = 0;
+                *size = 0;
+            }
+        }
+        return 0;
+    }
     return *base + image_size - 1;
 }
 intptr_t commonfps_stable_elfldr_payload_args(pid_t pid, elfldr_payload_resources* owned)
@@ -240,6 +287,40 @@ int main()
         assert(maps.size() == 4 && fds.size() == 4 && closed.empty());
         maps.clear();
         fds.clear();
+    }
+    // R17-6: completed-before-cancel mmap/socket still records ownership so cleanup releases it.
+    for (int which : {1, 2, 3, 4}) {
+        reset();
+        cancel_after_mmap = which;
+        const auto res = common_fps::ps5::inject_shellui_stable(42, elf, sizeof elf);
+        assert(!res.bootstrap_started && !res.pthread_create_ok);
+        assert(maps.empty() && fds.empty());
+    }
+    // Published ELF base/size ownership survives failed immediate cleanup so caller still unmaps it.
+    {
+        reset();
+        cancel_after_mmap = 1;
+        fail_munmap_once = true;
+        const auto res = common_fps::ps5::inject_shellui_stable(42, elf, sizeof elf);
+        assert(!res.elf_loaded && !res.bootstrap_started && res.registers_restored && res.detached);
+        assert(maps.empty() && fds.empty() && munmap_cleanup_calls == 2);
+    }
+    // When registers are dirty after a completed ELF mmap, caller retains ownership and leaves target stopped.
+    {
+        reset();
+        cancel_after_mmap = 1;
+        dirty_after_mmap = true;
+        const auto res = common_fps::ps5::inject_shellui_stable(42, elf, sizeof elf);
+        assert(!res.elf_loaded && !res.registers_restored && !res.detached && res.target_left_stopped);
+        assert(maps.size() == 1 && fds.empty() && munmap_cleanup_calls == 0);
+        maps.clear();
+    }
+    for (int which : {1, 2}) {
+        reset();
+        cancel_after_socket = which;
+        assert(!elfldr_payload_args_owned(42, &owned));
+        assert(maps.empty() && fds.empty());
+        assert(static_cast<int>(closed.size()) == which);
     }
     return 0;
 }

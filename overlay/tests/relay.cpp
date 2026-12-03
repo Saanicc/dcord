@@ -113,10 +113,20 @@ static int mic_close(int handle){
     return 0;
 }
 static int socket_error,connect_rc,connect_error,option_error,poll_calls;
+static int socket_flags,setfl_arg,setfl_calls;
 static bool cancel_connect;
 static int error_value;
 static int* get_error(){return &error_value;}
-static int control(int,int command,...){return command==F_GETFL?0:option_error;}
+static int control(int fd,int command,...){
+    assert(fd==42);
+    if(command==F_GETFL)return socket_flags;
+    assert(command==F_SETFL);
+    va_list args;va_start(args,command);
+    setfl_arg=va_arg(args,int);
+    va_end(args);
+    ++setfl_calls;
+    return option_error;
+}
 static int connect(int,const sockaddr*,socklen_t){error_value=connect_error;return connect_rc;}
 static int poll(pollfd* p,nfds_t,int){++poll_calls;if(cancel_connect)relay_worker.stop=true;p->revents=POLLOUT;return 1;}
 static int get_option(int,int,int,void* value,socklen_t*){*static_cast<int*>(value)=socket_error;return 0;}
@@ -127,13 +137,18 @@ static void bounded_connect(){
     request.functions[RelayGetSockOpt]=reinterpret_cast<std::uintptr_t>(get_option);
     request.functions[RelayError]=reinterpret_cast<std::uintptr_t>(get_error);
     auto& r=relay_worker;r.fd=42;r.stop=false;
+    socket_flags=O_RDWR|O_APPEND;setfl_arg=-1;setfl_calls=0;poll_calls=0;
     connect_rc=-1;connect_error=EINPROGRESS;socket_error=0;
     assert(r.connect_socket(nullptr,0,now_ms()+2000)&&poll_calls==1);
+    assert(setfl_calls==1&&(setfl_arg&O_NONBLOCK)&&(setfl_arg&socket_flags)==socket_flags);
     socket_error=ECONNREFUSED;assert(!r.connect_socket(nullptr,0,now_ms()+2000));
     socket_error=0;cancel_connect=true;assert(!r.connect_socket(nullptr,0,now_ms()+2000));
     cancel_connect=false;r.stop=false;
     assert(!r.connect_socket(nullptr,0,now_ms()));
     option_error=-1;assert(r.connect_socket(nullptr,0,now_ms()+2000));option_error=0;
+    const int before_getfl=setfl_calls; // fcntl is best effort (O_NONBLOCK does not take on the PS5)
+    socket_flags=-1;assert(r.connect_socket(nullptr,0,now_ms()+2000)&&setfl_calls==before_getfl);
+    socket_flags=O_RDWR|O_APPEND;
     r.fd=-1;
 }
 static void mic_ownership(){
