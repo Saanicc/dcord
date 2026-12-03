@@ -29,7 +29,8 @@ int png_decode(const unsigned char *png, size_t n, unsigned char **rgba, int *w,
     memset(palette, 255, sizeof palette);
     unsigned char *idat = NULL;
     size_t idat_n = 0;
-    int saw_ihdr = 0, saw_idat = 0;
+    int saw_ihdr = 0, saw_idat = 0, saw_trns = 0;
+    unsigned char transparent[3] = {0};
     for (size_t at = 8; at < n;) {
         if (n - at < 12) { // a partial chunk header: truncated image
             free(idat);
@@ -61,9 +62,25 @@ int png_decode(const unsigned char *png, size_t n, unsigned char **rgba, int *w,
         } else if (!memcmp(kind, "PLTE", 4)) {
             for (uint32_t i = 0; i < len / 3 && i < 256; i++)
                 memcpy(palette + i * 4, data + i * 3, 3);
-        } else if (!memcmp(kind, "tRNS", 4) && type == 3) {
-            for (uint32_t i = 0; i < len && i < 256; i++)
-                palette[i * 4 + 3] = data[i];
+        } else if (!memcmp(kind, "tRNS", 4)) {
+            if (!saw_ihdr || saw_idat || saw_trns ||
+                (type == 0 ? len != 2 : type == 2 ? len != 6 : type == 3 ? !len || len > 256 : 1)) {
+                free(idat);
+                return -1;
+            }
+            saw_trns = 1;
+            if (type == 3) {
+                for (uint32_t i = 0; i < len; i++)
+                    palette[i * 4 + 3] = data[i];
+            } else {
+                for (int i = 0; i < (type == 2 ? 3 : 1); i++) {
+                    if (data[i * 2]) { // This decoder accepts only 8-bit samples.
+                        free(idat);
+                        return -1;
+                    }
+                    transparent[i] = data[i * 2 + 1];
+                }
+            }
         } else if (!memcmp(kind, "IDAT", 4)) {
             if (!saw_ihdr || len > SIZE_MAX - idat_n) {
                 free(idat);
@@ -138,10 +155,10 @@ int png_decode(const unsigned char *png, size_t n, unsigned char **rgba, int *w,
             memcpy(d, palette + s[0] * 4, 4);
         else if (channels <= 2) {
             d[0] = d[1] = d[2] = s[0];
-            d[3] = channels == 2 ? s[1] : 255;
+            d[3] = channels == 2 ? s[1] : saw_trns && s[0] == transparent[0] ? 0 : 255;
         } else {
             memcpy(d, s, 3);
-            d[3] = channels == 4 ? s[3] : 255;
+            d[3] = channels == 4 ? s[3] : saw_trns && !memcmp(s, transparent, 3) ? 0 : 255;
         }
     }
     free(raw);

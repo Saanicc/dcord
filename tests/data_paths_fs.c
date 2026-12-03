@@ -20,6 +20,7 @@ const char *data_test_fail_lstat;
 const char *data_test_fail_mkdir;
 const char *data_test_fail_unlink;
 int data_test_fail_errno = EIO;
+int data_test_leave_errno;
 int data_test_fail_fsync_file;
 int data_test_fail_fsync_dir;
 int data_test_fail_fsync_dir_on_marker;
@@ -39,7 +40,7 @@ int __real_fsync(int);
 static int unsupported_at(void)
 {
     data_test_unsupported_at_calls++;
-    errno = 0; // PS5 stubs can fail without providing errno.
+    if (!data_test_leave_errno) errno = 0; // PS5 stubs can leave errno untouched.
     return -1;
 }
 
@@ -75,7 +76,7 @@ int __wrap_linkat(int from, const char *name, int to, const char *target, int fl
 int __wrap_lstat(const char *path, struct stat *st)
 {
     if (data_test_fail_lstat && !strcmp(path, data_test_fail_lstat)) {
-        errno = data_test_fail_errno;
+        if (!data_test_leave_errno) errno = data_test_fail_errno;
         return -1;
     }
     int result = __real_lstat(path, st);
@@ -129,7 +130,7 @@ ssize_t __wrap_readlinkat(int dir, const char *name, char *out, size_t size)
 int __wrap_mkdir(const char *path, mode_t mode)
 {
     if (data_test_fail_mkdir && !strcmp(path, data_test_fail_mkdir)) {
-        errno = data_test_fail_errno;
+        if (!data_test_leave_errno) errno = data_test_fail_errno;
         return -1;
     }
     return __real_mkdir(path, mode);
@@ -162,7 +163,7 @@ int __wrap_openat(int dir, const char *path, int flags, ...)
 int __wrap_unlink(const char *path)
 {
     if (data_test_fail_unlink && !strcmp(path, data_test_fail_unlink)) {
-        errno = data_test_fail_errno;
+        if (!data_test_leave_errno) errno = data_test_fail_errno;
         return -1;
     }
     int result = __real_unlink(path);
@@ -196,7 +197,7 @@ int __wrap_rename(const char *source, const char *target)
     name = name ? name + 1 : source;
     if (data_test_fail_publish && !strcmp(name, ".rollback-copy-v1-stage") &&
         !strcmp(target, data_test_fail_publish)) {
-        errno = data_test_fail_errno;
+        if (!data_test_leave_errno) errno = data_test_fail_errno;
         return -1;
     }
     return __real_rename(source, target);
@@ -209,20 +210,20 @@ int __wrap_fsync(int fd)
     if (is_dir) {
         data_test_fsync_dir_hits++;
         if (data_test_fail_fsync_dir) {
-            errno = data_test_fail_errno;
+            if (!data_test_leave_errno) errno = data_test_fail_errno;
             return -1;
         }
         if (data_test_fail_fsync_dir_on_marker && data_test_marker_path) {
             struct stat mst;
             if (__real_lstat(data_test_marker_path, &mst) == 0) {
-                errno = data_test_fail_errno;
+                if (!data_test_leave_errno) errno = data_test_fail_errno;
                 return -1;
             }
         }
     } else {
         data_test_fsync_file_hits++;
         if (data_test_fail_fsync_file) {
-            errno = data_test_fail_errno;
+            if (!data_test_leave_errno) errno = data_test_fail_errno;
             return -1;
         }
     }
