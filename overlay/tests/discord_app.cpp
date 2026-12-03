@@ -2,7 +2,7 @@
 // The Discord overlay UI against a fake Builder: the core's line, the talking card, the
 // call panel, its tiles and focus.
 #include "../src/app/overlay_ui.hpp"
-static char pill_test_dir[160]{};
+static char pill_test_dir[128]{};
 #define LIVE_PILL_HOST
 #define LIVE_PILL_DIR pill_test_dir
 #include "../src/app/discord_app.inc"
@@ -257,7 +257,8 @@ int main(){
     for(int i=0;i<help_count;++i){
         assert(help_width(wrapped_help[i],23)<=kRowW-44);
         const auto n=std::strlen(joined_help);
-        std::snprintf(joined_help+n,sizeof joined_help-n,"%s%s",i?" ":"",wrapped_help[i]);
+        const int wrote=std::snprintf(joined_help+n,sizeof joined_help-n,"%s%s",i?" ":"",wrapped_help[i]);
+        assert(wrote>=0&&std::size_t(wrote)<sizeof joined_help-n);
     }
     assert(!std::strcmp(joined_help,prose)); // wrapping drops no words
 
@@ -451,7 +452,7 @@ int main(){
     for(int i=0;i<2005;i++)pad(0x800);for(int i=0;i<2005;i++)pad(0x10);assert(kb_len==0);
     // Send with R2: the exact text goes to send_text; the keyboard closes and the draft is gone.
     const char* long_text="Hello w\xc3\xb6rld \xe2\x82\xac 5! This one is longer than the 48 bytes of a command, with \"quotes\" and \\ in it.";
-    for(const char* c=long_text;*c;){int n;const unsigned cp=cp_at(long_text,int(c-long_text),&n);(void)cp;char one[8];std::snprintf(one,sizeof one,"%.*s",n,c);kb_type(one);c+=n;}
+    for(const char* c=long_text;*c;){int n;const unsigned cp=cp_at(long_text,int(c-long_text),&n);(void)cp;assert(n>0&&n<8);char one[8];std::memcpy(one,c,std::size_t(n));one[n]=0;kb_type(one);c+=n;}
     render_kb(b);
     sent_texts=0;pad(0x2000);
     assert(sent_texts==1&&!std::strcmp(sent_text,long_text)&&std::strlen(sent_text)>48);
@@ -879,7 +880,7 @@ int main(){
     struct stat before{},after{};assert(stat(cached,&before)==0);
     const float fixed_width=w(live_background)->r.w;
     for(int i=0;i<20;i++){
-        char duration[16];std::snprintf(duration,sizeof duration,"1:02:%02d",i);
+        char duration[20];std::snprintf(duration,sizeof duration,"1:02:%02d",i);
         live_feed(0,0,1,1,"",duration,100+i);
         on_tick(frame_now+1,b);
         assert(live_probe_wait==0&&w(live_background)->r.w==fixed_width&&!std::strcmp(cached,live_image_path));
@@ -973,7 +974,7 @@ int main(){
     // ---- Wave 3 regressions: R9-15, R9-19, R9-10, R9-11, R9-17, R9-18, R9-31 ----
     // R9-15: on_text()/render() queues LIVE pill PNG generation without writing on the UI thread.
     {
-        char async_dir[160];
+        char async_dir[128];
         std::snprintf(async_dir,sizeof async_dir,"%s/async_pill",temp_dir);
         std::snprintf(pill_test_dir,sizeof pill_test_dir,"%s",async_dir);
         reset();used=0;assert(build(b));
@@ -1101,7 +1102,7 @@ int main(){
     for(unsigned i=0;i<256;i++){
         const auto* entry=readdir(dir);if(!entry)break;
         if(entry->d_name[0]=='.')continue;
-        char path[256];const int n=std::snprintf(path,sizeof path,"%s/%s",temp_dir,entry->d_name);
+        char path[300];const int n=std::snprintf(path,sizeof path,"%s/%s",temp_dir,entry->d_name);
         assert(n>0&&std::size_t(n)<sizeof path);assert(unlink(path)==0);
     }
     closedir(dir);assert(rmdir(temp_dir)==0);
