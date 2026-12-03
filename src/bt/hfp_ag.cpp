@@ -438,28 +438,25 @@ void HfpAg::onAt(const std::string& line)
     }
     else if (line.rfind("AT+BAC=", 0) == 0)
     {
+        // Lenient by design: headsets list vendor and future codec IDs (AirPods: 127..130,
+        // 255, 256). Skip anything unparsable, use only CVSD (always) and mSBC, never refuse.
         const auto codecs = line.substr(7);
         bool wideAvailable = false;
-        bool valid = !codecs.empty();
         std::size_t at = 0;
-        while (valid && at < codecs.size())
+        while (at <= codecs.size())
         {
-            const auto end = codecs.find(',', at);
-            const auto token = codecs.substr(at, end == std::string::npos ? end : end - at);
-            const int codec = codecNumber(token);
-            valid = codec != 0;
-            if (codec == 2) wideAvailable = true;
-            if (end == std::string::npos) break;
+            auto end = codecs.find(',', at);
+            if (end == std::string::npos) end = codecs.size();
+            auto token = codecs.substr(at, end - at);
+            const auto first = token.find_first_not_of(' ');
+            token = first == std::string::npos ? std::string() : token.substr(first, token.find_last_not_of(' ') - first + 1);
+            if (codecNumber(token) == 2) wideAvailable = true;
             at = end + 1;
-            if (at == codecs.size()) valid = false;
         }
-        if (!valid) reply("ERROR");
-        else {
-            m_codecs = codecs;
-            m_codec = m_offeredCodec = 0;
-            m_wideAvailable = wideAvailable;
-            ok();
-        }
+        m_codecs = codecs;
+        m_codec = m_offeredCodec = 0;
+        m_wideAvailable = wideAvailable;
+        ok();
     }
     else if (line.rfind("AT+BCS=", 0) == 0)
     {

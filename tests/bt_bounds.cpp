@@ -436,11 +436,14 @@ static void codecAndDlci(BtStack& bt)
     assert(ag.m_codec == 1);
     const auto agreed_codecs = ag.m_codecs;
     const auto agreed_offer = ag.m_offeredCodec;
-    for (const char* invalid : {"", "1,", "1,junk", "0", "1,,2"}) {
-        ag.onAt(std::string("AT+BAC=") + invalid);
-        assert(ag.m_codec == 1 && ag.m_offeredCodec == agreed_offer);
-        assert(ag.m_codecs == agreed_codecs && ag.m_wideAvailable);
-        assert(std::string(lastSend.begin(), lastSend.end()).find("ERROR") != std::string::npos);
+    (void)agreed_codecs; (void)agreed_offer;
+    // Unusual lists are accepted (never ERROR): CVSD always, mSBC only when listed.
+    for (const char* odd : {"", "1,", "1,junk", "0", "1,,2", "1, 2", " 2 ", "99999,2"}) {
+        ag.onAt(std::string("AT+BAC=") + odd);
+        assert(std::string(lastSend.begin(), lastSend.end()).find("ERROR") == std::string::npos);
+        assert(ag.m_codec == 0 && ag.m_offeredCodec == 0);
+        const std::string list = odd;
+        assert(ag.m_wideAvailable == (list.find('2') != std::string::npos && list != "1,junk"));
     }
     ag.onAt("AT+BAC=1");
     assert(ag.m_codec == 0 && ag.m_offeredCodec == 0);
