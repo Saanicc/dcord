@@ -91,6 +91,24 @@ int main(){
     for(int i=0;i<used;i++)for(float v:{widgets[i].r.x,widgets[i].r.y,widgets[i].r.w,widgets[i].r.h}){
         assert(std::isfinite(v)&&v*2==std::floor(v*2));
     }
-    dump("build/lab-app-test-out","editor");
+    assert(dump("build/lab-app-test-out","editor"));
+    // R9-27: preview dump propagates open and path-truncation failures.
+    assert(!dump("/nonexistent/preview/dir/that/cannot/exist","editor"));
+    {char long_name[320];std::memset(long_name,'a',sizeof long_name-1);long_name[sizeof long_name-1]=0;
+     assert(!dump("build/lab-app-test-out",long_name));}
+    // R9-20: reset() queues the prior raster PNG for background deletion without reusing its version.
+    {
+        char prior_png[160];std::snprintf(prior_png,sizeof prior_png,"%s",image_path);
+        assert(prior_png[0]&&access(prior_png,F_OK)==0);
+        const auto prev_ver=version;
+        reset();
+        assert(!image_path[0]);
+        assert(pump_io());
+        assert(access(prior_png,F_OK)!=0);
+        used=0;assert(build(b));
+        assert(pump_io());on_tick(lab_host_ms,b);
+        assert(version>prev_ver&&image_path[0]&&std::strcmp(image_path,prior_png)!=0&&access(image_path,F_OK)==0);
+        reset();while(pump_io()){}
+    }
     std::puts("lab app: controller, debounce, capture, timer, save/load, version retirement and feed isolation checks passed");
 }

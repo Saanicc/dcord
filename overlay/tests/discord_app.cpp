@@ -81,6 +81,7 @@ bool ends(const char* s,const char* tail){
 
 int main(){
     using namespace oui::app;
+    using oui::app::open; // disambiguate from POSIX ::open brought in by <fcntl.h>
     // A missing appended field keeps unity; future appended fields are ignored.
     State parsed;
     assert(parse("3|c|o|1||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|",parsed));
@@ -180,7 +181,7 @@ int main(){
         FILE* f=std::fopen(path,"wb");assert(f);std::fputs("sentinel",f);assert(std::fclose(f)==0);};
     reset();
     assert(build(b));
-    assert(used==209&&used<=224);
+    assert(used==210&&used<=224);
     for(int i=0;i<used;i++)assert(!widgets[i].visible); // nothing before the core says anything
 
     // In a call, only talkers appear: no call title, self row, header or hints.
@@ -717,11 +718,13 @@ int main(){
      assert(scroll==9&&!std::strcmp(w(mrow[3].text)->text,"message 11")&&!std::strcmp(w(mrow[2].text)->text,"message 10"));
      padx(0x2);assert(scroll==10);
      chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t110\n",(many+men2).c_str());assert(scroll==10);} // the same focus does not pull it back
-    // Open chat with the Chat tab not answering: after a few seconds it shows what the core has.
+    // A slow Open chat must never enable compose against the previous channel.
     step(40);padx(0x400);step(40);padx(0x400);assert(page==2);padx(0x80);assert(pend_chan[0]&&page==1);
     chat_feed("H\tc\t556\t#other\tSomewhere\t\t0\t\n",men2.c_str()); // the core still has another chat
     assert(!std::strcmp(w(empty_text)->text,"Loading\xe2\x80\xa6")&&!std::strcmp(w(head_title)->text,"#raid-night"));
-    step(60*4+1);assert(!pend_chan[0]&&!std::strcmp(w(empty_text)->text,"No messages yet")&&!std::strcmp(w(head_title)->text,"#other"));
+    step(60*4+1);assert(pend_chan[0]&&loading()&&!w(in_field)->visible);
+    padx(0x20);assert(!kb); // timeout cannot send to #other
+    padx(0x10);assert(!pend_chan[0]&&!std::strcmp(sent,"chat back"));
     // An oversized command is not sent (cmd.bin holds 47 bytes).
     padx(0x400);step(40);padx(0x400);
     chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t\n","N\t12345678901234567890123\t12345678901234567890123\tX\t\tA\t1m\tt\n");
@@ -1094,6 +1097,136 @@ int main(){
         fail_send=false;
         on_tick(frame_now+30,b);
         assert(!audio_pick.active&&!std::strcmp(sent,"set microphone 4"));
+    }
+
+    // ---- Wave 4 regressions: R9-13, R9-16 ----
+    // R9-13: beat-only early return still expires pending settings after kPendingFrames.
+    {
+        reset();used=0;assert(build(b));
+        on_tick(100,b);
+        on_text("3|c1|o|0||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|0~~|",b);
+        on_gesture(oui::Gesture::Chord,b);
+        on_pad(kOptionsButton,0,0,b); // Voice tab, row 0 = mic_gain (5)
+        on_pad(kRight,0,0,b);assert(st.set[1]==6&&pending[1].until==100+kPendingFrames);
+        // Before expiry, beat-only line keeps optimistic value 6.
+        on_tick(150,b);
+        on_text("3|c2|o|0||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|0~~|",b);
+        assert(st.set[1]==6);
+        // After expiry, beat-only line reconciles back to core value 5.
+        on_tick(100+kPendingFrames,b);
+        on_text("3|c3|o|0||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|0~~|",b);
+        assert(st.set[1]==5&&pending[1].until==0);
+    }
+    // R9-13: "seen" is not sent while Settings covers Mentions, and sends once Settings closes.
+    {
+        reset();used=0;assert(build(b));
+        on_tick(100,b);
+        on_text("3|c|o|0||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1|0~~|",b);
+        on_gesture(oui::Gesture::Chord,b);
+        on_pad(kL1,0,0,b);assert(page==2); // Mentions tab
+        on_pad(kOptionsButton,0,0,b);assert(settings&&page==2);
+        sent[0]=0;
+        on_chat("H\tc\t555\t#raid-night\tNight Shift\t\t2\t\n"
+                "N\t901\t555\tNight Shift \xc2\xb7 #raid-night\t\tKenji\t1m\thi\n",b);
+        assert(sent[0]==0&&chat.unseen==2);
+        // Closing Settings back to Mentions marks mentions seen.
+        on_pad(kCircle,0,0,b);
+        assert(!settings&&page==2&&!std::strcmp(sent,"seen")&&chat.unseen==0);
+    }
+    // R9-13 (no-follow raster) & R9-16 (transient failure retries with bounded backoff).
+    {
+        char sym_dir[160],real_dir[160],victim[180];
+        std::snprintf(real_dir,sizeof real_dir,"%s/real_pill",temp_dir);
+        std::snprintf(sym_dir,sizeof sym_dir,"%s/sym_pill",temp_dir);
+        std::snprintf(victim,sizeof victim,"%s/victim.txt",temp_dir);
+        assert(mkdir(real_dir,0700)==0);
+        assert(symlink(real_dir,sym_dir)==0);
+        touch("victim.txt");
+        // Symlinked cache directory must be rejected.
+        std::snprintf(pill_test_dir,sizeof pill_test_dir,"%s",sym_dir);
+        reset();used=0;assert(build(b));
+        on_tick(100,b);
+        on_text("3|c|o|0|12:34|5|Call|||0.5.5.0.0.3.1.1.1.0.0.1.1|0~~|",b);
+        assert(pump_io());on_tick(101,b);
+        on_tick(102,b);on_tick(103,b); // finish 3-frame font-probe measurement
+        while(pump_io())poll_live_io(b);
+        assert(!live_background_ready&&!w(live_background)->visible&&live_probe_wait==0);
+        assert(unlink(sym_dir)==0);
+        // Symlinked temp file inside real directory must be rejected without clobbering victim.
+        std::snprintf(pill_test_dir,sizeof pill_test_dir,"%s",real_dir);
+        const auto layout=pill::layout(1,0,0,live_time_w,live_count_w);
+        char temp_sym[256];
+        std::snprintf(temp_sym,sizeof temp_sym,"%s/%016llx_%d_%d.png.tmp",
+            real_dir,(unsigned long long)OVERLAY_BUILD,layout.corner,int(layout.background.w*2));
+        assert(symlink(victim,temp_sym)==0);
+        // R9-16: same layout key retries after bounded backoff once obstacle is removed.
+        const std::uint64_t retry1=live_retry_at;
+        assert(retry1==103+kLiveRetryMin);
+        on_tick(retry1-1,b);
+        assert(!pump_io()); // still inside backoff window
+        on_tick(retry1,b);
+        assert(pump_io()); // retry attempted, hits temp symlink and fails cleanly
+        on_tick(retry1+1,b);
+        assert(!live_background_ready);
+        // Verify victim file untouched.
+        FILE* vf=std::fopen(victim,"rb");assert(vf);
+        char vbuf[16]{};assert(std::fread(vbuf,1,sizeof vbuf-1,vf)==8&&!std::strcmp(vbuf,"sentinel"));
+        std::fclose(vf);
+        assert(unlink(temp_sym)==0);
+        // Second failure doubled backoff to 2*kLiveRetryMin; FIFO at temp must fail without blocking.
+        const std::uint64_t retry2=live_retry_at;
+        assert(retry2==retry1+1+kLiveRetryMin*2);
+        assert(mkfifo(temp_sym,0600)==0);
+        on_tick(retry2-1,b);
+        assert(!pump_io());
+        on_tick(retry2,b);
+        assert(pump_io()); // hits FIFO at temp and rejects without blocking
+        on_tick(retry2+1,b);
+        assert(!live_background_ready);
+        assert(unlink(temp_sym)==0);
+        // Stale regular temp file is removed before exclusive fopen("wbx") creation.
+        FILE* stale=std::fopen(temp_sym,"wb");assert(stale);
+        assert(std::fwrite("stale",1,5,stale)==5&&std::fclose(stale)==0);
+        const std::uint64_t retry3=live_retry_at;
+        assert(retry3==retry2+1+kLiveRetryMin*4);
+        on_tick(retry3-1,b);
+        assert(!pump_io());
+        on_tick(retry3,b);
+        assert(pump_io());
+        on_tick(retry3+1,b);
+        assert(live_background_ready&&w(live_background)->visible&&live_image_path[0]);
+        struct stat st_tmp{};
+        assert(stat(temp_sym,&st_tmp)!=0);
+        assert(unlink(live_image_path)==0&&rmdir(real_dir)==0);
+    }
+
+    // Compose destination stays visible with text and stays bound across feed/call changes.
+    {
+        reset();used=0;assert(build(b));
+        on_text(kCall,b);on_gesture(oui::Gesture::Chord,b);page=1;
+        on_chat("H\tc\t111\t#general\tGuild\t\t0\t\t1\n",b);
+        oui::app::open_kb(chat.chan,chat.title,b);render(b);
+        assert(!w(kb_destination)->visible); // empty: the placeholder names the destination
+        kb_type("hello");render(b);
+        assert(w(kb_destination)->visible && !std::strcmp(w(kb_destination)->text,"To #general"));
+        assert(!std::strcmp(w(kb_input)->text,"hello"));
+        on_text("3|-|o|1||0||||0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|",b);
+        assert(kb&&!std::strcmp(w(kb_destination)->text,"To #general"));
+        on_chat("H\tc\t222\tGeneral (voice)\tGuild\t\t0\t\t2\n",b);
+        assert(!std::strcmp(w(kb_destination)->text,"To #general"));
+        sent_texts=0;kb_send(b);
+        assert(sent_texts==1&&!std::strcmp(sent_channel,"111"));
+        oui::app::open_kb(chat.chan,chat.title,b);kb_type("voice chat");render(b);
+        assert(!std::strcmp(w(kb_destination)->text,"To General (voice)"));
+        kb_send(b);assert(sent_texts==2&&!std::strcmp(sent_channel,"222"));
+        on_chat("H\tc\t222\tGeneral (voice)\tGuild\t\t0\t\t3\tSend failed: HTTP 403 (channel 111)\n",b);
+        assert(shows("Send failed: HTTP 403 (channel 111)"));
+        oui::app::open_kb(chat.chan,chat.title,b);kb_type("retry");render(b);
+        assert(shows("Send failed: HTTP 403 (channel 111)"));
+        assert(shows("To General (voice)"));
+        // Legacy headers still parse; the appended error does not stick to a later empty field.
+        on_chat("H\tc\t222\tGeneral\tGuild\t\t0\t\n",b);
+        assert(!chat.send_error[0]);
     }
 
     // Bounded removal of this test's own flat temporary cache .

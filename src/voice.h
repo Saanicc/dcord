@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Discord voice connection: join/leave a server voice channel or a DM call, and stay
 // present (muted by default). The state machine behind /api/voice (docs/voice-api.md).
 #pragma once

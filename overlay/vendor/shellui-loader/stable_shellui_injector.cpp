@@ -189,15 +189,19 @@ StableInjectionResult inject_shellui_stable(
             if (code_size == 0)
                 break;
 
-            remote_stager = pt_mmap(
+            pt_call_result stager_res{0, -1};
+            const int stager_rc = pt_mmap_ex(
                 shellui_pid,
                 0,
                 code_size,
                 PROT_READ | PROT_WRITE,
                 MAP_ANONYMOUS | MAP_PRIVATE,
                 -1,
-                0);
-            if (remote_stager <= 0)
+                0,
+                &stager_res);
+            if (stager_res.completed && stager_res.value > 0)
+                remote_stager = static_cast<intptr_t>(stager_res.value);
+            if (stager_rc != 0 || remote_stager <= 0)
                 break;
 
             if (kernel_mprotect(
@@ -228,15 +232,19 @@ StableInjectionResult inject_shellui_stable(
             functions.attr_destroy = reinterpret_cast<decltype(functions.attr_destroy)>(resolve_remote(shellui_pid,"pthread_attr_destroy"));
             if(!functions.attr_init || !functions.attr_setstacksize || !functions.attr_destroy) break;
 
-            remote_functions = pt_mmap(
+            pt_call_result func_res{0, -1};
+            const int func_rc = pt_mmap_ex(
                 shellui_pid,
                 0,
                 sizeof(functions),
                 PROT_READ | PROT_WRITE,
                 MAP_ANONYMOUS | MAP_PRIVATE,
                 -1,
-                0);
-            if (remote_functions <= 0)
+                0,
+                &func_res);
+            if (func_res.completed && func_res.value > 0)
+                remote_functions = static_cast<intptr_t>(func_res.value);
+            if (func_rc != 0 || remote_functions <= 0)
                 break;
 
             if (pt_copyin(

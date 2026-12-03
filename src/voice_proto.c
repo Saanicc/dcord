@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include "voice_proto.h"
 
 #include <string.h>
@@ -104,12 +105,18 @@ int rtcp_parse(const uint8_t *p, size_t len, uint32_t ssrc, rtcp_stats *st)
 int rtcp_parse_nacks(const uint8_t *p, size_t len, uint32_t ssrc, rtcp_stats *st,
                      uint16_t *nacks, size_t cap, size_t *n_nacks)
 {
+    rtcp_stats next = *st;
+    rtcp_stats *result = st;
+    st = &next;
+    uint16_t pending_nacks[RTCP_NACK_MAX];
+    uint16_t *output = nacks;
     size_t used = 0;
     *n_nacks = 0;
     if (!nacks)
         cap = 0;
     if (cap > RTCP_NACK_MAX)
         cap = RTCP_NACK_MAX;
+    nacks = pending_nacks;
     while (len >= 4) {
         if ((p[0] >> 6) != 2)
             return -1;
@@ -125,7 +132,9 @@ int rtcp_parse_nacks(const uint8_t *p, size_t len, uint32_t ssrc, rtcp_stats *st
         }
         if (pt == 205 && count == 1 && (end < 12 || (end - 12) % 4))
             return -1;
-        if ((pt == 200 || pt == 201) && end >= 8) { // SR: 20 bytes of sender info before the blocks
+        if ((pt == 200 || pt == 201) && end < (pt == 200 ? 28u : 8u) + 24u * count)
+            return -1;
+        if (pt == 200 || pt == 201) { // SR: 20 bytes of sender info before the blocks
             size_t at = pt == 200 ? 28 : 8;
             for (unsigned i = 0; i < count && at + 24 <= end; i++, at += 24) {
                 const uint8_t *b = p + at;
@@ -160,10 +169,16 @@ int rtcp_parse_nacks(const uint8_t *p, size_t len, uint32_t ssrc, rtcp_stats *st
             else if (count == 4)
                 for (size_t at = 12; at + 8 <= end; at += 8)
                     st->fir += be32(p + at) == ssrc;
-            else if (count == 15 && end >= 20 && !memcmp(p + 12, "REMB", 4)) {
+            else if (count == 15 && end >= 16 && !memcmp(p + 12, "REMB", 4)) {
+                if (end < 20) return -1;
                 const uint8_t *r = p + 16; // number of SSRCs, then 6-bit exponent, 18-bit mantissa
-                uint64_t bps = (uint64_t)(((uint32_t)(r[1] & 3) << 16) | (uint32_t)r[2] << 8 | r[3]) << (r[1] >> 2);
-                st->remb_bps = bps > 0xffffffffu ? 0xffffffffu : (uint32_t)bps;
+                if (end < 20u + 4u * r[0]) return -1;
+                uint32_t mantissa = ((uint32_t)(r[1] & 3) << 16) | (uint32_t)r[2] << 8 | r[3];
+                unsigned exponent = r[1] >> 2;
+                uint32_t bps = !mantissa ? 0 : exponent >= 32 || mantissa > (UINT32_MAX >> exponent)
+                                                ? UINT32_MAX : mantissa << exponent;
+                for (unsigned i = 0; i < r[0]; ++i)
+                    if (be32(p + 20 + 4 * i) == ssrc) st->remb_bps = bps;
             }
         }
         p += n;
@@ -171,6 +186,8 @@ int rtcp_parse_nacks(const uint8_t *p, size_t len, uint32_t ssrc, rtcp_stats *st
     }
     if (len)
         return -1;
+    *result = next;
+    if (used) memcpy(output, pending_nacks, used * sizeof *output);
     *n_nacks = used;
     return 0;
 }

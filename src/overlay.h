@@ -79,6 +79,7 @@ typedef struct {
 typedef struct {
     char kind; // c a channel, d a DM, - none
     char chan[24], title[72], sub[72], icon[64], focus[24];
+    char send_error[96]; // appended chat feed header field; latest core send failure
     int unseen;
     int rev; // Open chat commands so far: the feed changes with each, so the overlay hears of a repeat
     overlay_msg msgs[OVERLAY_MSGS];

@@ -72,20 +72,28 @@ def render(txt):
             col = tuple(int(round(v * 255)) for v in map(float, ink.split(",")))
             if col[3] == 0:  # inkless labels only measure text (the console draws nothing)
                 continue
-            d = ImageDraw.Draw(screen)
             lines = text.split("\n")
             line_height = size * 1.1
             block_height = line_height * len(lines)
             top = box[1] + (box[3] - block_height) / 2 if valign == 2 else box[1] if valign == 0 else box[1] + box[3] - block_height
-            for index, line in enumerate(lines):
-                tw = d.textlength(line, font=font)
-                while tw > box[2] and len(line) > 1:  # PUI ends long text in an ellipsis
-                    line = line[:-2] + "…"
+            pad = max(32, int(size) * 2)
+            x0 = max(0, box[0] - pad)
+            y0 = max(0, int(min(box[1], top)) - pad)
+            x1 = min(screen.width, box[0] + box[2] + pad)
+            y1 = min(screen.height, int(max(box[1] + box[3], top + block_height)) + pad)
+            if x1 > x0 and y1 > y0:
+                layer = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
+                d = ImageDraw.Draw(layer)
+                for index, line in enumerate(lines):
                     tw = d.textlength(line, font=font)
-                tx = box[0] if align == 0 else box[0] + (box[2] - tw) / 2 if align == 1 else box[0] + box[2] - tw
-                d.text((tx, top + index * line_height + size / 2), line, font=font, fill=col, anchor="lm")
-            if os.environ.get("OVERLAY_PREVIEW_BOXES"):
-                d.rectangle(box[:2] + (box[0] + box[2], box[1] + box[3]), outline=(255, 0, 255, 60))
+                    while tw > box[2] and len(line) > 1:  # PUI ends long text in an ellipsis
+                        line = line[:-2] + "…"
+                        tw = d.textlength(line, font=font)
+                    tx = box[0] if align == 0 else box[0] + (box[2] - tw) / 2 if align == 1 else box[0] + box[2] - tw
+                    d.text((tx - x0, top - y0 + index * line_height + size / 2), line, font=font, fill=col, anchor="lm")
+                if os.environ.get("OVERLAY_PREVIEW_BOXES"):
+                    d.rectangle((box[0] - x0, box[1] - y0, box[0] + box[2] - x0, box[1] + box[3] - y0), outline=(255, 0, 255, 60))
+                screen.alpha_composite(layer, (x0, y0))
     out = txt[:-4] + ".png"
     screen.resize((1920, 1080), Image.LANCZOS).convert("RGB").save(out)
     return out
