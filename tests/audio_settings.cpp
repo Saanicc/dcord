@@ -274,6 +274,11 @@ int main()
         cross();
         assert(requests.empty() && has_cue(hui::audio::Cue::modal_close));
 
+        // Confirming the displayed clamp repairs the stored bitrate.
+        cross();
+        cross();
+        assert(requests.size() == 1 && requests[0].content == "golive_bitrate" && requests[0].value == 9);
+
         // R10-1 + R10-14: draw_bt and update_bt track Bluetooth focus by address;
         // shrinking/reordering must never OOB or silently retarget Confirm/Forget.
         {
@@ -386,6 +391,12 @@ int main()
             cross(); // busy while accepted connect is pending
             assert(requests.empty() && has_cue(hui::audio::Cue::error));
 
+            // Idle polls may beat the queued connect command; keep accepted indication.
+            snapshot.voice_seq = 6;
+            snapshot.bt.message = "ready";
+            step();
+            assert(screens::SettingsTestAccess::bt_connecting_addr(screen) == "aa:bb:cc:dd:ee:02");
+
             // Fresh post-accept /api/voice poll reports connecting: indicator stays.
             snapshot.voice_seq = 6;
             snapshot.bt.state = "connecting";
@@ -398,13 +409,21 @@ int main()
             step();
             assert(screens::SettingsTestAccess::bt_connecting_addr(screen).empty());
 
-            // Accepted Connect followed immediately by post-accept idle poll: clears immediately too.
+            // Explicit failure clears accepted connect even before connecting is observed.
             snapshot.bt_connect = {3, "aa:bb:cc:dd:ee:02", true, snapshot.voice_seq};
             step();
             assert(screens::SettingsTestAccess::bt_connecting_addr(screen) == "aa:bb:cc:dd:ee:02");
             snapshot.voice_seq = 8;
             snapshot.bt.state = "idle";
+            snapshot.bt.message = "Could not connect. Is the headset on and close by?";
             step();
+            assert(screens::SettingsTestAccess::bt_connecting_addr(screen).empty());
+
+            snapshot.bt.message = "ready";
+            snapshot.bt_connect = {4, "aa:bb:cc:dd:ee:02", true, snapshot.voice_seq};
+            step();
+            assert(!screens::SettingsTestAccess::bt_connecting_addr(screen).empty());
+            assert(screen.update(snapshot, hui::InputFrame{}, 20.0f, feedback, requests, settings, changed));
             assert(screens::SettingsTestAccess::bt_connecting_addr(screen).empty());
 
             // R10-7: Settings USB picker tracks focus by (vid, pid); removing focused device

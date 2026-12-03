@@ -4,16 +4,52 @@
 // via account generation, and makes the inbox mentions fetch restartable for the next user.
 #include <stdio.h>
 static FILE *shutdown_test_fopen(const char *path, const char *mode);
+static size_t token_test_fwrite(const void *ptr, size_t size, size_t n, FILE *f);
+static int token_test_fclose(FILE *f);
+static int token_test_rename(const char *from, const char *to);
 #define fopen shutdown_test_fopen
+#define fwrite token_test_fwrite
+#define fclose token_test_fclose
+#define rename token_test_rename
 #define OVERLAY_ACCOUNT_TEST
 #include "../src/overlay.c"
 #undef fopen
+#undef fwrite
+#undef fclose
+#undef rename
 
 #include <assert.h>
 #include <stdarg.h>
 
 // Stall inside the production write, not on the shutdown signalling mutex.
 static _Atomic int stall_write, write_entered, allow_write, shutdown_done;
+static int token_write_fault, token_close_fault, token_rename_fault;
+static char token_visible_path[320];
+static size_t token_test_fwrite(const void *ptr, size_t size, size_t n, FILE *f)
+{
+    if (token_visible_path[0]) {
+        unsigned char old[8];
+        FILE *visible = fopen(token_visible_path, "rb");
+        assert(visible && fread(old, 1, sizeof old, visible) == sizeof old);
+        assert(fclose(visible) == 0 && !memcmp(old, "OLDTOKEN", 8));
+    }
+    if (token_write_fault)
+        return fwrite(ptr, size, n ? n - 1 : 0, f);
+    return fwrite(ptr, size, n, f);
+}
+static int token_test_fclose(FILE *f)
+{
+    const int rc = fclose(f);
+    return token_close_fault ? EOF : rc;
+}
+static int token_test_rename(const char *from, const char *to)
+{
+    if (token_rename_fault) {
+        errno = EIO;
+        return -1;
+    }
+    return rename(from, to);
+}
 static FILE *shutdown_test_fopen(const char *path, const char *mode)
 {
     if (stall_write && strstr(path, "/text.tmp")) {
@@ -30,8 +66,7 @@ static void *stalled_writer(void *arg)
 }
 static void *stop_during_write(void *arg)
 {
-    (void)arg;
-    overlay_shutdown();
+    overlay_stop_workers(arg);
     shutdown_done = 1;
     return NULL;
 }
@@ -148,6 +183,16 @@ static void run_fetch(const char *chan, const char *around, uint64_t gen)
     snprintf(job->chan, sizeof job->chan, "%s", chan);
     snprintf(job->around, sizeof job->around, "%s", around);
     job->gen = gen;
+    pthread_mutex_lock(&chat_mu);
+    if (gen == account_gen) {
+        job->seq = ++fetch_seq;
+        fetch_busy = 1;
+        snprintf(fetch_chan, sizeof fetch_chan, "%s", chan);
+        snprintf(fetch_around, sizeof fetch_around, "%s", around);
+        fetch_nlive = 0;
+        fetch_changes_clear();
+    }
+    pthread_mutex_unlock(&chat_mu);
     fetch_thread(job);
 }
 
@@ -157,6 +202,32 @@ static void inject_live_msg_during_fetch(void)
     assert(ev);
     on_message("MESSAGE_CREATE", ev, 0);
     cJSON_Delete(ev);
+}
+
+static void inject_snapshot_changes(void)
+{
+    static const char *const events[] = {
+        "{\"id\":\"501\",\"channel_id\":\"910\"}",
+        "{\"id\":\"502\",\"channel_id\":\"910\",\"content\":\"edited once\"}",
+        "{\"id\":\"502\",\"channel_id\":\"910\",\"content\":\"edited twice\"}",
+        "{\"id\":\"503\",\"channel_id\":\"910\",\"content\":\"deleted live\"}",
+        "{\"id\":\"503\",\"channel_id\":\"910\"}"
+    };
+    for (size_t i = 0; i < sizeof events / sizeof *events; i++) {
+        cJSON *event = cJSON_Parse(events[i]);
+        assert(event);
+        on_message(i == 0 || i == 4 ? "MESSAGE_DELETE" : i == 3 ? "MESSAGE_CREATE" : "MESSAGE_UPDATE", event, 0);
+        cJSON_Delete(event);
+    }
+    // More deletions than the visible message limit must not evict earlier tombstones.
+    for (int i = 0; i < OVERLAY_MSGS + 1; i++) {
+        char json[96];
+        snprintf(json, sizeof json, "{\"id\":\"%d\",\"channel_id\":\"910\"}", 1000 + i);
+        cJSON *event = cJSON_Parse(json);
+        assert(event);
+        on_message("MESSAGE_DELETE", event, 0);
+        cJSON_Delete(event);
+    }
 }
 
 static void switch_channel_during_fetch(void)
@@ -210,16 +281,22 @@ static void block_first_post(void)
 }
 
 static int lc_launch_calls, lc_stop_calls, lc_reload_calls, lc_notify_calls;
-static int lc_up_state, lc_outdated_state;
+static int lc_up_state, lc_outdated_state, lc_reload_return, lc_reload_outcome;
 static void lc_reset_fakes(int up)
 {
     lc_launch_calls = lc_stop_calls = lc_reload_calls = lc_notify_calls = 0;
     lc_up_state = up;
-    lc_outdated_state = 0;
+    lc_outdated_state = lc_reload_return = lc_reload_outcome = 0;
 }
 static int lc_fake_launch(void) { lc_launch_calls++; return 1; }
 static void lc_fake_stop(void) { lc_stop_calls++; }
-static int lc_fake_reload(void) { lc_reload_calls++; return 0; }
+static int lc_fake_reload(void) { lc_reload_calls++; return lc_reload_return; }
+static int lc_fake_reload_result(void)
+{
+    const int result = lc_reload_outcome;
+    lc_reload_outcome = 0;
+    return result;
+}
 static int lc_fake_running(void) { return lc_up_state; }
 static int lc_fake_outdated(void) { return lc_outdated_state; }
 static void lc_fake_notify(const char *title, const char *body)
@@ -231,6 +308,7 @@ static const overlay_lifecycle_ops lc_ops = {
     .launch = lc_fake_launch,
     .stop_service = lc_fake_stop,
     .reload = lc_fake_reload,
+    .reload_result = lc_fake_reload_result,
     .running = lc_fake_running,
     .outdated = lc_fake_outdated,
     .notify = lc_fake_notify,
@@ -416,6 +494,35 @@ int main(void)
         assert(chat_state.nmsg == 4 && strcmp(chat_state.msgs[3].id, "506") == 0);
     }
 
+    // R19-18/19: edits and deletes survive latest, already-loaded, and focused REST snapshots.
+    for (int mode = 0; mode < 3; mode++) {
+        overlay_account_reset();
+        snprintf(fake_token, sizeof fake_token, "tokChanges");
+        overlay_note_channel("910");
+        if (mode == 1) {
+            snprintf(chat_chan, sizeof chat_chan, "910");
+            overlay_msg old = {.id = "501", .text = "old"};
+            overlay_msg_add(&chat_state, &old);
+        } else if (mode == 2)
+            open_chat("910 502");
+        fake_http_status = 200;
+        fake_http_body = "[{\"id\":\"503\",\"channel_id\":\"910\",\"content\":\"stale deleted\"},"
+                         "{\"id\":\"502\",\"channel_id\":\"910\",\"content\":\"stale text\"},"
+                         "{\"id\":\"501\",\"channel_id\":\"910\",\"content\":\"deleted snapshot\"}]";
+        fake_http_hook = inject_snapshot_changes;
+        run_fetch("910", mode == 2 ? "502" : "", account_gen);
+        assert(chat_state.nmsg == 1 && !strcmp(chat_state.msgs[0].id, "502"));
+        assert(!strcmp(chat_state.msgs[0].text, "edited twice"));
+        assert(!fetch_changes && !fetch_changes_failed && !fetch_busy);
+    }
+
+    pthread_mutex_lock(&chat_mu);
+    fetch_change_record("501", NULL);
+    fetch_change_record("502", "old account edit");
+    pthread_mutex_unlock(&chat_mu);
+    overlay_account_reset();
+    assert(!fetch_changes && !fetch_changes_failed);
+
     // 7. R8-16: same-account channel/focus change while fetch is in flight discards stale response.
     {
         overlay_account_reset();
@@ -488,6 +595,11 @@ int main(void)
 
     // 10. R8-18: failed thread creation unwinds partial workers and does not register message sink.
     {
+        char dir[] = "/tmp/overlay-start-fault-XXXXXX";
+        assert(mkdtemp(dir));
+        snprintf(shutdown_test_dir, sizeof shutdown_test_dir, "%s", dir);
+        assert(write_line_live_to("", "unsafe") == -1);
+        assert(write_line_unlocked("", "unsafe") == -1);
         overlay_thread_create = fault_thread_create;
         for (int fail_at_call = 1; fail_at_call <= 4; fail_at_call++) {
             fail_create_on_call = fail_at_call;
@@ -497,7 +609,20 @@ int main(void)
             assert(overlay_start_workers(test_feed_worker, test_avatar_worker, test_mentions_worker) == -1);
             assert(fake_msg_sink == NULL && fake_sink_sets == 0);
             assert(!feed_started && !post_started && !avatar_started && !mentions_started);
+            pthread_mutex_lock(&feed_mu);
+            const int feed_done = fail_at_call <= 1 || feed_exited;
+            const int avatar_done = fail_at_call <= 3 || avatar_exited;
+            pthread_mutex_unlock(&feed_mu);
+            pthread_mutex_lock(&post_mu);
+            const int post_done = fail_at_call <= 2 || post_exited;
+            pthread_mutex_unlock(&post_mu);
+            assert(feed_done && avatar_done && post_done);
         }
+        char text[256];
+        snprintf(text, sizeof text, "%s/text.bin", shutdown_test_dir);
+        unlink(text);
+        assert(rmdir(shutdown_test_dir) == 0);
+        shutdown_test_dir[0] = 0;
         overlay_thread_create = pthread_create;
         fail_create_on_call = 0;
     }
@@ -522,9 +647,21 @@ int main(void)
         const int posts_before = fake_http_calls;
         assert(outgoing_enqueue(outgoing_new("800", "first")) == 0);
         pthread_mutex_lock(&post_gate_mu);
-        while (!post_gate_entered)
-            pthread_cond_wait(&post_gate_cv, &post_gate_mu);
+        struct timespec checkpoint_deadline;
+        clock_gettime(CLOCK_REALTIME, &checkpoint_deadline);
+        checkpoint_deadline.tv_sec += 2;
+        int checkpoint_rc = 0;
+        while (!post_gate_entered && checkpoint_rc == 0)
+            checkpoint_rc = pthread_cond_timedwait(&post_gate_cv, &post_gate_mu, &checkpoint_deadline);
+        const int checkpoint_entered = post_gate_entered;
+        if (!checkpoint_entered) {
+            post_gate_blocked = 0;
+            pthread_cond_broadcast(&post_gate_cv);
+        }
         pthread_mutex_unlock(&post_gate_mu);
+        if (!checkpoint_entered)
+            overlay_stop_workers(shutdown_test_dir);
+        assert(checkpoint_entered);
         for (int i = 0; i < OVERLAY_POST_Q_CAP; i++)
             assert(outgoing_enqueue(outgoing_new("800", "queued")) == 0);
         // Queue is full: next message is cleanly dropped (returns -1) instead of spawning a thread.
@@ -573,16 +710,32 @@ int main(void)
         fake_msg_sink = on_message;
         pthread_t writer, stopper;
         assert(!pthread_create(&writer, NULL, stalled_writer, dir));
-        while (!write_entered)
+        const uint64_t entry_deadline = mono_ms() + 2000;
+        while (!write_entered && mono_ms() < entry_deadline)
             usleep(1000);
+        const int entered = write_entered;
+        if (!entered) {
+            allow_write = 1;
+            pthread_join(writer, NULL);
+            assert(entered);
+        }
         const uint64_t began = mono_ms();
-        assert(!pthread_create(&stopper, NULL, stop_during_write, NULL));
+        assert(!pthread_create(&stopper, NULL, stop_during_write, dir));
         while (!shutdown_done && mono_ms() - began < 2600)
             usleep(1000);
         const int bounded = shutdown_done;
         // Always unblock and join before asserting, including against the unfixed code.
         allow_write = 1;
         assert(!pthread_join(writer, NULL) && !pthread_join(stopper, NULL));
+        const uint64_t idle_deadline = mono_ms() + 2000;
+        int pending;
+        do {
+            pthread_mutex_lock(&feed_mu);
+            pending = idle_pending;
+            pthread_mutex_unlock(&feed_mu);
+            if (pending) usleep(1000);
+        } while (pending && mono_ms() < idle_deadline);
+        assert(!pending);
         stall_write = 0;
         assert(bounded && feed_quitting);
         assert(fake_msg_sink == on_message);
@@ -592,6 +745,51 @@ int main(void)
         char text[256];
         assert(snprintf(text, sizeof text, "%s/text.bin", dir) < (int)sizeof text);
         unlink(text);rmdir(dir);
+    }
+
+    // R19-20: even the final IDLE write may stall; its copied path outlives shutdown.
+    {
+        char dir[] = "/tmp/overlay-idle-stall-XXXXXX";
+        assert(mkdtemp(dir));
+        char text_path[256];
+        snprintf(text_path, sizeof text_path, "%s/text.bin", dir);
+        feed_quitting = 0;
+        stall_write = 1; write_entered = allow_write = shutdown_done = 0;
+        pthread_t stopper;
+        const uint64_t began = mono_ms();
+        assert(!pthread_create(&stopper, NULL, stop_during_write, dir));
+        while (!write_entered && mono_ms() - began < 2000)
+            usleep(1000);
+        const int entered = write_entered;
+        while (!shutdown_done && mono_ms() - began < 2600)
+            usleep(1000);
+        const int bounded = shutdown_done;
+        pthread_mutex_lock(&feed_mu);
+        const int was_pending = idle_pending;
+        pthread_mutex_unlock(&feed_mu);
+        const int restart_rejected = was_pending &&
+            overlay_start_workers(test_feed_worker, test_avatar_worker, test_mentions_worker) == -1;
+        if (bounded)
+            memset(dir, 'X', strlen(dir));
+        allow_write = 1;
+        assert(!pthread_join(stopper, NULL));
+        const uint64_t deadline = mono_ms() + 2000;
+        int pending;
+        do {
+            pthread_mutex_lock(&feed_mu);
+            pending = idle_pending;
+            pthread_mutex_unlock(&feed_mu);
+            if (pending) usleep(1000);
+        } while (pending && mono_ms() < deadline);
+        stall_write = 0;
+        assert(entered && bounded && was_pending && restart_rejected && !pending);
+        FILE *f = fopen(text_path, "rb");
+        char content[64] = "";
+        assert(f && fread(content, 1, sizeof content - 1, f) == strlen(IDLE_LINE));
+        assert(!fclose(f) && !strcmp(content, IDLE_LINE));
+        assert(!unlink(text_path));
+        *strrchr(text_path, '/') = 0;
+        assert(!rmdir(text_path));
     }
 
     // 12. R14-11: toggle-off keeps stop_service(); toggle-on after a stop in the same ShellUI
@@ -691,6 +889,112 @@ int main(void)
         overlay_lifecycle_step(&lc, 10000, gen_c2, 1, 0, lc_up_state, 0, &lc_ops);
         assert(lc_reload_calls == 0);
         assert(lc_launch_calls == 1 && lc.launched && !lc.reload_at && !lc.reload_toggle_gen);
+    }
+
+    // R17-7/R19-21: reload admission never counts as startup; failure restores paced eligibility.
+    {
+        const uint64_t gen = account_gen;
+        lc_reset_fakes(0);
+        overlay_lifecycle lc = {.started = 1000};
+        overlay_lifecycle_step(&lc, 1000, gen, 1, 0, 0, 1, &lc_ops);
+        overlay_lifecycle_step(&lc, 7000, gen, 1, 0, 0, 1, &lc_ops);
+        assert(!lc.launched && !lc_launch_calls);
+        lc_reload_outcome = -1;
+        overlay_lifecycle_step(&lc, 8000, gen, 1, 0, 0, 0, &lc_ops);
+        overlay_lifecycle_step(&lc, 17999, gen, 1, 0, 0, 0, &lc_ops);
+        assert(!lc_launch_calls && !lc.launched && !lc.auto_reloaded);
+        overlay_lifecycle_step(&lc, 18000, gen, 1, 0, 0, 0, &lc_ops);
+        assert(lc_launch_calls == 1 && lc.launched);
+
+        // Both failed admission and asynchronous failure retry the toggle reload after pacing.
+        for (int async = 0; async < 2; async++) {
+            lc_reset_fakes(0);
+            lc = (overlay_lifecycle){.started = 1000, .stopped_gen = gen};
+            overlay_lifecycle_step(&lc, 2000, gen, 1, 0, 0, 0, &lc_ops);
+            lc_reload_return = async ? 0 : -1;
+            overlay_lifecycle_step(&lc, 7000, gen, 1, 0, 0, 0, &lc_ops);
+            if (async) {
+                overlay_lifecycle_step(&lc, 8000, gen, 1, 0, 0, 1, &lc_ops);
+                lc_reload_outcome = -1;
+                overlay_lifecycle_step(&lc, 9000, gen, 1, 0, 0, 0, &lc_ops);
+            } else {
+                // Thread-create failure is returned immediately and reported again as an outcome.
+                lc_reload_outcome = -1;
+                overlay_lifecycle_step(&lc, 8000, gen, 1, 0, 0, 0, &lc_ops);
+            }
+            const uint64_t retry = lc.launch_retry_at;
+            assert(!lc.launched && !lc.auto_reloaded && lc.stopped_gen == gen);
+            overlay_lifecycle_step(&lc, retry - 1, gen, 1, 0, 0, 0, &lc_ops);
+            assert(lc_notify_calls == 1 && lc_reload_calls == 1 && !lc_launch_calls);
+            lc_reload_return = 0;
+            overlay_lifecycle_step(&lc, retry, gen, 1, 0, 0, 0, &lc_ops);
+            overlay_lifecycle_step(&lc, retry + 5000, gen, 1, 0, 0, 0, &lc_ops);
+            assert(lc_notify_calls == 2 && lc_reload_calls == 2 && !lc_launch_calls);
+            lc_reload_outcome = 1;
+            overlay_lifecycle_step(&lc, retry + 6000, gen, 1, 0, 1, 0, &lc_ops);
+            assert(lc.launched && !lc.reload_toggle_gen);
+        }
+    }
+
+    // R8-13: avatar components cannot escape cache paths or alter CDN URL structure.
+    {
+        chat_person who = {.id = "123456789", .avatar = "a_0123abcd"};
+        char stem[64];
+        assert(avatar_key(&who, stem, sizeof stem) && !strcmp(stem, "123456789_a_0123abcd"));
+        who.avatar[0] = 0;
+        assert(avatar_key(&who, stem, sizeof stem) && !strncmp(stem, "123456789_e", 11));
+        static const char *const bad[] = {"../escape", "a/b", "a\\b", "a?b", "a#b", "a%b", "a.b", "a|b"};
+        for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+            snprintf(who.avatar, sizeof who.avatar, "%s", bad[i]);
+            assert(!avatar_key(&who, stem, sizeof stem) && !stem[0]);
+        }
+        who.avatar[0] = 0;
+        snprintf(who.id, sizeof who.id, "../123");
+        assert(!avatar_key(&who, stem, sizeof stem) && !stem[0]);
+        who.id[0] = 0;
+        assert(!avatar_key(&who, stem, sizeof stem));
+        memset(who.id, '1', sizeof who.id);
+        assert(!avatar_key(&who, stem, sizeof stem));
+        snprintf(who.id, sizeof who.id, "123");
+        memset(who.avatar, 'a', sizeof who.avatar);
+        assert(!avatar_key(&who, stem, sizeof stem));
+        who.avatar[0] = 0;
+        assert(!avatar_key(&who, stem, 2) && !stem[0]);
+    }
+
+    // R8-13: only a complete, closed token replaces the old stop file.
+    {
+        char dir[] = "/tmp/overlay-stop-token-XXXXXX";
+        assert(mkdtemp(dir));
+        char request_path[320], stop_path[320], tmp[320];
+        snprintf(request_path, sizeof request_path, "%s/request.bin", dir);
+        snprintf(stop_path, sizeof stop_path, "%s/stop.bin", dir);
+        snprintf(tmp, sizeof tmp, "%s/stop.bin.tmp", dir);
+        unsigned char request[24] = {0};
+        memcpy(request + 16, "NEWTOKEN", 8);
+        FILE *f = fopen(request_path, "wb");
+        assert(f && fwrite(request, 1, sizeof request, f) == sizeof request && !fclose(f));
+        f = fopen(stop_path, "wb");
+        assert(f && fwrite("OLDTOKEN", 1, 8, f) == 8 && !fclose(f));
+        snprintf(token_visible_path, sizeof token_visible_path, "%s", stop_path);
+        for (int fault = 0; fault < 3; fault++) {
+            token_write_fault = fault == 0;
+            token_close_fault = fault == 1;
+            token_rename_fault = fault == 2;
+            assert(stop_service_at(dir) == -1);
+            assert(access(tmp, F_OK) == -1);
+        }
+        token_write_fault = token_close_fault = token_rename_fault = 0;
+        assert(stop_service_at(dir) == 0);
+        token_visible_path[0] = 0;
+        unsigned char token[9] = {0};
+        f = fopen(stop_path, "rb");
+        assert(f && fread(token, 1, sizeof token, f) == 8 && !memcmp(token, "NEWTOKEN", 8));
+        assert(!fclose(f));
+        f = fopen(request_path, "wb");
+        assert(f && fwrite(request, 1, sizeof request - 1, f) == sizeof request - 1 && !fclose(f));
+        assert(stop_service_at(dir) == -1);
+        assert(!unlink(request_path) && !unlink(stop_path) && !rmdir(dir));
     }
 
     // R12-3: FIFOs at overlay runtime file paths must fail immediately without blocking.

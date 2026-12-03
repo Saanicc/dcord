@@ -20,6 +20,7 @@ constexpr int kFakeSocket = 100000;
 std::string fixture_version, fixture_core, state_body, wire_reply;
 std::vector<std::string> http_requests;
 bool elf_socket, fail_upload, refuse_http;
+int fail_fcntl = 0, connect_calls = 0;
 int fallback_files, legacy_fallback_files, bundled_files, http_status = 200, quit_status = 200;
 const char *test_file_path(const char *path)
 {
@@ -33,6 +34,7 @@ int fake_socket(int, int, int) { return kFakeSocket; }
 int fake_connect(int fd, const sockaddr *to, socklen_t)
 {
     assert(fd == kFakeSocket);
+    ++connect_calls;
     elf_socket = ntohs(reinterpret_cast<const sockaddr_in *>(to)->sin_port) == 9021;
     if (!elf_socket && refuse_http) { errno = ECONNREFUSED; return -1; }
     wire_reply = "HTTP/1.0 " + std::to_string(http_status) + " OK\r\n\r\n" + state_body;
@@ -41,6 +43,7 @@ int fake_connect(int fd, const sockaddr *to, socklen_t)
 int fake_setsockopt(int, int, int, const void *, socklen_t) { return 0; }
 int fake_fcntl(int fd, int cmd, ...)
 {
+    if (fd == kFakeSocket && cmd == fail_fcntl) { errno = EIO; return -1; }
     return fd == kFakeSocket ? 0 : ::fcntl(fd, cmd, 0);
 }
 int fake_poll(pollfd *fds, nfds_t nfds, int timeout)
@@ -183,7 +186,7 @@ static void fallback_cases()
         http_requests.clear();
         fallback_files = legacy_fallback_files = bundled_files = 0;
         http_status = quit_status = 200;
-        state_body = R"({"api_version":5,"version":"alpha.2","state":"ready"})";
+        state_body = R"({"api_version":6,"version":"alpha.2","state":"ready"})";
     };
     auto quits = [&] {
         int n = 0;
@@ -193,12 +196,20 @@ static void fallback_cases()
     };
     reset();
     start_core();
+    assert(fallback_files == 1 && legacy_fallback_files == 0 && bundled_files == 0);
     assert(!g_core_launcher.pending_fallback_path.empty() && g_core_launcher.confirmed_fallback_path.empty()); // upload alone is not confirmation
     {
         Client client;
         http_status = 500;
         ClientTestAccess::poll(client);
         assert(g_core_launcher.confirmed_fallback_path.empty() && !g_core_launcher.pending_fallback_path.empty() && quits() == 0);
+        const std::string pending = g_core_launcher.pending_fallback_path;
+        fail_upload = true;
+        g_core_launcher.has_last_start = false;
+        start_core();
+        fail_upload = false;
+        assert(fallback_files == 1 && legacy_fallback_files == 1 && bundled_files == 0);
+        assert(g_core_launcher.pending_fallback_path == pending);
         http_status = 200;
         ClientTestAccess::poll(client); // usable fallback needs no voice probe before Home
         assert(!g_core_launcher.confirmed_fallback_path.empty() && !ClientTestAccess::replaced(client));
@@ -210,7 +221,9 @@ static void fallback_cases()
             g_core_launcher.has_last_start = false;
             ClientTestAccess::poll(client);
         }
-        assert(fallback_files == 2 && !g_core_launcher.pending_fallback_path.empty());
+        // Failed retry read the legacy fallback; only the third refusal rereads the confirmed fallback.
+        assert(fallback_files == 2 && legacy_fallback_files == 1 && bundled_files == 0);
+        assert(!g_core_launcher.pending_fallback_path.empty());
         refuse_http = false;
         ClientTestAccess::poll(client);
         assert(quits() == 0 && ClientTestAccess::connection(client) == Connection::ready);
@@ -249,6 +262,7 @@ static void fallback_cases()
     // bundled starts, then an incompatible fallback that owns the port. Retirement
     // must retry independently of replaced_core_, including the same version string.
     reset();
+    g_core_launcher.sends = 0;
     {
         Client client;
         ClientTestAccess::idle_voice(client);
@@ -266,7 +280,6 @@ static void fallback_cases()
         refuse_http = false;
         // Failed retry upload must retain the earlier incompatible candidate marker.
         fail_upload = true;
-        g_core_launcher.note_core_answered();
         g_core_launcher.has_last_start = false;
         start_core();
         fail_upload = false;
@@ -277,6 +290,7 @@ static void fallback_cases()
         quit_status = 503; // state succeeds; retirement quit fails
         ClientTestAccess::poll(client);
         assert(quits() == 2 && ClientTestAccess::connection(client) == Connection::starting);
+        assert(g_core_launcher.sends == 5); // incompatible answer must not restart bundled attempts
         quit_status = 202;
         retry_now += 2000;
         ClientTestAccess::poll(client);
@@ -285,16 +299,16 @@ static void fallback_cases()
         ClientTestAccess::poll(client); // accepted quit still winding down: no second quit/upload
         assert(quits() == 3);
         assert(fallback_files + bundled_files + legacy_fallback_files == launches);
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < 3; ++i)
         {
             refuse_http = true;
             g_core_launcher.has_last_start = false;
             ClientTestAccess::poll(client);
         }
-        assert(legacy_fallback_files == 1);
+        assert(legacy_fallback_files == 2);
         assert(g_core_launcher.pending_fallback_path == "/app0/assets/ps5-discord.prev.elf");
         refuse_http = false;
-        state_body = R"({"api_version":5,"version":"legacy-compatible","state":"ready"})";
+        state_body = R"({"api_version":6,"version":"legacy-compatible","state":"ready"})";
         ClientTestAccess::poll(client);
         assert(ClientTestAccess::connection(client) == Connection::ready && quits() == 3);
         assert(g_core_launcher.confirmed_fallback_path == "/app0/assets/ps5-discord.prev.elf");
@@ -303,7 +317,7 @@ static void fallback_cases()
     // A bundled response to a successful fallback attempt must not retain fallback status.
     reset();
     start_core();
-    state_body = R"({"api_version":5,"version":"new-version","state":"ready"})";
+    state_body = R"({"api_version":6,"version":"new-version","state":"ready"})";
     {
         Client client;
         ClientTestAccess::poll(client);
@@ -315,6 +329,14 @@ static void fallback_cases()
 
 int main()
 {
+    for (int cmd : {F_GETFL, F_SETFL})
+    {
+        fail_fcntl = cmd;
+        const int before = connect_calls;
+        (void)discord::upload_core_elf("elf", discord::steady_ms() + 1000);
+        assert(connect_calls == before + 1); // R19-2: fcntl failing (as on the console) must not stop the upload
+    }
+    fail_fcntl = 0;
     fallback_cases();
     using discord::clamp_num;
     using nlohmann::json;

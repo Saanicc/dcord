@@ -32,7 +32,7 @@ elif [[ $# -ne 0 ]]; then
     exit 2
 fi
 
-for command in wget unzip sha256sum tar make; do
+for command in wget unzip sha256sum tar make flock; do
     command -v "$command" >/dev/null || {
         echo "missing required command: $command" >&2
         exit 2
@@ -47,6 +47,9 @@ ranlib=$(command -v llvm-ranlib-18 || command -v llvm-ranlib || command -v ranli
 }
 
 mkdir -p "$cache"
+# Runtime and OpenGL setup share removable SDK/zlib directories.
+exec 9>"$cache/.bootstrap.lock"
+flock 9
 sdk_stamp="$sdk/.sha256"
 if ! $skip_sdk && [[ ! -x "$sdk/bin/prospero-lld" || ! -f "$sdk_stamp" || $(<"$sdk_stamp") != "$sdk_hash" ]]; then
     archive="$cache/ps5-payload-sdk.zip"

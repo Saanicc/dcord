@@ -40,6 +40,7 @@
 #include "rp_pair.h"
 #include "stream.h"
 #include "browser_auth.h"
+#include "remote_auth.h"
 #include "notify.h"
 #include "playing.h"
 
@@ -679,9 +680,11 @@ static void api_bt(int c, const char *path, const char *body)
     cJSON *in = cJSON_Parse(body ? body : "");
     const char *addr = cJSON_GetStringValue(cJSON_GetObjectItem(in, "addr"));
     int r = -1;
-    if (strcmp(path, "/api/bt/power") == 0)
-        r = hs_power(cJSON_IsTrue(cJSON_GetObjectItem(in, "on")));
-    else if (strcmp(path, "/api/bt/scan") == 0)
+    if (strcmp(path, "/api/bt/power") == 0) {
+        cJSON *on = cJSON_GetObjectItem(in, "on");
+        if (cJSON_IsBool(on))
+            r = hs_power(cJSON_IsTrue(on));
+    } else if (strcmp(path, "/api/bt/scan") == 0)
         r = hs_scan();
     else if (strcmp(path, "/api/bt/connect") == 0)
         r = hs_connect(addr);
@@ -1103,6 +1106,9 @@ static void handle(int c, int local)
             query_get(query, "audio_ready", audio_ready, sizeof audio_ready) == 0 &&
             strcmp(audio_ready, "1") == 0)
             ga_tv_app_ready(); // ensure_core's earlier probe carries no readiness flag
+    } else if (post && strcmp(path, "/api/qr-restart") == 0) {
+        remote_auth_restart();
+        reply(c, "202 Accepted", "application/json", "{\"ok\":true}", 11);
     } else if (post && strcmp(path, "/api/browser-login") == 0) {
         if (browser_auth_request() == 0)
             reply(c, "202 Accepted", "application/json", "{\"ok\":true}", 11);
