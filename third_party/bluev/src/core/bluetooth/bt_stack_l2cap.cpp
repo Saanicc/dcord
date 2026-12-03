@@ -98,19 +98,21 @@ bool BtStack::sendSignal(std::uint8_t code, std::uint8_t id, std::initializer_li
 
 // Asks for the channel until the device answers; a busy device is asked again
 // shortly.
-BtStack::Request BtStack::requestChannel(L2Channel& ch, std::uint16_t psm)
+BtStack::Request BtStack::requestChannel(L2Channel& ch, std::uint16_t psm, std::uint64_t deadline)
 {
     int retries = 0;
 
     for (;;)
     {
-        if (cancelled()) return Request::Failed;
+        if (cancelled() || m_clock.nowMs() >= deadline) return Request::Failed;
         ch.connDone = false;
         if (!sendSignal(0x02, m_sigId++, {psm, ch.ourCid})) // connection request
         {
             return Request::Failed;
         }
-        if (!wait([&ch] { return ch.connDone; }, 10000))
+        const auto now = m_clock.nowMs();
+        if (now >= deadline || !wait([&ch] { return ch.connDone; },
+            static_cast<std::uint32_t>(std::min<std::uint64_t>(10000, deadline - now))))
         {
             logLine("l2cap: %s connection timed out", ch.name);
             return Request::Failed;
@@ -121,7 +123,9 @@ BtStack::Request BtStack::requestChannel(L2Channel& ch, std::uint16_t psm)
         }
         // "no resources": the peer is still busy, ask again shortly
         logLine("l2cap: %s: peer busy, asking again", ch.name);
-        poll(2000);
+        const auto retryAt = m_clock.nowMs();
+        if (retryAt >= deadline) return Request::Failed;
+        poll(static_cast<std::uint32_t>(std::min<std::uint64_t>(2000, deadline - retryAt)));
         if (ch.up && ch.configured)
         {
             return Request::OpenedByPeer;
@@ -135,15 +139,23 @@ BtStack::Request BtStack::requestChannel(L2Channel& ch, std::uint16_t psm)
     return Request::Accepted;
 }
 
+bool BtStack::sendConfiguration(L2Channel& ch)
+{
+    if (ch.configAttempts >= 6) return false;
+    const bool sent = ch.omitMtu ? sendSignal(0x04, m_sigId++, {ch.theirCid, 0}) :
+        sendSignal(0x04, m_sigId++, {ch.theirCid, 0, 0x0201, ch.receiveMtu});
+    if (sent) { ++ch.configAttempts; ch.configRetry = false; }
+    return sent;
+}
+
 // Keeps sending configure requests until the channel is up and the device has
 // configured its side too.
-bool BtStack::configureChannel(L2Channel& ch)
+bool BtStack::configureChannel(L2Channel& ch, std::uint64_t outerDeadline)
 {
     std::uint64_t cfgDeadline = 0;
-    const std::uint64_t deadline = m_clock.nowMs() + 14000;
+    const std::uint64_t deadline = std::min(outerDeadline, m_clock.nowMs() + 14000);
     std::uint64_t upSince = 0;
 
-    ch.up = false;
     for (;;)
     {
         if (cancelled()) return false;
@@ -170,39 +182,58 @@ bool BtStack::configureChannel(L2Channel& ch)
             logLine("l2cap: %s configuration did not finish", ch.name);
             return false;
         }
-        if (!ch.up && m_clock.nowMs() >= cfgDeadline)
+        if (!ch.up && (ch.configRetry || (!ch.configPending && m_clock.nowMs() >= cfgDeadline)))
         {
             // configure request: our channel, no flags, option MTU (type 1, length 2)
-            if (!sendSignal(0x04, m_sigId++, {ch.theirCid, 0, 0x0201, 672}))
+            if (!sendConfiguration(ch))
             {
                 return false;
             }
             cfgDeadline = m_clock.nowMs() + 6000;
         }
-        poll(100);
+        const auto now = m_clock.nowMs();
+        if (now >= deadline) return false;
+        poll(static_cast<std::uint32_t>(std::min<std::uint64_t>(100, deadline - now)));
     }
 }
 
-bool BtStack::openChannel(L2Channel& ch, std::uint16_t psm, FrameHandler handler)
+bool BtStack::openChannel(L2Channel& ch, std::uint16_t psm, FrameHandler handler, std::uint64_t deadline)
 {
     if (psm != 1 && (!linkUp() || !m_encOn))
     {
         ch.result = 3; // connection refused: security block
         return false;
     }
+    if (m_clock.nowMs() >= deadline) return false;
+    // Accepted inbound channels may still be finishing configuration. Preserve
+    // their CID and progress; reset only an unbound or retired attempt.
+    if (ch.theirCid == 0 || ch.closed) ch.reset();
     ch.psm = psm;
     addChannel(ch, std::move(handler));
+    if (ch.connDone && ch.theirCid != 0) return configureChannel(ch, deadline);
 
-    switch (requestChannel(ch, psm))
+    switch (requestChannel(ch, psm, deadline))
     {
     case Request::Accepted:
-        return configureChannel(ch);
+        return configureChannel(ch, deadline);
     case Request::OpenedByPeer:
         return true;
     case Request::Failed:
         break;
     }
     return false;
+}
+
+void BtStack::retireChannel(L2Channel& ch)
+{
+    m_outgoing.erase(std::remove_if(m_outgoing.begin(), m_outgoing.end(),
+        [&ch](const Outgoing& frame) { return frame.cid == ch.theirCid; }), m_outgoing.end());
+    if (ch.theirCid && !ch.closed && !m_disconnected)
+        sendSignal(0x06, m_sigId++, {ch.theirCid, ch.ourCid});
+    ch.closed = true;
+    ch.up = ch.configured = false;
+    ch.configRetry = ch.configPending = false;
+    if (ch.onClosed) ch.onClosed();
 }
 
 void BtStack::closeChannel(L2Channel& ch)
@@ -355,6 +386,14 @@ void BtStack::onChannelRequest(std::uint8_t id, const std::uint8_t* d)
 
 void BtStack::servicePendingChannels()
 {
+    // Counteroffers also occur on channels opened by the peer, with no
+    // configureChannel() waiter. Retry from the outer poll, never recursively.
+    for (int i = -1; i < m_channelCount; ++i)
+    {
+        auto& ch = i < 0 ? m_sdp : *m_channels[i];
+        if (ch.configRetry && !ch.configPending && ch.connDone && ch.theirCid != 0 && !ch.up && !ch.closed &&
+            (ch.psm == 1 || (linkUp() && m_encOn))) sendConfiguration(ch);
+    }
     for (auto& pending : m_pendingChannels)
     {
         if (pending.psm == 0) continue;
@@ -423,8 +462,9 @@ void BtStack::onConfigureRequest(std::uint8_t id, const std::uint8_t* d, std::ui
     ch->configured = true;
 }
 
-void BtStack::onConfigureResponse(const std::uint8_t* d)
+void BtStack::onConfigureResponse(const std::uint8_t* d, std::uint16_t length)
 {
+    if (length < 6) return;
     L2Channel* ch = channelByTheirs(getLe16(d));
 
     if (ch == nullptr)
@@ -447,10 +487,31 @@ void BtStack::onConfigureResponse(const std::uint8_t* d)
             ch = m_channels[0];
         }
     }
-    if (ch != nullptr && (ch->psm == 1 || (linkUp() && m_encOn)) && getLe16(d + 4) == 0)
+    if (ch == nullptr || ch->closed || ch->up || ch->theirCid == 0 || (ch->psm != 1 && (!linkUp() || !m_encOn))) return;
+    const unsigned result = getLe16(d + 4);
+    ch->configPending = result == 4 || (getLe16(d + 2) & 1) != 0;
+    if (ch->configPending || result == 0) ch->configRetry = false;
+    if (result == 0)
     {
-        ch->up = true;
+        if ((getLe16(d + 2) & 1) == 0) ch->up = true;
+        return;
     }
+    if (result != 1 && result != 3) return;
+    // Options are bounded by this signalling command, never the surrounding ACL.
+    for (unsigned at = 6; at + 2 <= length; )
+    {
+        const unsigned type = d[at] & 0x7f, size = d[at + 1];
+        if (size > length - at - 2) return;
+        if (type == 1 && size == 2 && result == 1)
+        {
+            const unsigned mtu = getLe16(d + at + 2);
+            // The peer may reduce our receive MTU, never enlarge local storage.
+            ch->receiveMtu = static_cast<std::uint16_t>(std::max(48u, std::min(L2capReassembler::kMaxPayload, mtu)));
+        }
+        if (result == 3 && type == 1) ch->omitMtu = true;
+        at += 2 + size;
+    }
+    ch->configRetry = !ch->configPending;
 }
 
 void BtStack::onChannelClose(std::uint8_t id, const std::uint8_t* d)
@@ -458,9 +519,10 @@ void BtStack::onChannelClose(std::uint8_t id, const std::uint8_t* d)
     L2Channel* ch = channelByTheirs(getLe16(d));
 
     sendSignal(0x07, id, {getLe16(d), getLe16(d + 2)}); // disconnection response
-    if (ch != nullptr)
+    if (ch != nullptr && ch->theirCid != 0 && ch->theirCid == getLe16(d + 2))
     {
         ch->closed = true;
+        ch->configRetry = ch->configPending = false;
         if (ch->onClosed) ch->onClosed();
         m_outgoing.erase(std::remove_if(m_outgoing.begin(), m_outgoing.end(),
                                        [ch](const Outgoing& frame) { return frame.cid == ch->theirCid; }),
@@ -543,7 +605,7 @@ void BtStack::signaling(const std::uint8_t* cmd, int len)
                 onConfigureRequest(id, d, clen);
                 break;
             case 0x05:
-                onConfigureResponse(d);
+                onConfigureResponse(d, clen);
                 break;
             case 0x06:
                 onChannelClose(id, d);
@@ -551,7 +613,11 @@ void BtStack::signaling(const std::uint8_t* cmd, int len)
             case 0x07: // disconnection response
                 if (L2Channel* ch = channelByTheirs(getLe16(d + 2)))
                 {
-                    ch->closed = true;
+                    if (ch->theirCid != 0 && ch->theirCid == getLe16(d))
+                    {
+                        ch->closed = true;
+                        ch->configRetry = ch->configPending = false;
+                    }
                 }
                 break;
             case 0x08:

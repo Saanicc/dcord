@@ -53,7 +53,9 @@
 #include <cstdio>
 #include <cstring>
 #include "live_pill.hpp"
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #ifndef LIVE_PILL_DIR
 #define LIVE_PILL_DIR "/user/data/dcord/overlay/pill"
 #endif
@@ -160,6 +162,7 @@ struct Msg { char id[24],avatar[64],name[40],time[12],text[140]; bool mine; };
 struct Men { char id[24],chan[24],place[80],avatar[64],name[40],age[8],text[140]; };
 struct Chat {
     char kind='-',chan[24]="",title[72]="",sub[72]="",icon[64]="",focus[24]="";
+    char send_error[96]="";
     int unseen=0;
     Msg msgs[kMsgMax]; int n=0;
     Men men[kMenMax]; int nmen=0;
@@ -215,8 +218,6 @@ int scroll=0;     // Chat: how many messages newer than the last row shown
 int men_sel=0,men_top=0; char men_id[24]=""; // Mentions: the selected one (kept by id) and the first row shown
 char last_focus[24]="";
 char pend_chan[24]="",pend_title[80]="",pend_sub[80]=""; // Open chat asked for: the Chat tab waits for it
-std::uint64_t pend_until=0;
-constexpr std::uint64_t kPendFrames=60*4;
 
 // The panel.
 char timer_shown[16]="\x01"; // the timer's text now
@@ -251,17 +252,23 @@ void *live_background=nullptr,*live_icon=nullptr,*live_time=nullptr,*live_eye=nu
 void *live_time_probes[10]{},*live_count_probes[10]{};
 int live_time_len=0,live_count_len=0,live_probe_wait=0;
 float live_time_w=0,live_count_w=0;
-int live_cached_corner=-1;float live_cached_width=-1;
-bool live_background_ready=false;
+int live_ready_corner=-1;float live_ready_width=-1;
+int live_req_corner=-1;float live_req_width=-1;
+bool live_background_ready=false,live_io_in_flight=false;
+std::uint64_t live_retry_at=0,live_retry_delay=60;
+constexpr std::uint64_t kLiveRetryMin=60,kLiveRetryMax=960;
 char live_image_path[200]{};
 // Bounded single-slot SPSC handoff for LIVE pill PNG generation (UI thread never writes files).
 struct LiveRasterReq {
     std::uint64_t gen=0;
     int corner=0,width_half=0;
+    float width=0;
     pill::Shape shape{};
 };
 struct LiveRasterRes {
     std::uint64_t gen=0;
+    int corner=0;
+    float width=0;
     bool ok=false;
     char path[200]{};
 };
@@ -464,7 +471,7 @@ bool parse(const char* line,State& s){
 bool parse_chat(const char* feed,Chat& c){
     if(!feed||std::strncmp(feed,"H\t",2))return false;
     static Chat next; // 10 KB: off the stack
-    next.n=next.nmen=0;next.kind='-';next.chan[0]=next.title[0]=next.sub[0]=next.icon[0]=next.focus[0]=0;next.unseen=0;
+    next.n=next.nmen=0;next.kind='-';next.chan[0]=next.title[0]=next.sub[0]=next.icon[0]=next.focus[0]=0;next.unseen=0;next.send_error[0]=0;
     bool header=false;
     const char* p=feed;
     while(*p){
@@ -487,6 +494,8 @@ bool parse_chat(const char* feed,Chat& c){
             field(&q,next.icon,sizeof next.icon,'\t');
             field(&q,f,sizeof f,'\t');if(std::sscanf(f,"%d",&next.unseen)!=1||next.unseen<0)next.unseen=0;
             field(&q,next.focus,sizeof next.focus,'\t');
+            field(&q,f,sizeof f,'\t'); // revision (older headers may omit it)
+            field(&q,next.send_error,sizeof next.send_error,'\t');
         }else if(one[0]=='M'&&next.n<kMsgMax){
             Msg& m=next.msgs[next.n++];
             field(&q,m.id,sizeof m.id,'\t');field(&q,m.avatar,sizeof m.avatar,'\t');
@@ -532,7 +541,7 @@ void place(Builder& b,float tiles_top,float content_end){
     const Rect back_w[4]={{1390,hy+5,50,40},{1788,hy+5,62,40},{1687,hy+5,48,40},{1493,hy+5,96,40}};
     const Rect list_g[4]={{1347,hy+1,37,37},{1722,hy+1,37,37},{1528,hy+5,82,28},{0,0,1,1}};
     const Rect list_w[4]={{1392,hy+5,90,40},{1767,hy+5,100,40},{1618,hy+5,70,40},{0,0,1,1}};
-    const bool lists=!settings&&page>0,back=lists&&page==1&&chat.focus[0];
+    const bool lists=!settings&&page>0,back=lists&&page==1&&(chat.focus[0]||pend_chan[0]);
     for(int i=0;i<4;i++){
         b.set_rect(hint_icon[i],back?back_g[i]:lists?list_g[i]:call_g[i]);
         b.set_rect(hint_text[i],back?back_w[i]:lists?list_w[i]:call_w[i]);}
@@ -842,6 +851,7 @@ constexpr const char* kSymbols[3][kKbCols]={
     {"-","/",":",";","<","=",">","[","]","\\","^"},
     {"_","`","{","|","}","~",",",".","?","\xe2\x82\xac","\xc2\xa3"}};
 void* kb_field=nullptr; void* kb_input=nullptr; void* kb_pages=nullptr; void* kb_hl=nullptr;
+void* kb_destination=nullptr; // always visible while composing, including with typed text
 void* kb_measure=nullptr; // an inkless copy of the text before the caret: its width places the caret
 void* kb_bar=nullptr;     // the caret: a thin coral bar over the text (a "|" in it moved the letters)
 int kb_blink=0;           // frames since the last key: the caret blinks once it rests
@@ -962,8 +972,18 @@ void place_hl(Builder& b){
 void render_kb(Builder& b){
     const bool on=kb&&open;
     show(b,kb_field,on);show(b,kb_input,on);show(b,kb_pages,on);show(b,kb_hl,on);show(b,kb_bar,on);
-    show(b,kb_measure,on); // inkless; drawn only so PUI lays it out
+    show(b,kb_destination,on&&kb_len>0);show(b,kb_measure,on); // inkless measure; destination only while typing (empty: placeholder names it)
     if(!on)return;
+    char destination[80];std::snprintf(destination,sizeof destination,"To %s",kb_title[0]?kb_title:kb_channel);
+    // Reserve room for an ellipsis; keep whole UTF-8 characters inside the compose bar.
+    int end=0;float width=0;
+    while(destination[end]){
+        int bytes;const float advance=20*char_em(cp_at(destination,end,&bytes));
+        if(width+advance>kKbW-100)break;
+        width+=advance;end+=bytes;
+    }
+    if(destination[end])std::snprintf(destination+end,sizeof destination-std::size_t(end),"\xe2\x80\xa6");
+    b.set_text(kb_destination,destination);
     static char text[kKbMax*4+16]; // off the stack
     int caret_at=0;
     if(kb_len)field_text(text,sizeof text,&caret_at);
@@ -979,7 +999,7 @@ void render_kb(Builder& b){
         b.set_text(kb_measure,before);x=b.text_width(kb_measure);
         if(x<=0){x=0;for(int i=0;i<caret_at;){int n;x+=char_em(cp_at(before,i,&n))*kKbTextSize;i+=n;}}}
     else b.set_text(kb_measure,""); // nothing stale under the placeholder
-    b.set_rect(kb_bar,{kKbTextX+x,kKbFieldY+16,3,40});
+    b.set_rect(kb_bar,{kKbTextX+x,kKbFieldY+30,3,34});
     art(b,kb_pages,kb_page?"kb_symbols":kb_shift==2?"kb_caps":kb_shift?"kb_upper":"kb_lower");
     place_hl(b);
 }
@@ -1010,7 +1030,7 @@ void split_place(const char* place,char* server,std::size_t scap,char* chan,std:
     }
 }
 
-bool loading(){return pend_chan[0]&&std::strcmp(chat.chan,pend_chan)!=0&&frame_now<pend_until;}
+bool loading(){return pend_chan[0]&&std::strcmp(chat.chan,pend_chan)!=0;}
 bool chat_ready(){return chat.kind!='-'&&!loading();}
 int max_scroll(){return chat.n>kMsgRows?chat.n-kMsgRows:0;}
 int men_shown(){return chat.nmen<kMsgRows?chat.nmen:kMsgRows;}
@@ -1092,6 +1112,7 @@ float render_pages(Builder& b){
             if(chat.kind=='d'&&chat.icon[0])set_key_avatar(b,head_icon,chat.icon);
             else art(b,head_icon,"hash_icon");
         }
+        if(chat.send_error[0])b.set_text(head_sub,chat.send_error);
         b.set_rect(head_icon,{kRowX+6,kHeadY,64,64});
         const float room=kRowW-88;
         b.set_rect(head_title,{kRowX+88,kHeadY-2,room,38});
@@ -1174,30 +1195,51 @@ void place_timer(Builder& b){
 bool live_raster_io(const LiveRasterReq& req,char (&out)[200]){
     out[0]=0;
 #ifndef LIVE_PILL_HOST
-    (void)mkdir("/user/data/dcord",0700);
-    (void)mkdir("/user/data/dcord/overlay",0700);
+    (void)::mkdir("/user/data/dcord",0700);
+    (void)::mkdir("/user/data/dcord/overlay",0700);
 #endif
-    (void)mkdir(LIVE_PILL_DIR,0700);
+    (void)::mkdir(LIVE_PILL_DIR,0700);
+    // Use existing open(O_NOFOLLOW)+fstat imports instead of lstat/fdopen/errno.
+    const int dir_fd=::open(LIVE_PILL_DIR,O_RDONLY|O_NONBLOCK|O_NOFOLLOW);
+    if(dir_fd<0)return false;
     struct stat directory{};
-    if(stat(LIVE_PILL_DIR,&directory)!=0||!S_ISDIR(directory.st_mode))return false;
+    const bool is_dir=::fstat(dir_fd,&directory)==0&&S_ISDIR(directory.st_mode);
+    ::close(dir_fd);
+    if(!is_dir)return false;
     char next[200],temp[208];
     // Half-pixel units preserve the exact layout width in a bounded integer key.
     const int n=std::snprintf(next,sizeof next,"%s/%016llx_%d_%d.png",LIVE_PILL_DIR,
         (unsigned long long)OVERLAY_BUILD,req.corner,req.width_half);
     if(n<0||std::size_t(n)>=sizeof next)return false;
     struct stat info{};
-    if(stat(next,&info)!=0){
-        const int t=std::snprintf(temp,sizeof temp,"%s.tmp",next);
-        if(t<0||std::size_t(t)>=sizeof temp)return false;
-        // Reject a pre-existing temp symlink/non-regular entry before opening it.
-        if(stat(temp,&info)==0&&!S_ISREG(info.st_mode))return false;
-        FILE* f=std::fopen(temp,"wb");if(!f)return false;
-        bool ok=pill::png(f,req.shape);
-        if(std::fflush(f)!=0)ok=false;
-        if(std::fclose(f)!=0)ok=false;
-        if(ok)ok=std::rename(temp,next)==0;
-        if(!ok){std::remove(temp);return false;}
-    }else if(!S_ISREG(info.st_mode)||info.st_size<=0)return false;
+    const int existing=::open(next,O_RDONLY|O_NONBLOCK|O_NOFOLLOW);
+    if(existing>=0){
+        const bool valid=::fstat(existing,&info)==0&&S_ISREG(info.st_mode)&&info.st_size>0;
+        ::close(existing);
+        if(!valid)return false;
+        std::snprintf(out,sizeof out,"%s",next);return true;
+    }
+    if(::stat(next,&info)==0)return false; // symlink or non-openable entry at destination
+    const int t=std::snprintf(temp,sizeof temp,"%s.tmp",next);
+    if(t<0||std::size_t(t)>=sizeof temp)return false;
+    FILE* f=std::fopen(temp,"wbx");
+    if(!f){
+        // Only remove a stale regular temp file; reject pre-existing symlinks/FIFOs/dirs.
+        const int stale=::open(temp,O_RDONLY|O_NONBLOCK|O_NOFOLLOW);
+        if(stale<0)return false;
+        const bool regular=::fstat(stale,&info)==0&&S_ISREG(info.st_mode);
+        ::close(stale);
+        if(!regular||std::remove(temp)!=0)return false;
+        f=std::fopen(temp,"wbx");
+        if(!f)return false;
+    }
+    struct stat opened{};
+    bool ok=::fstat(fileno(f),&opened)==0&&S_ISREG(opened.st_mode);
+    if(ok)ok=pill::png(f,req.shape);
+    if(std::fflush(f)!=0)ok=false;
+    if(std::fclose(f)!=0)ok=false;
+    if(ok)ok=std::rename(temp,next)==0;
+    if(!ok){std::remove(temp);return false;}
     std::snprintf(out,sizeof out,"%s",next);return true;
 }
 void poll_live_io(Builder& b){
@@ -1205,10 +1247,17 @@ void poll_live_io(Builder& b){
         const LiveRasterRes res=live_io_res;
         live_io_state.store(0,std::memory_order_release);
         if(res.gen==live_want_gen){
+            live_io_in_flight=false;
             if(res.ok&&live_background&&b.set_image(live_background,res.path)){
-                live_background_ready=true;
+                live_ready_corner=res.corner;live_ready_width=res.width;
+                live_background_ready=true;live_retry_at=0;live_retry_delay=kLiveRetryMin;
                 std::snprintf(live_image_path,sizeof live_image_path,"%s",res.path);
-            }else live_background_ready=false;
+            }else{
+                live_ready_corner=-1;live_ready_width=-1;
+                live_background_ready=false;
+                live_retry_at=frame_now+live_retry_delay;
+                live_retry_delay=live_retry_delay*2>kLiveRetryMax?kLiveRetryMax:live_retry_delay*2;
+            }
             const bool live_on=!open&&st.state!='x'&&st.live[0];
             show(b,live_background,live_on&&live_background_ready);
         }
@@ -1224,14 +1273,22 @@ Color pill_color(pill::Id r,pill::Id g,pill::Id b,pill::Id a){
 }
 void place_live(Builder& b){
     const auto layout=pill::layout(st.set[kPillCorner],pill::get(pill::InsetX),pill::get(pill::InsetY),live_time_w,live_count_w);
-    if(layout.corner!=live_cached_corner||layout.background.w!=live_cached_width){
-        live_cached_corner=layout.corner;live_cached_width=layout.background.w;
+    const bool key_changed=layout.corner!=live_req_corner||layout.background.w!=live_req_width;
+    if(key_changed){
+        live_req_corner=layout.corner;live_req_width=layout.background.w;
+        live_retry_at=0;live_retry_delay=kLiveRetryMin;
+    }
+    const bool need_raster=live_background&&
+        (!live_background_ready||layout.corner!=live_ready_corner||layout.background.w!=live_ready_width);
+    if(need_raster&&(key_changed||(!live_io_in_flight&&!live_want_pending&&frame_now>=live_retry_at))){
         // Keep the previous background shown until the new PNG replaces it: no flicker.
-        if(live_background){
-            live_want_req=LiveRasterReq{++live_want_gen,layout.corner,int(layout.background.w*2),
-                pill::shape(layout.background.w,layout.divider_x,layout.corner)};
-            live_want_pending=true;
-        }
+        live_want_req=LiveRasterReq{++live_want_gen,layout.corner,int(layout.background.w*2),layout.background.w,
+            pill::shape(layout.background.w,layout.divider_x,layout.corner)};
+        live_want_pending=true;
+        live_io_in_flight=true;
+    }else if(key_changed&&live_io_in_flight){
+        // Returning to the already-ready key cancels an obsolete in-flight response.
+        ++live_want_gen;live_want_pending=false;live_io_in_flight=false;
     }
     poll_live_io(b);
     // Raster failure must not hide native labels/icons or display an old-corner shape.
@@ -1370,7 +1427,7 @@ void render(Builder& b){
 
     b.set_text(hint_text[3],in_call?"Call chat":"Back");
     const bool act=settings?!settings_help:page==0||(page==1?chat_ready():chat.nmen>0);
-    const bool hints[4]={act,true,!settings||help_hint,!settings&&page==1&&chat.focus[0]&&!kb}; // another chat than the default
+    const bool hints[4]={act,true,!settings||help_hint,!settings&&page==1&&(chat.focus[0]||pend_chan[0])&&!kb}; // another chat than the default
     for(int i=0;i<4;i++){
         const bool on=open&&hints[i];
         show(b,hint_icon[i],on);show(b,hint_text[i],on);}
@@ -1380,8 +1437,8 @@ void render(Builder& b){
 }  // namespace
 
 void reset(){
-    st=State{};chat.n=chat.nmen=chat.unseen=0;chat.kind='-';chat.chan[0]=chat.title[0]=chat.sub[0]=chat.icon[0]=chat.focus[0]=0;
-    page=scroll=men_sel=men_top=0;men_id[0]=last_focus[0]=pend_chan[0]=0;pend_until=0;reveal=0;pill_x=-1;slide_t=99;
+    st=State{};chat.n=chat.nmen=chat.unseen=0;chat.kind='-';chat.chan[0]=chat.title[0]=chat.sub[0]=chat.icon[0]=chat.focus[0]=0;chat.send_error[0]=0;
+    page=scroll=men_sel=men_top=0;men_id[0]=last_focus[0]=pend_chan[0]=0;reveal=0;pill_x=-1;slide_t=99;
     tabs_bg=tab_on=tab_badge=tab_count=head_icon=head_title=head_sub=men_focus=in_field=in_text=in_kb=empty_text=nullptr;
     for(void*& w:page_word)w=nullptr;
     for(MsgRow& r:mrow)r=MsgRow{};
@@ -1401,14 +1458,16 @@ void reset(){
     for(int j=0;j<kOptions;j++)drop_word[j]=nullptr;
     nitro_note[0]=nitro_note[1]=nullptr;
     kb=false;kb_text[0]=0;kb_len=kb_chars=kb_caret=0;kb_shift=kb_page=0;kb_row=1;kb_col=0;kb_x=0.5f;kb_sx=kb_sy=0;
-    kb_field=kb_input=kb_pages=kb_hl=kb_measure=kb_bar=nullptr;kb_blink=kb_hold=0;kb_shown[0]=0;kb_style=-1;
+    kb_field=kb_input=kb_pages=kb_hl=kb_destination=kb_measure=kb_bar=nullptr;kb_blink=kb_hold=0;kb_shown[0]=0;kb_style=-1;
     dock=dock_mid=dock_end=title=clock=timer=timer_probe=tile_sub=tile_focus=rule=nullptr;std::snprintf(timer_shown,sizeof timer_shown,"\x01");probe_wait=0;timer_w=0;
     pill::preset(2);
     card=live_background=live_icon=live_time=live_eye=live_count=live_mic=nullptr;
     for(void*& w:live_time_probes)w=nullptr;
     for(void*& w:live_count_probes)w=nullptr;
     live_time_len=live_count_len=live_probe_wait=0;live_time_w=live_count_w=0;
-    live_cached_corner=-1;live_cached_width=-1;live_background_ready=false;live_image_path[0]=0;
+    live_ready_corner=-1;live_ready_width=-1;live_req_corner=-1;live_req_width=-1;
+    live_background_ready=false;live_io_in_flight=false;live_retry_at=0;live_retry_delay=kLiveRetryMin;
+    live_image_path[0]=0;
     live_io_state.store(0,std::memory_order_relaxed);live_io_req=LiveRasterReq{};live_io_res=LiveRasterRes{};
     live_want_gen=0;live_want_pending=false;live_want_req=LiveRasterReq{};
     for(int i=0;i<kRows;i++)row_bg[i]=row_avatar[i]=row_ring[i]=row_name[i]=row_icon[i]=nullptr;
@@ -1534,10 +1593,11 @@ bool build(Builder& b){
 
     // The keyboard, on top of everything (placed in render_kb).
     kb_field=image(b,{kKbX,kKbFieldY,kKbW,kKbFieldH},"kb_field");
-    kb_input=label(b,{kKbX+28,kKbFieldY+14,kKbW-56,46},30,3,kWhite);
+    kb_destination=label(b,{kKbX+28,kKbFieldY+3,kKbW-56,25},20,0,kDim);
+    kb_input=label(b,{kKbX+28,kKbFieldY+28,kKbW-56,40},30,3,kWhite);
     kb_pages=image(b,{kKbX,kKbY,kKbW,kKbH},"kb_lower");
     kb_hl=image(b,at,"kb_hl_1");
-    kb_measure=label(b,{kKbTextX,kKbFieldY+14,kKbW-56,46},kKbTextSize,3,Color{1,1,1,0});
+    kb_measure=label(b,{kKbTextX,kKbFieldY+28,kKbW-56,40},kKbTextSize,3,Color{1,1,1,0});
     kb_bar=image(b,at,"kb_caret");if(kb_bar)b.set_tint(kb_bar,kCoral);
 
     // Text is the overlay's job; pictures may be missing on a firmware without ImageBox.
@@ -1617,7 +1677,7 @@ void kb_move_caret(int dir){
 void kb_shift_key(){if(!kb_page)kb_shift=kb_shift==0?1:kb_shift==1?2:0;} // twice in a row: caps lock
 
 void kb_send(Builder& b){
-    if(!kb_len)return;
+    if(!kb_len||!kb_channel[0])return;
     if(!b.send_text(kb_text,kb_channel))return;
     kb_clear_draft_slot(kb_channel);
     kb_text[0]=0;kb_len=kb_chars=kb_caret=0;kb_shift=0;kb_page=0;
@@ -1666,6 +1726,10 @@ void kb_pad(std::uint32_t down,float lx,float ly,Builder& b){
     render_kb(b);
 }
 
+void mark_mentions_seen(Builder& b){
+    if(open&&!settings&&page==2&&chat.unseen>0){chat.unseen=0;b.send("seen");}
+}
+
 // The mini settings' buttons. ponytail: the D-pad only; the stick moves the call page's tiles.
 void settings_pad(std::uint32_t down,Builder& b){
     if(settings_help){
@@ -1709,7 +1773,7 @@ void settings_pad(std::uint32_t down,Builder& b){
                 if(option>=st.devices||std::strcmp(st.dev_addr[option],st.connected))b.send(command);}
             expanded=false;}
         render(b);return;}
-    if(down&kCircle){settings=false;render(b);return;}
+    if(down&kCircle){settings=false;mark_mentions_seen(b);render(b);return;}
     const int switch_tab=((down&kR1)?1:0)-((down&kL1)?1:0);
     if(switch_tab){tab=((tab+switch_tab)%kTabCount+kTabCount)%kTabCount;row=0;render(b);return;}
     const int n=rows_in(t);
@@ -1755,7 +1819,7 @@ void on_gesture(Gesture gesture,Builder& b){
 void set_page(int to,Builder& b){
     if(to!=page){reveal=2;pill_from=pill_x<0?pill_target():pill_x;slide_t=0;}
     page=to;
-    if(page==2&&chat.unseen>0){chat.unseen=0;b.send("seen");}
+    mark_mentions_seen(b);
     render(b);
 }
 
@@ -1767,6 +1831,7 @@ void open_kb(const char* channel,const char* name,Builder& b){
         kb_load_draft(next_chan);
         kb_shift=0;kb_page=0;
     }
+    if(!next_chan[0])return;
     kb=true;std::snprintf(kb_channel,sizeof kb_channel,"%s",next_chan);std::snprintf(kb_title,sizeof kb_title,"%s",next_name);
     kb_x=key_center(kb_row,kb_col);render(b);
 }
@@ -1778,7 +1843,7 @@ void chat_pad(std::uint32_t down,Builder& b){
         const int to=scroll+move<0?0:scroll+move>max_scroll()?max_scroll():scroll+move;
         if(to!=scroll){scroll=to;render(b);}}
     if((down&kTriangle)&&chat_ready())open_kb(chat.chan,chat.title,b);
-    if((down&kSquare)&&chat.focus[0]){b.send("chat back");chat.focus[0]=0;render(b);} // back to the call's chat (or the app's)
+    if((down&kSquare)&&(chat.focus[0]||pend_chan[0])&&b.send("chat back")){chat.focus[0]=pend_chan[0]=0;render(b);} // back to the call's chat (or the app's)
 }
 
 // Mentions: up/down select; Cross opens that chat (the core fetches it; the Chat tab waits for it).
@@ -1791,12 +1856,11 @@ void men_pad(std::uint32_t down,Builder& b){
         const Men& m=chat.men[men_sel];
         char command[64];
         if(std::snprintf(command,sizeof command,"chat %s %s",m.chan,m.id)>=48)return; // cmd.bin holds 47
-        b.send(command);
+        if(!b.send(command))return;
         std::snprintf(pend_chan,sizeof pend_chan,"%s",m.chan);
         char server[80],chan[80];split_place(m.place,server,sizeof server,chan,sizeof chan);
         std::snprintf(pend_title,sizeof pend_title,"%s",chan[0]?chan:m.name);
         std::snprintf(pend_sub,sizeof pend_sub,"%s",server[0]?server:"Direct message");
-        pend_until=frame_now+kPendFrames;
         scroll=0;last_focus[0]=0;
         set_page(1,b);}
 }
@@ -1805,7 +1869,7 @@ void on_pad(std::uint32_t down,float lx,float ly,Builder& b){
     if(!open||recording||record_release||combo_save)return;
     const bool repeated=down&kPadRepeat;down&=~kPadRepeat; // the engine's repeat of a held button
     if(kb){kb_pad(down,lx,ly,b);return;}
-    if(down&kOptionsButton){settings=!settings;settings_help=false;tab=row=0;expanded=false;render(b);return;}
+    if(down&kOptionsButton){settings=!settings;settings_help=false;tab=row=0;expanded=false;mark_mentions_seen(b);render(b);return;}
     if(settings){settings_pad(down,b);return;}
     if(down&kCircle){on_gesture(Gesture::Chord,b);return;}
     if(down&(kL1|kR1)){ // a held L1/R1 does not cycle the tabs: only new presses switch
@@ -1836,7 +1900,9 @@ void on_text(const char* line,Builder& b){
     if(now[0]&&now[1]&&now[2]&&now[3]>='0'&&now[3]<='9')std::memmove(now+3,now+4,std::strlen(now+4)+1);
     const bool same=!std::strcmp(now,seen);
     std::snprintf(seen,sizeof seen,"%s",now);
-    if(same&&!combo_save&&st.state!='x'){alive_at=frame_now;return;}
+    bool pending_expired=false;
+    for(const Pending& p:pending)if(p.until&&frame_now>=p.until){pending_expired=true;break;}
+    if(same&&!combo_save&&!pending_expired&&st.state!='x'){alive_at=frame_now;return;}
     const int hold=st.set[5];
     overlay::hook_diag::stage(overlay::hook_diag::text_feed,3); // state parse
     if(!parse(line,st))return;
@@ -1896,7 +1962,7 @@ void on_chat(const char* feed,Builder& b){
     men_sel=0;
     for(int i=0;i<chat.nmen;i++)if(!std::strcmp(chat.men[i].id,sel)){men_sel=i;break;}
     if(chat.nmen)std::snprintf(men_id,sizeof men_id,"%s",chat.men[men_sel].id);else{men_id[0]=0;men_top=0;}
-    if(open&&page==2&&chat.unseen>0){chat.unseen=0;b.send("seen");} // read as they come in
+    mark_mentions_seen(b); // read as they come in while Mentions is visible
     overlay::hook_diag::stage(overlay::hook_diag::chat_feed,5); // widget updates
     render(b);
     overlay::hook_diag::stage(overlay::hook_diag::chat_feed,6); // widget updates returned
@@ -1927,6 +1993,8 @@ void on_tick(std::uint64_t frame,Builder& b){
         b.set_rect(tab_on,{pill_x,kStripY+4,167,56});}
     if(reveal&&open&&!--reveal)render(b); // the content, laid out by now
     poll_live_io(b);
+    if(!open&&st.state!='x'&&st.live[0]&&!live_io_in_flight&&!live_want_pending&&live_retry_at&&frame_now>=live_retry_at)
+        place_live(b);
     if(live_probe_wait&&!open&&st.state!='x'&&st.live[0]&&!--live_probe_wait){
         float tw=0,cw=0;
         for(int i=0;i<10;i++){
@@ -1941,7 +2009,6 @@ void on_tick(std::uint64_t frame,Builder& b){
     if(probe_wait&&open&&!--probe_wait){ // the widest timer text, laid out by now
         const float w=b.text_width(timer_probe);
         if(w>0){timer_w=w;place_timer(b);}}
-    if(pend_chan[0]&&frame_now>=pend_until){pend_chan[0]=0;if(open)render(b);} // the chat never came: what the core shows
     if(kb&&open&&kb_bar){ // the caret blinks (0.5 s on, 0.5 s off) while no key is pressed
         if(++kb_blink>=30&&kb_blink%30==0)show(b,kb_bar,(kb_blink/30)%2==0);}
     if(st.state!='x'&&frame_now-alive_at>kStaleFrames){ // no beat: as if the core quit
@@ -1954,6 +2021,8 @@ bool pump_io(){
     if(live_io_state.load(std::memory_order_acquire)!=1)return false;
     live_io_res.ok=live_raster_io(live_io_req,live_io_res.path);
     live_io_res.gen=live_io_req.gen;
+    live_io_res.corner=live_io_req.corner;
+    live_io_res.width=live_io_req.width;
     live_io_state.store(2,std::memory_order_release);
     return true;
 }

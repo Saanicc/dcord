@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -150,12 +151,43 @@ class MixSource final : public IAudioSource
         {
             const std::size_t frames = static_cast<std::size_t>(n) / 8;
             m_pcm.assign(frames * 2, 0);
-            vau_ext_playback(VAU_EXT_BT, m_pcm.data(), frames);
+            const auto dequeued = vau_ext_playback(VAU_EXT_BT, m_pcm.data(), frames);
+            for (std::size_t i = 0; i < dequeued * 2; ++i)
+                m_callLevel.add(m_pcm[i] / 32768.0);
             m_callMix.process(buffer, m_pcm.data(), frames);
         }
         if (n > 0)
+        {
+            const int volume = prefs_get("headset_volume");
+            const float previousGain = m_volume.started ? m_volume.gain : headset_volume_gain(volume);
             headset_volume_apply_float(&m_volume, buffer, static_cast<std::size_t>(n) / 8, 2,
-                                       prefs_get("headset_volume"));
+                                       volume);
+            if (call)
+            {
+                for (int i = 0; i < n / 4; ++i) m_mixedLevel.add(buffer[i]);
+                m_gainMin = std::min(m_gainMin, std::min(previousGain, m_volume.gain));
+                m_gainMax = std::max(m_gainMax, std::max(previousGain, m_volume.gain));
+            }
+        }
+        if (call)
+        {
+            if (!m_levelSince) m_levelSince = now;
+            if (now - m_levelSince >= 10000000)
+            {
+                LOG("bt: call mix: dequeued %llu samples peak %.1f RMS %.1f dBFS, "
+                    "final %llu samples peak %.1f RMS %.1f dBFS, headset gain %.4f..%.4f",
+                    static_cast<unsigned long long>(m_callLevel.samples), m_callLevel.peakDb(), m_callLevel.rmsDb(),
+                    static_cast<unsigned long long>(m_mixedLevel.samples), m_mixedLevel.peakDb(), m_mixedLevel.rmsDb(),
+                    m_mixedLevel.samples ? m_gainMin : 0, m_gainMax);
+                resetLevels();
+                m_levelSince = now;
+            }
+        }
+        else
+        {
+            resetLevels();
+            m_levelSince = 0;
+        }
         return n;
     }
     bool restart() override
@@ -168,6 +200,30 @@ class MixSource final : public IAudioSource
     }
 
   private:
+    struct Level
+    {
+        double peak = 0, squares = 0;
+        std::uint64_t samples = 0;
+        void add(double sample)
+        {
+            peak = std::max(peak, std::abs(sample));
+            squares += sample * sample;
+            ++samples;
+        }
+        static double db(double level) { return level > 0 ? 20 * std::log10(level) : -INFINITY; }
+        double peakDb() const { return db(peak); }
+        double rmsDb() const { return db(samples ? std::sqrt(squares / samples) : 0); }
+    };
+    void resetLevels()
+    {
+        m_callLevel = {};
+        m_mixedLevel = {};
+        m_gainMin = 1;
+        m_gainMax = 0;
+    }
+    Level m_callLevel, m_mixedLevel;
+    std::int64_t m_levelSince = 0;
+    float m_gainMin = 1, m_gainMax = 0;
     BtAudioClock m_audioClock;
     IAudioSource& m_game;
     CallMix m_callMix;
@@ -605,6 +661,10 @@ class Radio
             for (;;)
             {
                 m_streamer.run(capturing || m_mix.call);
+                if (m_a2dp.peerReleased() && !m_stopSession && !m_wantSco && !m_resetA2dp && m_bt.linkUp())
+                {
+                    if (m_a2dp.resumeAfterPeerClose()) continue;
+                }
                 if (m_stopSession || !m_bt.linkUp() || (!m_wantSco && !m_resetA2dp))
                 {
                     break;

@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <time.h>
 
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "shared broker sequence must be lock-free");
 
@@ -39,24 +40,41 @@ struct sl_rpc {
 };
 static sl_broker *client;
 
-static int send_byte(int fd)
+static uint64_t rpc_ms(void)
 {
-    const uint8_t byte = 1;
-    ssize_t n;
-    do { n = send(fd, &byte, 1, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
-    return n == 1 ? 0 : -1;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
 }
-static int read_byte(int fd)
+
+static int transfer_byte(int fd, int sending, uint64_t deadline, int (*cancelled)(void))
 {
-    uint8_t byte;
-    ssize_t n;
-    do { n = recv(fd, &byte, 1, 0); } while (n < 0 && errno == EINTR);
-    return n == 1 && byte == 1 ? 0 : -1;
+    uint8_t byte = 1;
+    for (;;) {
+        // Observe stop/EOF while an operation runs, but consume its reply before cleanup.
+        // Only the supervisor can finish or restore an in-flight operation.
+        if (cancelled) (void)cancelled();
+        uint64_t now = rpc_ms();
+        if (now >= deadline) { errno = ETIMEDOUT; return -1; }
+        ssize_t n = sending ? send(fd, &byte, 1, MSG_DONTWAIT | MSG_NOSIGNAL) :
+                              recv(fd, &byte, 1, MSG_DONTWAIT);
+        if (n == 1) return byte == 1 ? 0 : -1;
+        if (!n) { errno = EPIPE; return -1; }
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return -1;
+        struct pollfd p = {.fd = fd, .events = sending ? POLLOUT : POLLIN};
+        uint64_t left = deadline - now;
+        if (poll(&p, 1, left > 25 ? 25 : (int)left) < 0 && errno != EINTR) return -1;
+    }
+}
+void sl_broker_set_cancel(int (*cancelled)(void))
+{
+    if (client) client->cancelled = cancelled;
 }
 int sl_broker_open(sl_broker *b)
 {
     memset(b, 0, sizeof *b);
     atomic_init(&b->context.restore_pending, 0);
+    b->timeout_ms = 15000; // one remote op: 1 s call + 2 s stop wait + restore; attach can take longer
     b->channel[0] = b->channel[1] = -1;
     b->shared = mmap(NULL, sizeof *b->shared, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (b->shared == MAP_FAILED) { b->shared = NULL; return -1; }
@@ -103,8 +121,9 @@ int64_t sl_broker_request(sl_inject *view, enum sl_rpc_op op, intptr_t address, 
                           size_t len, const uint64_t args[6], int save_fp, const char *name)
 {
     sl_broker *b = client;
-    if (!b || !b->shared || len > SL_RPC_BYTES || (len && !bytes)) return SL_CALL_ERROR;
+    if (!b || !b->shared || b->failed || len > SL_RPC_BYTES || (len && !bytes)) return SL_CALL_ERROR;
     if (name && strlen(name) >= sizeof ((struct request *)0)->name) return SL_CALL_ERROR;
+    if (b->cancelled && b->cancelled()) { errno = ECANCELED; return SL_CALL_ERROR; }
     struct sl_rpc *s = b->shared;
     struct request r = {.sequence = ++b->sequence, .op = op, .address = (uintptr_t)address,
                         .len = len, .save_fp = save_fp};
@@ -116,8 +135,16 @@ int64_t sl_broker_request(sl_inject *view, enum sl_rpc_op op, intptr_t address, 
     if (op == SL_RPC_WRITE && len) memcpy(s->bytes, bytes, len);
     s->request = r;
     atomic_store_explicit(&s->ready, r.sequence, memory_order_release);
-    if (send_byte(b->channel[1]) || read_byte(b->channel[1])) {
+    uint64_t deadline = rpc_ms() + b->timeout_ms;
+    if (transfer_byte(b->channel[1], 1, deadline, NULL) ||
+        transfer_byte(b->channel[1], 0, deadline, b->cancelled)) {
+        int error = errno;
+        // Never reuse the arena after abandoning a request; the supervisor may still own it.
+        b->failed = 1;
+        shutdown(b->channel[1], SHUT_RDWR);
         view->quarantined = 1; view->stage = "supervisor-channel-lost";
+        view->last_errno = error;
+        errno = error;
         return SL_CALL_ERROR;
     }
     if (atomic_load_explicit(&s->ready, memory_order_acquire) != 0 || s->request.sequence != r.sequence)
@@ -133,7 +160,7 @@ int sl_broker_poll(sl_broker *b, int timeout_ms)
     struct pollfd p = {.fd = b->channel[0], .events = POLLIN};
     int ready = poll(&p, 1, timeout_ms);
     if (ready <= 0) return ready < 0 && errno != EINTR ? -1 : 0;
-    if (read_byte(b->channel[0])) return -1;
+    if (transfer_byte(b->channel[0], 0, rpc_ms() + b->timeout_ms, NULL)) return -1;
     struct sl_rpc *s = b->shared;
     unsigned published = atomic_load_explicit(&s->ready, memory_order_acquire);
     // Immutable header snapshot: the worker is never allowed to replace the operation mid-call.
@@ -162,7 +189,7 @@ int sl_broker_poll(sl_broker *b, int timeout_ms)
     export_view(&s->view, c);
     s->result = result; s->error = error;
     atomic_store_explicit(&s->ready, 0, memory_order_release);
-    return send_byte(b->channel[0]); // EPIPE is normal after worker death; context stays here.
+    return transfer_byte(b->channel[0], 1, rpc_ms() + b->timeout_ms, NULL); // EPIPE is normal after worker death; context stays here.
 }
 int sl_broker_recover(sl_broker *b)
 {

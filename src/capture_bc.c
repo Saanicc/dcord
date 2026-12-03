@@ -226,7 +226,7 @@ static int hello_step(struct hello *c, const uint8_t token[CAP_TOKEN_BYTES])
     c->have += (size_t)n;
     if (c->have < sizeof c->bytes) return 0;
     cap_header h;
-    if (cap_parse_header(c->bytes, &h) || h.type != CAP_HELLO || h.len != 4 + CAP_TOKEN_BYTES ||
+    if (cap_parse_header(c->bytes, &h) || h.type != CAP_HELLO || h.flags || h.len != 4 + CAP_TOKEN_BYTES ||
         cap_get32(c->bytes + CAP_HEADER_BYTES) != CAP_VERSION) return -1;
     unsigned char diff = 0;
     for (unsigned i = 0; i < CAP_TOKEN_BYTES; i++)
@@ -434,6 +434,14 @@ const char *capture_run(const capture_params *p)
             if (have < CAP_HEADER_BYTES + h.len)
                 break;
             const uint8_t *body = in + CAP_HEADER_BYTES;
+            if ((h.type == CAP_VIDEO && (h.flags & ~CAP_KEY)) ||
+                (h.type == CAP_STATE && ((h.flags & ~CAP_PAUSED) || !h.len ||
+                    body[0] < CAP_STARTING || body[0] > CAP_ERROR ||
+                    (h.flags && body[0] != CAP_RECOVERING))) ||
+                (h.type != CAP_VIDEO && h.type != CAP_STATE && h.flags)) {
+                bad = 1;
+                break;
+            }
             switch (h.type) {
             case CAP_VIDEO:
                 if (!h.len || !profile_seen || !headers_seen) { bad = 1; break; }
@@ -457,7 +465,10 @@ const char *capture_run(const capture_params *p)
                     p->video(body, h.len, 0);
                 break;
             case CAP_PROFILE:
-                if (h.len == 16) {
+                if (h.len == 16 &&
+                    ((cap_get32(body) == 1280 && cap_get32(body + 4) == 720) ||
+                     (cap_get32(body) == 1920 && cap_get32(body + 4) == 1080)) &&
+                    (cap_get32(body + 8) == 30 || cap_get32(body + 8) == 60)) {
                     profile_seen = 1;
                     pthread_mutex_lock(&lock);
                     actual_w = (int)cap_get32(body), actual_h = (int)cap_get32(body + 4), actual_fps = (int)cap_get32(body + 8);

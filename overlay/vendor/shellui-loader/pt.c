@@ -421,12 +421,19 @@ pt_getlong(pid_t pid, intptr_t addr) {
 /* One budget for the whole call, not one budget per instruction. A failed
  * step may still be running: never restore until a stop is confirmed.
  * cleanup mode ignores the abort flag: it only releases resources that are
- * already allocated in the confirmed-stopped target. */
-static long
+ * already allocated in the confirmed-stopped target.
+ * out records completed-call r_rax separately from cancellation or restore failure
+ * so callers retain ownership of allocated remote mappings/descriptors. */
+static int
 pt_run_call(pid_t pid, struct reg* jmp_reg, const struct reg* bak_reg,
-            uint64_t deadline, int cleanup) {
+            uint64_t deadline, int cleanup, pt_call_result* out) {
   unsigned steps = 0;
   int failed = 0;
+  int regs_fresh = 1;
+  if(out) {
+    out->completed = 0;
+    out->value = -1;
+  }
   while(jmp_reg->r_rsp <= bak_reg->r_rsp) {
     const uint64_t now = pt_now_ms();
     if((!cleanup && overlay_cancelled()) || now >= deadline ||
@@ -443,13 +450,21 @@ pt_run_call(pid_t pid, struct reg* jmp_reg, const struct reg* bak_reg,
         g_pt_regs_dirty = 1;
         return -1;
       }
+      // The final remote step may have already completed before timeout/cancellation fired.
+      if(pt_getregs(pid, jmp_reg))
+        regs_fresh = 0;
       failed = 1;
       break;
     }
     if(pt_getregs(pid, jmp_reg)) {
+      regs_fresh = 0;
       failed = 1;
       break;
     }
+  }
+  if(regs_fresh && jmp_reg->r_rsp > bak_reg->r_rsp && out) {
+    out->completed = 1;
+    out->value = jmp_reg->r_rax;
   }
   if((!cleanup && overlay_cancelled()) || pt_now_ms() >= deadline)
     failed = 1;
@@ -457,16 +472,20 @@ pt_run_call(pid_t pid, struct reg* jmp_reg, const struct reg* bak_reg,
     g_pt_regs_dirty = 1;
     return -1;
   }
-  return failed ? -1 : jmp_reg->r_rax;
+  return failed ? -1 : 0;
 }
 
 
-long
-pt_call(pid_t pid, intptr_t addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+int
+pt_call_ex(pid_t pid, intptr_t addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, pt_call_result* out) {
   const uint64_t deadline = pt_now_ms() + PT_CALL_TIMEOUT_MS;
   struct reg jmp_reg;
   struct reg bak_reg;
 
+  if(out) {
+    out->completed = 0;
+    out->value = -1;
+  }
   if(overlay_cancelled() || g_pt_regs_dirty) return -1;
 
   if(pt_getregs(pid, &bak_reg)) {
@@ -488,16 +507,28 @@ pt_call(pid_t pid, intptr_t addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     return -1;
   }
 
-  return pt_run_call(pid, &jmp_reg, &bak_reg, deadline, 0);
+  return pt_run_call(pid, &jmp_reg, &bak_reg, deadline, 0, out);
 }
 
-static long
+long
+pt_call(pid_t pid, intptr_t addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+  pt_call_result res = {0, -1};
+  if(pt_call_ex(pid, addr, a0, a1, a2, a3, a4, a5, &res) != 0)
+    return -1;
+  return res.value;
+}
+
+static int
 pt_syscall_run(pid_t pid, int sysno, uint64_t deadline, int cleanup,
-               const uint64_t args[6]) {
+               const uint64_t args[6], pt_call_result* out) {
   intptr_t addr = pt_resolve(pid, "HoLVWNanBBc");
   struct reg jmp_reg;
   struct reg bak_reg;
 
+  if(out) {
+    out->completed = 0;
+    out->value = -1;
+  }
   if(!addr) {
     return -1;
   } else {
@@ -523,28 +554,34 @@ pt_syscall_run(pid_t pid, int sysno, uint64_t deadline, int cleanup,
     return -1;
   }
 
-  return pt_run_call(pid, &jmp_reg, &bak_reg, deadline, cleanup);
+  return pt_run_call(pid, &jmp_reg, &bak_reg, deadline, cleanup, out);
+}
+
+int
+pt_syscall_ex(pid_t pid, int sysno, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, pt_call_result* out) {
+  if(out) {
+    out->completed = 0;
+    out->value = -1;
+  }
+  if(overlay_cancelled() || g_pt_regs_dirty) return -1;
+
+  const uint64_t args[6] = {a0, a1, a2, a3, a4, a5};
+  return pt_syscall_run(pid, sysno, pt_now_ms() + PT_CALL_TIMEOUT_MS, 0, args, out);
 }
 
 long
 pt_syscall(pid_t pid, int sysno, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
-
-  long rc;
-
-  if(overlay_cancelled() || g_pt_regs_dirty) return -1;
-
-  const uint64_t args[6] = {a0, a1, a2, a3, a4, a5};
-  rc = pt_syscall_run(pid, sysno, pt_now_ms() + PT_CALL_TIMEOUT_MS, 0, args);
-
-  return rc;
+  pt_call_result res = {0, -1};
+  if(pt_syscall_ex(pid, sysno, a0, a1, a2, a3, a4, a5, &res) != 0)
+    return -1;
+  return res.value;
 }
 
 /* Cleanup-only syscall: the watchdog abort refuses all new work, but the
  * target is stopped and known descriptors/mappings must still be released. */
 long
 pt_cleanup_syscall(pid_t pid, int sysno, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
-
-  long rc;
+  pt_call_result res = {0, -1};
 
   /* After the abort (80 s) every cleanup call shares one window, so the
    * loader detaches before the watchdog's 90 s kill. */
@@ -561,17 +598,27 @@ pt_cleanup_syscall(pid_t pid, int sysno, uint64_t a0, uint64_t a1, uint64_t a2, 
   if(g_pt_regs_dirty) return -1;
 
   const uint64_t args[6] = {a0, a1, a2, a3, a4, a5};
-  rc = pt_syscall_run(pid, sysno, deadline, 1, args);
+  if(pt_syscall_run(pid, sysno, deadline, 1, args, &res) != 0)
+    return -1;
 
-  return rc;
+  return res.value;
+}
+
+int
+pt_mmap_ex(pid_t pid, intptr_t addr, size_t len, int prot, int flags,
+	   int fd, off_t off, pt_call_result* out) {
+  return pt_syscall_ex(pid, SYS_mmap, (uint64_t)addr, (uint64_t)len,
+                       (uint64_t)prot, (uint64_t)flags,
+                       (uint64_t)(int64_t)fd, (uint64_t)off, out);
 }
 
 intptr_t
 pt_mmap(pid_t pid, intptr_t addr, size_t len, int prot, int flags,
 	int fd, off_t off) {
-  return pt_syscall(pid, SYS_mmap, (uint64_t)addr, (uint64_t)len,
-                    (uint64_t)prot, (uint64_t)flags,
-                    (uint64_t)(int64_t)fd, (uint64_t)off);
+  pt_call_result res = {0, -1};
+  if(pt_mmap_ex(pid, addr, len, prot, flags, fd, off, &res) != 0)
+    return -1;
+  return (intptr_t)res.value;
 }
 
 int
@@ -602,8 +649,17 @@ pt_mprotect(pid_t pid, intptr_t addr, size_t len, int prot) {
 #ifndef PT_HOST_TEST
 
 int
+pt_socket_ex(pid_t pid, int domain, int type, int protocol, pt_call_result* out) {
+  return pt_syscall_ex(pid, SYS_socket, (uint64_t)domain, (uint64_t)type,
+                       (uint64_t)protocol, 0, 0, 0, out);
+}
+
+int
 pt_socket(pid_t pid, int domain, int type, int protocol) {
-  return (int)pt_syscall(pid, SYS_socket, domain, type, protocol, 0, 0, 0);
+  pt_call_result res = {0, -1};
+  if(pt_socket_ex(pid, domain, type, protocol, &res) != 0)
+    return -1;
+  return (int)res.value;
 }
 
 int
@@ -644,9 +700,22 @@ pt_rdup(pid_t pid, pid_t other_pid, int fd) {
 }
 
 int
-pt_pipe(pid_t pid, intptr_t pipefd) {
+pt_pipe_ex(pid_t pid, intptr_t pipefd, pt_call_result* out) {
   intptr_t faddr = pt_resolve(pid, "-Jp7F+pXxNg");
-  return (int)pt_call(pid, faddr, pipefd, 0, 0, 0, 0, 0);
+  if(out) {
+    out->completed = 0;
+    out->value = -1;
+  }
+  if(!faddr) return -1;
+  return pt_call_ex(pid, faddr, (uint64_t)pipefd, 0, 0, 0, 0, 0, out);
+}
+
+int
+pt_pipe(pid_t pid, intptr_t pipefd) {
+  pt_call_result res = {0, -1};
+  if(pt_pipe_ex(pid, pipefd, &res) != 0)
+    return -1;
+  return (int)res.value;
 }
 
 int

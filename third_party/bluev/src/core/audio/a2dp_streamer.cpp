@@ -2,6 +2,8 @@
 #include "core/audio/a2dp_streamer.hpp"
 
 #include <vector>
+#include <algorithm>
+#include <cmath>
 
 #include "core/audio/pcm_fifo.hpp"
 #include "core/audio/resampler.hpp"
@@ -82,6 +84,12 @@ class StreamRun
     LinearResampler m_resampler;
 
     bool m_capturing;
+    bool m_wasSuspended = false;
+    std::uint64_t m_paceAt = 0;
+    std::int64_t m_paceSamples = 0;
+    double m_pcmPeak = 0, m_pcmSquares = 0;
+    std::uint64_t m_pcmSamples = 0;
+    long m_lastConfirmed = 0, m_lastAssumed = 0;
     std::uint64_t m_streamStart = 0, m_rateT = 0, m_fillRef = 0, m_waitUntil = 0, m_lastStats = 0, m_lastPublish = 0;
     int m_ratePackets = 0, m_pps = 0;
     std::int64_t m_filled = 0, m_sentSamples = 0, m_trimmed = 0, m_sendDrops = 0;
@@ -210,6 +218,7 @@ bool StreamRun::sendPackets(std::uint32_t& pollMs)
         return true;
     }
     m_bt.poll(0); // handle queued completion reports before canSend() assumes any
+    if (m_session.suspended() || m_session.peerReleased() || m_media.closed || m_session.stopRequested()) return true;
     if (!m_bt.canSend())
     {
         return true;
@@ -218,8 +227,8 @@ bool StreamRun::sendPackets(std::uint32_t& pollMs)
     {
         int off = kMediaHeaderBytes;
 
-        if (static_cast<long>((m_clock.nowMs() - m_streamStart) + 25) <
-                m_sentSamples * 1000 / static_cast<long>(m_sc.rate) &&
+        if (static_cast<long>((m_clock.nowMs() - m_paceAt) + 25) <
+                (m_sentSamples - m_paceSamples) * 1000 / static_cast<long>(m_sc.rate) &&
             queueMs() < 80)
         {
             break; // more than 25 ms ahead of the clock, and not short of data: wait
@@ -231,6 +240,14 @@ bool StreamRun::sendPackets(std::uint32_t& pollMs)
 
         for (int f = 0; f < m_framesPerPacket; f++)
         {
+            const auto* pcm = m_fifo.data() + f * (m_codesize / 2);
+            for (std::size_t i = 0; i < m_codesize / 2; ++i)
+            {
+                const double sample = pcm[i] / 32768.0;
+                m_pcmPeak = std::max(m_pcmPeak, std::abs(sample));
+                m_pcmSquares += sample * sample;
+                ++m_pcmSamples;
+            }
             ssize_t written = 0;
             const ssize_t r =
                 sbc_encode(&m_enc, m_fifo.data() + f * (m_codesize / 2), m_codesize, m_pkt + off, m_framelen, &written);
@@ -272,7 +289,8 @@ bool StreamRun::sendPackets(std::uint32_t& pollMs)
         {
             break; // not enough left for another packet
         }
-    } while (m_bt.canSend());
+    } while (!m_session.suspended() && !m_session.peerReleased() && !m_media.closed &&
+             !m_session.stopRequested() && !m_bt.cancelled() && !m_bt.linkLost() && m_bt.canSend());
     return true;
 }
 
@@ -300,13 +318,21 @@ void StreamRun::publishNumbers()
 
 void StreamRun::logStatus()
 {
+    const auto dbfs = [](double level) { return level > 0 ? 20 * std::log10(level) : -INFINITY; };
+    const auto confirmed = m_bt.completionsConfirmed(), assumed = m_bt.completionsAssumed();
     logLine("stream: %d packets, %d capture records, queue %d ms, trimmed %ld, send drops %ld, overruns %ld, "
             "restarts %d, %s, credits %d, completions assumed %ld, reports missing %ld, "
-            "other links %ld",
+            "other links %ld, encoder PCM peak %.1f RMS %.1f dBFS, window completions confirmed %ld assumed %ld",
             m_packets, m_records, queueMs(), static_cast<long>(m_trimmed), static_cast<long>(m_sendDrops), m_audio.overruns(),
             m_restarts,
             m_capturing ? "capturing" : "waiting for audio", m_bt.credits(), m_bt.completionsAssumed(),
-            m_bt.reportsMissing(), m_bt.otherTraffic());
+            m_bt.reportsMissing(), m_bt.otherTraffic(), dbfs(m_pcmPeak),
+            dbfs(m_pcmSamples ? std::sqrt(m_pcmSquares / m_pcmSamples) : 0),
+            confirmed - m_lastConfirmed, assumed - m_lastAssumed);
+    m_pcmPeak = m_pcmSquares = 0;
+    m_pcmSamples = 0;
+    m_lastConfirmed = confirmed;
+    m_lastAssumed = assumed;
 }
 
 bool StreamRun::run()
@@ -317,16 +343,22 @@ bool StreamRun::run()
     }
     logLine("sbc: %zu-byte frames, %d per packet (%d ms)", m_framelen, m_framesPerPacket,
             m_framesTarget * 1000 / static_cast<int>(m_sc.rate));
-    logLine("stream: to %s, %d Hz, bitpool %d", m_bt.peerName().c_str(), m_sc.rate, m_sc.bitpool);
+    logLine("stream: to %s, %d Hz, bitpool %d, media CID ours %#x theirs %#x, MTU %u, generation %llu",
+            m_bt.peerName().c_str(), m_sc.rate, m_sc.bitpool, m_media.ourCid, m_media.theirCid,
+            m_media.theirMtu, static_cast<unsigned long long>(m_session.streamGeneration()));
     notify("Streaming to %s", m_bt.peerName().c_str());
 
     m_streamStart = m_clock.nowMs();
+    m_paceAt = m_streamStart;
+    m_lastConfirmed = m_bt.completionsConfirmed();
+    m_lastAssumed = m_bt.completionsAssumed();
+    m_wasSuspended = m_session.suspended();
     m_rateT = m_streamStart;
     m_fillRef = m_capturing ? 0 : m_streamStart;
     m_waitUntil = m_capturing ? 0 : m_streamStart;
     m_lastStats = m_streamStart;
 
-    while (!m_bt.cancelled() && !m_bt.linkLost() && !m_media.closed && !m_session.stopRequested())
+    while (!m_bt.cancelled() && !m_bt.linkLost() && !m_media.closed && !m_session.peerReleased() && !m_session.stopRequested())
     {
         if (m_capturing)
         {
@@ -337,6 +369,38 @@ bool StreamRun::run()
             feedSilenceAndRestart();
         }
 
+        if (m_session.suspended())
+        {
+            m_wasSuspended = true;
+            m_session.resumeIfSuspended(m_capturing);
+            m_fifo.clear();
+            if (m_session.suspended())
+            {
+                publishNumbers();
+                if (m_clock.nowMs() - m_lastStats >= 10000)
+                {
+                    m_lastStats = m_clock.nowMs();
+                    logStatus();
+                }
+                m_bt.poll(20);
+                continue;
+            }
+        }
+        if (m_wasSuspended)
+        {
+            // Discard paused audio and rebase pacing without resetting RTP time.
+            m_fifo.clear();
+            m_resampler = LinearResampler(m_sc.rate);
+            m_paceAt = m_fillRef = m_clock.nowMs();
+            m_paceSamples = m_sentSamples;
+            m_filled = 0;
+            m_waitUntil = m_fillRef;
+            m_failSince = 0;
+            m_rateT = m_paceAt;
+            m_ratePackets = m_packets;
+            m_pps = 0;
+            m_wasSuspended = false;
+        }
         // trim the fifo if it grew past the target latency
         // ponytail: cut once down to half the limit (50 ms) with a 5 ms crossfade
         if (m_framesTarget > 0 && m_fifo.size() > m_trimLimit)

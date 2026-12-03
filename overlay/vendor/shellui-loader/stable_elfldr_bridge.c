@@ -260,16 +260,33 @@ static intptr_t commonfps_stable_elfldr_load_validated(pid_t pid, uint8_t* elf, 
     const int prot = PROT_READ | PROT_WRITE;
     ctx.base_addr = 0;
 
-    ctx.base_addr = pt_mmap(
+    pt_call_result map_res = {0, -1};
+    const int map_rc = pt_mmap_ex(
         pid,
         ctx.base_addr,
         ctx.base_size,
         prot,
         flags,
         -1,
-        0);
-    if (ctx.base_addr == -1)
+        0,
+        &map_res);
+    if (map_res.completed && map_res.value > 0) {
+        ctx.base_addr = (intptr_t)map_res.value;
+        /* Publish ownership immediately so callers retain it if cleanup fails or regs are dirty. */
+        *base = ctx.base_addr;
+        *size = ctx.base_size;
+    }
+    if (map_rc != 0 || ctx.base_addr <= 0) {
+        if (ctx.base_addr > 0 && !pt_regs_dirty()) {
+            if (pt_munmap_cleanup(pid, ctx.base_addr, ctx.base_size) == 0) {
+                *base = 0;
+                *size = 0;
+            } else {
+                puts("ELF loader: failed mapping cleanup");
+            }
+        }
         return 0;
+    }
 
     if (commonfps_trace_continue(pid) != 0)
         error = -1;
@@ -326,8 +343,12 @@ static intptr_t commonfps_stable_elfldr_load_validated(pid_t pid, uint8_t* elf, 
         if (g_trace_continued && !g_trace_stopped)
             (void)commonfps_trace_stop(pid);
         if ((!g_trace_continued || g_trace_stopped) && !pt_regs_dirty()) {
-            if (pt_munmap_cleanup(pid, ctx.base_addr, ctx.base_size))
+            if (pt_munmap_cleanup(pid, ctx.base_addr, ctx.base_size) == 0) {
+                *base = 0;
+                *size = 0;
+            } else {
                 puts("ELF loader: failed mapping cleanup");
+            }
         } else {
             puts("ELF loader: uncertain target state; retaining mapping");
         }
@@ -368,7 +389,10 @@ intptr_t commonfps_stable_elfldr_load(pid_t pid, const uint8_t* elf, size_t elf_
     g_trace_continued = g_trace_stopped = false;
     g_import_resolved = g_import_unresolved = 0;
     g_first_unresolved[0] = '\0';
-    if (!base || !size || !elf_image_valid(elf, elf_size, PAGE_SIZE)) return 0;
+    if (!base || !size) return 0;
+    *base = 0;
+    *size = 0;
+    if (!elf_image_valid(elf, elf_size, PAGE_SIZE)) return 0;
     /* Table offsets are aligned; malloc also aligns a possibly unaligned input blob. */
     uint8_t* aligned = malloc(elf_size);
     if (!aligned) return 0;

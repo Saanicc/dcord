@@ -113,6 +113,15 @@ inline bool remove_hook(Hook& h,ProtectionQuery query){
     if(removed)h.installed=false;
     return removed&&protected_ok;
 }
+// Only safe when target bytes were never patched: never unmap a trampoline
+// that a concurrent CPU could still be entering.
+inline void discard_uninstalled_hook(Hook& h,MunmapCall do_munmap){
+    if(h.was_installed||!h.trampoline)return;
+    void* tramp=h.trampoline;
+    h.trampoline=nullptr;
+    h.target=nullptr;
+    if(do_munmap&&h.page_size)do_munmap(tramp,h.page_size);
+}
 // Keep a published trampoline mapped after removal: a CPU can already be
 // entering the hook before its in-flight counter becomes visible.
 }

@@ -19,6 +19,9 @@
 #include <cstdlib>
 #include <cerrno>
 #include <cstdarg>
+#ifdef OVERLAY_APP_LAB
+#include <dirent.h>
+#endif
 #ifndef OVERLAY_BUILD
 #define OVERLAY_BUILD 0ULL
 #endif
@@ -200,6 +203,25 @@ static int run(){
     (void)write_file(parent_dir,"stop.bin",r.token);note("deadline/stop; worker has independent deadline; inspect overlay-worker.log");return 1;
 }
 static void stop(int){overlay_cancel();}
+#ifdef OVERLAY_APP_LAB
+// Prune abandoned lab rasters outside the worker so worker imports stay minimal.
+static void prune_abandoned_lab_files(){
+    char dir_path[256];
+    if(!path(dir_path,sizeof dir_path,parent_dir,"lab"))return;
+    DIR* dir=opendir(dir_path);if(!dir)return;
+    for(unsigned i=0;i<512;i++){
+        const dirent* entry=readdir(dir);if(!entry)break;
+        const char* name=entry->d_name;
+        if(std::strncmp(name,"pill_",5)!=0)continue;
+        const std::size_t n=std::strlen(name);
+        const bool is_png=(n>9&&!std::strcmp(name+n-4,".png"))||(n>13&&!std::strcmp(name+n-8,".png.tmp"));
+        if(!is_png)continue;
+        char file[320];
+        if(path(file,sizeof file,dir_path,name))(void)std::remove(file);
+    }
+    closedir(dir);
+}
+#endif
 #if OVERLAY_MODE!=5 // the service runs its loader in its own process (main)
 static void* thread_main(void*){return reinterpret_cast<void*>(std::intptr_t(run()));}
 #endif
@@ -233,6 +255,9 @@ int main(){
     const auto legacy=probe_legacy_locks();
     if(legacy==LegacyLocks::unavailable){note("REFUSED: cannot check legacy overlay lock");return 1;}
     if(legacy==LegacyLocks::busy){note("REFUSED: legacy overlay still running; reload the home screen or reboot");return 1;}
+#endif
+#ifdef OVERLAY_APP_LAB
+    prune_abandoned_lab_files();
 #endif
     std::signal(SIGTERM,stop);std::signal(SIGINT,stop);
 #if OVERLAY_MODE==5
