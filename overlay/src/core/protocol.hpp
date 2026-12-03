@@ -113,7 +113,15 @@ inline bool valid(const Request& r,int pid,std::uint64_t build,std::uint64_t epo
     for(unsigned i=0;i<FunctionCount;i++)if(!address(r.functions[i])&&!((optional(i)||r.mode==Mode::AudioProbe)&&!r.functions[i]))return false;
     return true;
 }
+// GCC flags this checked snprintf as possible truncation once tests override the directories.
+#if defined(__GNUC__)&&!defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-truncation"
+#endif
 inline bool path(char* out,std::size_t n,const char* dir,const char* file){int rc=std::snprintf(out,n,"%s/%s",dir,file);return rc>=0&&std::size_t(rc)<n;}
+#if defined(__GNUC__)&&!defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 inline bool read_regular(const char* p,void* out,std::size_t cap,std::size_t& got,bool exact_eof){
     got=0;
     int fd=open(p,O_RDONLY|O_NONBLOCK|O_NOFOLLOW);
