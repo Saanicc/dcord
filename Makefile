@@ -355,7 +355,7 @@ $(HOST_BUILD)/bt-bounds-test: tests/bt_bounds.cpp $(HOST_BUILD)/src/resample.o s
 		-o $@ $< $(BT_BOUNDS_SUPPORT) $(BT_BOUNDS_SBC) $(HOST_BUILD)/src/resample.o -lm $(HOST_LDFLAGS)
 
 
-BT_SESSION_INPUTS := $(BLUEV)/src/core/audio/a2dp_session.cpp src/bt/hfp_sdp.hpp $(addprefix $(BLUEV)/src/core/bluetooth/,bt_stack.cpp bt_stack_events.cpp bt_stack_l2cap.cpp bt_stack_link.cpp usb_hci_transport.cpp hci_packet_queue.cpp)
+BT_SESSION_INPUTS := $(BLUEV)/src/core/audio/a2dp_session.hpp $(BLUEV)/src/core/bluetooth/l2cap_reassembler.hpp $(BLUEV)/src/core/audio/avdtp.cpp $(BLUEV)/src/core/audio/avdtp.hpp $(BLUEV)/src/core/bluetooth/bt_stack_inquiry.cpp $(BLUEV)/src/core/audio/a2dp_session.cpp src/bt/hfp_sdp.hpp $(addprefix $(BLUEV)/src/core/bluetooth/,bt_stack.cpp bt_stack_events.cpp bt_stack_l2cap.cpp bt_stack_link.cpp usb_hci_transport.cpp hci_packet_queue.cpp)
 $(HOST_BUILD)/bt-session-test: tests/bt_session.cpp $(HOST_BUILD)/src/resample.o $(BT_SESSION_INPUTS) $(BT_BOUNDS_SUPPORT) $(BT_BOUNDS_INPUTS) src/bt/aacp_mic.cpp src/bt/aacp_mic.hpp src/bt/aacp_control.hpp $(BLUEV)/src/platform/ps5/ugen_device.cpp $(BLUEV)/src/platform/ps5/ugen_device.hpp $(BLUEV)/src/core/hfp/iso.hpp $(wildcard tests/usb_stubs/dev/usb/*.h) $(wildcard $(BLUEV)/src/core/ports/*.hpp) $(BLUEV)/src/core/bluetooth/usb_hci_transport.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) \

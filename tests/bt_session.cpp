@@ -24,6 +24,9 @@ int fakeUsbIoctl(int, unsigned long, ...);
 #include "../src/bt/hfp_ag.cpp"
 #include "../src/bt/aacp_mic.cpp"
 #include "../third_party/bluev/src/core/audio/a2dp_session.cpp"
+#include "../third_party/bluev/src/core/audio/avdtp.cpp"
+#include "../third_party/bluev/src/core/audio/a2dp_params.cpp"
+#include "../third_party/bluev/src/core/bluetooth/bt_stack_inquiry.cpp"
 #define ioctl fakeUsbIoctl
 #include "../third_party/bluev/src/platform/ps5/ugen_device.cpp"
 #undef ioctl
@@ -82,7 +85,6 @@ void notify(const char* format, ...) {
 bool BtStack::start() { ++reopens; return true; }
 void BtStack::setScan(int) {}
 
-void BtStack::onInquiryRecord(const std::uint8_t*, std::int32_t, const std::uint8_t*, int) {}
 void BtStack::onSyncConnectionComplete(const std::uint8_t*) {}
 }
 struct Clock : IClock {
@@ -121,10 +123,11 @@ struct Transport : IHciTransport {
     std::string describe(const char*) override { return {}; }
 };
 struct Bonds : IBondStore {
+    int saves = 0, removes = 0;
     bool hasKey(const BdAddr&, const BdAddr&) override { return false; }
     bool loadKey(const BdAddr&, const BdAddr&, BondKey&) override { return false; }
-    bool saveKey(const BdAddr&, const BondKey&) override { return true; }
-    void removeKey(const BdAddr&, const BdAddr&) override {}
+    bool saveKey(const BdAddr&, const BondKey&) override { ++saves; return true; }
+    void removeKey(const BdAddr&, const BdAddr&) override { ++removes; }
     std::string loadName(const BdAddr&) override { return {}; }
     void saveName(const BdAddr&, const std::string&) override {}
     std::vector<BondEntry> list(const BdAddr&) override { return {}; }
@@ -242,7 +245,7 @@ static void security()
     channel.configured = channel.up = false;
     const std::uint8_t configure[] = {0x46, 0, 0, 0, 0, 0};
     f.bt.onConfigureRequest(8, configure, 4);
-    f.bt.onConfigureResponse(configure);
+    f.bt.onConfigureResponse(configure, sizeof configure);
     assert(!channel.configured && !channel.up);
     f.bt.m_authDone = true;
     f.bt.m_authStatus = 5;
@@ -687,8 +690,473 @@ static void trackedRecovery()
     assert(!messages.empty() && messages.back() == "BlueV: turn the device off and on, then try again");
 }
 
+static void discoveryHintsAndBonds()
+{
+    Fixture f;
+    for (unsigned major : {0u, 1u, 2u, 4u, 31u})
+    {
+        std::uint8_t record[13] = {};
+        record[0] = static_cast<std::uint8_t>(major + 1);
+        record[9] = static_cast<std::uint8_t>(major);
+        f.bt.onInquiryRecord(record, -40, nullptr, 0);
+    }
+    assert(f.bt.devices().size() == 5);
+    auto& device = f.bt.m_devices[0];
+    device.name = "TV webos BRAVIA headset"; device.classOfDevice = 0x040c;
+    f.bt.m_target = device.address;
+    std::uint8_t key[23] = {};
+    std::copy(device.address.begin(), device.address.end(), key);
+    std::fill(key + 6, key + 22, 0xa5);
+    f.bt.onLinkKeyNotification(key);
+    assert(f.bonds.saves == 1 && f.bonds.removes == 0 && f.bt.m_key.have);
+    key[0] ^= 0x80; // ownership gate unchanged
+    f.bt.onLinkKeyNotification(key);
+    assert(f.bonds.saves == 1 && f.bonds.removes == 0);
+    // P3-1: a dense room must not fill the old 16-entry scan cap before a headset appears.
+    for (unsigned i = 0; i < 58; ++i)
+    {
+        std::uint8_t record[13] = {}; record[0] = static_cast<std::uint8_t>(i); record[1] = 1;
+        f.bt.onInquiryRecord(record, -40, nullptr, 0);
+    }
+    std::uint8_t headset[13] = {}; headset[0] = 0xfe; headset[9] = 4;
+    f.bt.onInquiryRecord(headset, -40, nullptr, 0);
+    assert(f.bt.devices().size() == 64 && f.bt.devices().back().address[0] == 0xfe);
+    headset[0] = 0xff; f.bt.onInquiryRecord(headset, -40, nullptr, 0);
+    assert(f.bt.devices().size() == 64); // storage remains bounded
+}
+
+static void configurationCounteroffers()
+{
+    Fixture f;
+    L2Channel ch{"counteroffer", 0x46}; ch.psm = 3; ch.accept(0x44);
+    f.bt.addChannel(ch, {});
+    const std::uint8_t mtu[] = {0x46,0,0,0,1,0,1,2,0x80,0};
+    f.bt.onConfigureResponse(mtu, sizeof mtu);
+    assert(!ch.up && ch.configRetry && ch.receiveMtu == 128);
+    auto oversized = std::vector<std::uint8_t>(mtu, mtu + sizeof mtu);
+    oversized[8] = oversized[9] = 0xff;
+    f.bt.onConfigureResponse(oversized.data(), oversized.size());
+    assert(ch.receiveMtu == L2capReassembler::kMaxPayload);
+    const std::uint8_t truncated[] = {0x46,0,0,0,1,0,1,2,0x80};
+    ch.receiveMtu = 128; ch.configRetry = false;
+    f.bt.onConfigureResponse(truncated, sizeof truncated);
+    assert(ch.receiveMtu == 128 && !ch.configRetry);
+    const std::uint8_t unknown[] = {0x46,0,0,0,3,0,1,2,0,0};
+    f.bt.onConfigureResponse(unknown, sizeof unknown);
+    assert(ch.omitMtu && ch.configRetry);
+    ch.configRetry = false;
+    const std::uint8_t pending[] = {0x46,0,0,0,4,0};
+    f.bt.onConfigureResponse(pending, sizeof pending);
+    assert(ch.configPending && !ch.up && !ch.configRetry);
+    const std::uint8_t continued[] = {0x46,0,1,0,0,0};
+    f.bt.onConfigureResponse(continued, sizeof continued);
+    assert(!ch.up);
+    const std::uint8_t accepted[] = {0x46,0,0,0,0,0};
+    f.bt.onConfigureResponse(accepted, sizeof accepted);
+    assert(ch.up && !ch.configPending);
+
+    // Exercise actual outgoing retries, not only the parser's state.
+    ch.reset(); ch.psm = 3; ch.accept(0x44);
+    unsigned requests = 0;
+    f.transport.onPump = [&] {
+        f.clock.now += 100;
+        if (f.transport.sent.empty()) return;
+        const auto& packet = f.transport.sent.back();
+        if (packet.size() < 16 || packet[8] != 4) return;
+        ++requests;
+        if (requests == 1)
+        {
+            assert(getLe16(packet.data() + 18) == 672);
+            f.bt.onConfigureResponse(mtu, sizeof mtu);
+        }
+        else if (requests == 2)
+        {
+            assert(getLe16(packet.data() + 18) == 128);
+            f.bt.onConfigureResponse(unknown, sizeof unknown);
+        }
+        else
+        {
+            assert(packet.size() == 16); // rejected option omitted
+            f.bt.onConfigureResponse(accepted, sizeof accepted); ch.configured = true;
+        }
+    };
+    assert(f.bt.configureChannel(ch) && requests == 3);
+    Fixture waiting;
+    L2Channel waitingChannel{"pending", 0x46}; waitingChannel.psm = 3; waitingChannel.accept(0x44);
+    waiting.bt.addChannel(waitingChannel, {});
+    waiting.transport.onPump = [&] {
+        waiting.clock.now += 1000;
+        waiting.bt.onConfigureResponse(pending, sizeof pending);
+    };
+    assert(!waiting.bt.configureChannel(waitingChannel));
+    assert(waiting.transport.sent.size() == 1); // no periodic retransmit while pending; deadline retained
+}
+
+static void avdtpLifecycle()
+{
+    Fixture f;
+    A2dpSession session(f.bt, f.clock);
+    session.m_sig.theirCid = 0x44;
+    session.m_peerConfigured = session.m_peerOpened = session.m_peerStarted = true;
+    session.m_activeCaps = 0x28281511;
+    const auto signal = [&](std::uint8_t code) {
+        const std::uint8_t packet[] = {0, code, 4, 7, 0};
+        session.onSignal(packet, sizeof packet);
+        assert(!f.transport.sent.empty());
+        return f.transport.sent.back();
+    };
+    auto response = signal(avdtp::kGetConfiguration);
+    assert(response.size() == 20 && response[8] == 2 && response[9] == 4);
+    assert(response[16] == 0x11 && response[17] == 0x15);
+    for (int i = 0; i < 2; ++i)
+    {
+        response = signal(avdtp::kSuspend); // AirPods 0x09
+        assert(response[8] == 2 && session.suspended() && !session.m_peerStarted);
+    }
+    signal(avdtp::kStart);
+    assert(!session.suspended() && session.m_peerStarted);
+    response = signal(avdtp::kReconfigure);
+    assert(response[8] == 3 && response[10] == 7 && response[11] == 0x29);
+    response = signal(avdtp::kSecurityControl);
+    assert(response[8] == 3 && response[10] == 0x27);
+    for (auto code : {avdtp::kClose, avdtp::kClose, avdtp::kAbort, avdtp::kAbort})
+    {
+        response = signal(code);
+        assert(response[8] == 2 && !session.m_peerOpened && !session.m_peerStarted &&
+            !session.m_peerConfigured && session.m_media.closed && !session.m_sig.closed && f.bt.linkUp());
+    }
+    response = signal(avdtp::kGetConfiguration);
+    assert(response[8] == 3 && response[10] == 0x31);
+    signal(avdtp::kOpen);
+    assert(session.m_peerOpened);
+    f.bt.m_ifCount = 0; f.bt.m_credits = 7;
+    bool resumed = false;
+    f.transport.onPump = [&] {
+        f.clock.now += 100;
+        if (resumed) return;
+        resumed = true;
+        const std::uint8_t configure[] = {0,3,4,8,1,0,7,6,0,0,0x11,0x15,40,40};
+        session.onSignal(configure, sizeof configure);
+        const std::uint8_t open[] = {0,6,4}, start[] = {0,7,4};
+        session.onSignal(open, sizeof open);
+        session.m_media.accept(0x45); session.m_media.up = session.m_media.configured = true;
+        session.onSignal(start, sizeof start);
+    };
+    assert(session.peerReleased() && session.resumeAfterPeerClose());
+    assert(resumed && !session.peerReleased() && !session.suspended() && f.bt.linkUp());
+    assert(session.config().freqMode == 0x11 && session.config().bitpool == 40);
+    assert(f.transport.disconnects.empty());
+}
+
+static void avdtpConfigurationFallback()
+{
+    for (int scenario : {0, 1, 2})
+    {
+        Fixture f;
+        A2dpSession session(f.bt, f.clock);
+        session.m_sig.theirCid = 0x44;
+        session.m_sinkSeid = 2;
+        session.m_delayReporting = true;
+        unsigned configurations = 0;
+        std::vector<std::uint8_t> first;
+        f.transport.onPump = [&] {
+            f.clock.now += 100;
+            assert(!f.transport.sent.empty());
+            const auto& packet = f.transport.sent.back();
+            assert(packet.size() >= 10 && packet[9] == avdtp::kSetConfiguration);
+            ++configurations;
+            if (configurations == 1) { first = packet; assert(packet.size() == 24); }
+            else if (configurations == 2)
+            {
+                assert(packet.size() == 22);
+                assert(std::equal(first.begin() + 10, first.begin() + 22, packet.begin() + 10));
+            }
+            const bool accept = scenario == 0 ? configurations == 2 : scenario == 1 ? configurations == 3 : false;
+            const std::uint8_t response[] = {static_cast<std::uint8_t>((session.m_label << 4) | (accept ? 2 : 3)),
+                avdtp::kSetConfiguration, 7, 0x29};
+            session.onSignal(response, sizeof response);
+            // Model the controller retiring each command's ACL packet.
+            f.bt.m_ifCount = 0; f.bt.m_credits = 7;
+        };
+        const bool configured = session.configureSink(0x3502ffff, 120000);
+        assert(configured == (scenario != 2));
+        assert(configurations <= 9 && configurations >= 2); // 8 choices + one retry without delay reporting
+        if (configured) assert(!session.m_delayReporting && session.m_peerConfigured);
+    }
+}
+
+static void avdtpEndpointFallback()
+{
+    Fixture f;
+    A2dpSession session(f.bt, f.clock);
+    session.m_sig.theirCid = 0x44;
+    session.m_media.accept(0x45);
+    session.m_media.up = session.m_media.configured = true;
+    unsigned rejected = 0, accepted = 0, discoveries = 0;
+    std::size_t processed = 0;
+    f.transport.onPump = [&] {
+        f.clock.now += 100;
+        if (processed == f.transport.sent.size()) return;
+        const auto packet = f.transport.sent[processed++];
+        assert(packet.size() >= 10);
+        const auto code = packet[9];
+        std::vector<std::uint8_t> response{static_cast<std::uint8_t>((session.m_label << 4) | 2), code};
+        if (code == avdtp::kDiscover)
+        {
+            ++discoveries;
+            response.insert(response.end(), {8,8,12,8}); // sink SEIDs 2 and 3
+        }
+        else if (code == avdtp::kGetAllCapabilities || code == avdtp::kGetCapabilities)
+            response.insert(response.end(), {1,0,7,6,0,0,0x11,0x15,2,2,8,0});
+        else if (code == avdtp::kSetConfiguration)
+        {
+            if (packet[10] == 8)
+            {
+                ++rejected; response[0] |= 1; response.insert(response.end(), {7,0x29});
+            }
+            else { assert(packet[10] == 12); ++accepted; }
+        }
+        else assert(code == avdtp::kOpen || code == avdtp::kStart);
+        session.onSignal(response.data(), static_cast<int>(response.size()));
+        f.bt.m_ifCount = 0; f.bt.m_credits = 7;
+    };
+    assert(session.driveSetup());
+    assert(session.m_sinkSeid == 3 && rejected == 2 && accepted == 1 && discoveries == 2);
+}
+
+static void retiredChannelDisconnects()
+{
+    Fixture f;
+    L2Channel media{"media", 0x42}; media.psm = 0x19; media.accept(0x50);
+    f.bt.addChannel(media, {});
+    media.configRetry = media.configPending = true;
+    f.bt.retireChannel(media);
+    assert(media.closed && !media.configRetry && !media.configPending);
+    media.reset(); media.psm = 0x19; media.accept(0x51);
+    media.up = media.configured = true;
+    unsigned closed = 0;
+    media.onClosed = [&] { ++closed; };
+    f.bt.m_outgoing.push_back({0x51, {0x55}});
+    const std::uint8_t staleResponse[] = {7,1,4,0,0x50,0,0x42,0};
+    f.bt.signaling(staleResponse, sizeof staleResponse);
+    const std::uint8_t staleRequest[] = {0x42,0,0x50,0};
+    const auto sent = f.transport.sent.size();
+    f.bt.onChannelClose(2, staleRequest);
+    assert(f.transport.sent.size() == sent + 1); // always acknowledge the old request
+    assert(!media.closed && closed == 0 && f.bt.m_outgoing.size() == 1);
+    const std::uint8_t currentRequest[] = {0x42,0,0x51,0};
+    f.bt.onChannelClose(3, currentRequest);
+    assert(media.closed && closed == 1 && f.bt.m_outgoing.empty());
+    media.closed = false;
+    const std::uint8_t currentResponse[] = {7,4,4,0,0x51,0,0x42,0};
+    f.bt.signaling(currentResponse, sizeof currentResponse);
+    assert(media.closed);
+}
+
+static void outgoingChannelStateReset()
+{
+    Fixture f;
+    L2Channel media{"media", 0x42}; media.psm = 0x19; media.accept(0x50);
+    media.closed = media.up = media.configured = true;
+    media.configAttempts = 6; media.receiveMtu = 48;
+    media.omitMtu = media.configRetry = media.configPending = true;
+    unsigned connects = 0, configurations = 0;
+    f.transport.onPump = [&] {
+        f.clock.now += 100;
+        const auto packet = f.transport.sent.back();
+        assert(packet.size() >= 12);
+        if (packet[8] == 2)
+        {
+            ++connects;
+            assert(!media.closed && !media.up && !media.configured && media.theirCid == 0);
+            assert(media.configAttempts == 0 && media.receiveMtu == 672 && !media.omitMtu &&
+                !media.configRetry && !media.configPending);
+            const std::uint8_t response[] = {0x51,0,0x42,0,0,0,0,0};
+            f.bt.onChannelResponse(response);
+        }
+        else
+        {
+            assert(packet[8] == 4 && packet.size() == 20 && getLe16(packet.data() + 18) == 672);
+            ++configurations;
+            const std::uint8_t response[] = {0x42,0,0,0,0,0};
+            f.bt.onConfigureResponse(response, sizeof response); media.configured = true;
+        }
+    };
+    assert(f.bt.openChannel(media, 0x19, {}));
+    assert(connects == 1 && configurations == 1 && media.theirCid == 0x51 && !media.closed && media.up);
+}
+
+static void configureResponseGuards()
+{
+    Fixture f;
+    L2Channel ch{"counteroffer", 0x46}; ch.psm = 3; ch.accept(0x44);
+    f.bt.addChannel(ch, {});
+    const std::uint8_t continued[] = {0x46,0,1,0,1,0,1,2,0x80,0};
+    f.bt.onConfigureResponse(continued, sizeof continued);
+    assert(ch.configPending && !ch.configRetry && ch.receiveMtu == 128);
+    f.bt.servicePendingChannels(); assert(f.transport.sent.empty());
+    const std::uint8_t final[] = {0x46,0,0,0,1,0};
+    f.bt.onConfigureResponse(final, sizeof final);
+    f.bt.servicePendingChannels(); assert(f.transport.sent.size() == 1);
+    ch.configRetry = false; ch.closed = true;
+    f.bt.onConfigureResponse(final, sizeof final);
+    assert(!ch.configRetry);
+    ch.closed = false; ch.up = true;
+    f.bt.onConfigureResponse(final, sizeof final); assert(!ch.configRetry);
+    ch.up = false; ch.theirCid = 0;
+    f.bt.onConfigureResponse(final, sizeof final); assert(!ch.configRetry);
+    ch.configRetry = true;
+    f.bt.servicePendingChannels(); assert(f.transport.sent.size() == 1);
+}
+
+static void avdtpFallbackPriorityAndDeadline()
+{
+    Fixture f;
+    A2dpSession session(f.bt, f.clock); session.m_sig.theirCid = 0x44; session.m_sinkSeid = 2;
+    std::vector<unsigned> modes, pools;
+    f.transport.onPump = [&] {
+        f.clock.now += 100;
+        const auto packet = f.transport.sent.back();
+        assert(packet[9] == avdtp::kSetConfiguration);
+        modes.push_back(packet[18]); pools.push_back(packet[20]);
+        const std::uint8_t rejected[] = {static_cast<std::uint8_t>((session.m_label << 4) | 3),3,7,0x29};
+        session.onSignal(rejected, sizeof rejected);
+        f.bt.m_ifCount = 0; f.bt.m_credits = 7;
+    };
+    assert(!session.configureSink(0x3502ffff, 20000));
+    assert(modes == std::vector<unsigned>({0x11,0x21,0x12,0x22,0x11,0x21,0x12,0x22}));
+    assert(pools == std::vector<unsigned>({40,40,40,40,2,2,2,2}));
+    Fixture timeout;
+    A2dpSession silent(timeout.bt, timeout.clock); silent.m_sig.theirCid = 0x44;
+    timeout.transport.onPump = [&] { timeout.clock.now += 100; };
+    assert(!silent.driveSetup() && timeout.clock.now <= 20000);
+    assert(timeout.transport.sent.size() == 2); // timed-out Discover, no next endpoint
+    Fixture remaining;
+    A2dpSession limited(remaining.bt, remaining.clock); limited.m_sig.theirCid = 0x44;
+    remaining.clock.now = 19900;
+    remaining.transport.onPump = [&] { remaining.clock.now += 100; };
+    assert(limited.command(avdtp::kDiscover, nullptr, 0, 20000) == -1);
+    assert(remaining.clock.now == 20000 && remaining.transport.sent.size() == 1);
+    Fixture channelBudget;
+    L2Channel media{"media", 0x42};
+    channelBudget.clock.now = 19900;
+    channelBudget.transport.onPump = [&] { channelBudget.clock.now += 100; };
+    assert(!channelBudget.bt.openChannel(media, 0x19, {}, 20000));
+    assert(channelBudget.clock.now == 20000 && channelBudget.transport.sent.size() == 1);
+
+    Fixture configureTimeout;
+    A2dpSession stalled(configureTimeout.bt, configureTimeout.clock); stalled.m_sig.theirCid = 0x44;
+    unsigned discoveries = 0;
+    std::size_t processed = 0;
+    configureTimeout.transport.onPump = [&] {
+        configureTimeout.clock.now += 100;
+        configureTimeout.bt.m_ifCount = 0; configureTimeout.bt.m_credits = 7;
+        if (processed == configureTimeout.transport.sent.size()) return;
+        const auto packet = configureTimeout.transport.sent[processed++];
+        const auto code = packet[9];
+        std::vector<std::uint8_t> response{static_cast<std::uint8_t>((stalled.m_label << 4) | 2),code};
+        if (code == avdtp::kDiscover) { ++discoveries; response.insert(response.end(), {8,8,12,8}); }
+        else if (code == avdtp::kGetAllCapabilities)
+            response.insert(response.end(), {1,0,7,6,0,0,0x11,0x15,2,2});
+        else { assert(code == avdtp::kSetConfiguration); return; } // no response
+        stalled.onSignal(response.data(), static_cast<int>(response.size()));
+    };
+    assert(!stalled.driveSetup() && discoveries == 1 && configureTimeout.clock.now <= 20000);
+}
+
+static void avdtpResumeInterleavings()
+{
+    // Refused Start, new Suspend during Start, second Close during the start
+    // grace period, and second Abort during the outbound Start transaction.
+    for (unsigned scenario : {0u, 1u, 2u, 3u})
+    {
+        Fixture f;
+        A2dpSession session(f.bt, f.clock); session.m_sig.accept(0x44);
+        session.m_sig.up = session.m_sig.configured = true;
+        const auto signal = [&](std::uint8_t code) {
+            const std::uint8_t packet[] = {0,code,4}; session.onSignal(packet, sizeof packet);
+        };
+        const auto configure = [&] {
+            const std::uint8_t packet[] = {0,3,4,8,1,0,7,6,0,0,0x11,0x15,40,40};
+            session.onSignal(packet, sizeof packet); signal(avdtp::kOpen);
+            session.m_media.accept(0x45); session.m_media.up = session.m_media.configured = true;
+        };
+        signal(avdtp::kClose); configure();
+        assert(session.peerReleased() && !session.suspended());
+        unsigned releases = 0, starts = 0, reopened = 0;
+        f.transport.onPump = [&] {
+            f.clock.now += 100; f.bt.m_ifCount = 0; f.bt.m_credits = 7;
+            if (releases)
+            {
+                assert(session.peerReleased() && session.m_media.closed); // release was not overwritten
+                ++reopened; configure(); signal(avdtp::kStart); return;
+            }
+            if (scenario == 2)
+            {
+                ++releases; signal(avdtp::kClose); return;
+            }
+            const auto packet = f.transport.sent.back();
+            if (packet[9] != avdtp::kStart || (packet[8] & 3) != avdtp::kCommand) return;
+            ++starts;
+            if (scenario == 3) { ++releases; signal(avdtp::kAbort); return; }
+            if (scenario == 1) signal(avdtp::kSuspend);
+            const std::uint8_t response[] = {static_cast<std::uint8_t>((session.m_label << 4) | (scenario == 1 ? 2 : 3)),7};
+            session.onSignal(response, sizeof response);
+        };
+        assert(scenario == 0 ? session.start(false) : session.resumeAfterPeerClose());
+        assert(!session.peerReleased() && !session.m_media.closed && f.bt.linkUp());
+        assert(session.suspended() == (scenario == 1));
+        assert(reopened == (scenario >= 2 ? 1u : 0u));
+        assert(starts == (scenario == 2 ? 0u : 1u));
+    }
+}
+
+static void avdtpDriveReleaseInterleavings()
+{
+    for (bool duringStart : {false, true})
+    {
+        Fixture f;
+        A2dpSession session(f.bt, f.clock); session.m_sig.theirCid = 0x44;
+        session.m_media.accept(0x45); session.m_media.up = session.m_media.configured = true;
+        bool opened = false, released = false;
+        std::size_t processed = 0;
+        f.transport.onPump = [&] {
+            f.clock.now += 100; f.bt.m_ifCount = 0; f.bt.m_credits = 7;
+            const auto release = [&] {
+                const std::uint8_t packet[] = {0,static_cast<std::uint8_t>(duringStart ? avdtp::kAbort : avdtp::kClose),4};
+                session.onSignal(packet, sizeof packet); released = true;
+            };
+            if (opened && !duringStart) { release(); return; }
+            if (processed == f.transport.sent.size()) return;
+            const auto packet = f.transport.sent[processed++];
+            const auto code = packet[9];
+            if (code == avdtp::kStart && duringStart) { release(); return; }
+            std::vector<std::uint8_t> response{static_cast<std::uint8_t>((session.m_label << 4) | 2),code};
+            if (code == avdtp::kDiscover) response.insert(response.end(), {8,8});
+            else if (code == avdtp::kGetAllCapabilities)
+                response.insert(response.end(), {1,0,7,6,0,0,0x11,0x15,40,40});
+            else if (code == avdtp::kOpen) opened = true;
+            else assert(code == avdtp::kSetConfiguration);
+            session.onSignal(response.data(), static_cast<int>(response.size()));
+        };
+        assert(!session.driveSetup() && released);
+        assert(session.peerReleased() && session.m_media.closed && !session.m_peerConfigured && f.bt.linkUp());
+    }
+}
+
 int main()
 {
+    discoveryHintsAndBonds();
+    configurationCounteroffers();
+    retiredChannelDisconnects();
+    outgoingChannelStateReset();
+    configureResponseGuards();
+    avdtpFallbackPriorityAndDeadline();
+    avdtpLifecycle();
+    avdtpResumeInterleavings();
+    avdtpDriveReleaseInterleavings();
+    avdtpConfigurationFallback();
+    avdtpEndpointFallback();
     fixedVoiceAlternate();
     wave3Stack();
     incomingDuringDisconnect();

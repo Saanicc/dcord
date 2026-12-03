@@ -97,6 +97,9 @@ void HfpAg::reset()
     m_sdpOut.reset();
     m_sdpReply.clear();
     m_codecs.clear();
+    m_haveBac = false;
+    m_allowWide = true;
+    m_codecLocked = m_codecDirty = false;
     m_codec = m_offeredCodec = 0;
     m_wideAvailable = false;
 }
@@ -199,6 +202,9 @@ void HfpAg::discardPending()
     m_lineOverflow = false;
     m_hfFeatures = 0;
     m_codecs.clear();
+    m_haveBac = false;
+    m_allowWide = true;
+    m_codecLocked = m_codecDirty = false;
     m_codec = m_offeredCodec = 0;
     m_wideAvailable = false;
     m_creditFlow = false;
@@ -292,7 +298,7 @@ void HfpAg::onFrame(const std::uint8_t* d, int n)
             for (int i = 0; i < length; i++)
             {
                 const char c = static_cast<char>(p[i]);
-                if (c == '\r')
+                if (c == '\r' || c == '\n')
                 {
                     if (!m_lineOverflow && !m_line.empty())
                     {
@@ -427,9 +433,31 @@ void HfpAg::onMcc(const std::uint8_t* p, int n)
     }
 }
 
-void HfpAg::onAt(const std::string& line)
+void HfpAg::onAt(const std::string& input)
 {
-    logLine("hfp: < %s", line.c_str());
+    // Normalize command spelling only. Text arguments retain case and spacing.
+    const auto first = input.find_first_not_of(" \t");
+    const auto equal = input.find('=');
+    const auto end = equal == std::string::npos ? input.size() : equal;
+    std::string line;
+    if (first != std::string::npos)
+        for (auto i = first; i < end; ++i)
+        {
+            const char c = input[i];
+            if (c != ' ' && c != '\t') line += c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c;
+        }
+    if (equal != std::string::npos) line += input.substr(equal);
+
+    const auto query = line.find('=');
+    if (query != std::string::npos &&
+        (line.compare(0, query, "AT+CIND") == 0 || line.compare(0, query, "AT+CHLD") == 0 ||
+         line.compare(0, query, "AT+BIND") == 0))
+    {
+        const auto at = line.find_first_not_of(" \t", query + 1);
+        if (at != std::string::npos && line[at] == '?' && line.find_first_not_of(" \t", at + 1) == std::string::npos)
+            line = line.substr(0, query + 1) + "?";
+    }
+    logLine("hfp: < %s", input.c_str());
     if (line.rfind("AT+BRSF=", 0) == 0)
     {
         m_hfFeatures = static_cast<std::uint32_t>(std::strtoul(line.c_str() + 8, nullptr, 10));
@@ -448,25 +476,54 @@ void HfpAg::onAt(const std::string& line)
             auto end = codecs.find(',', at);
             if (end == std::string::npos) end = codecs.size();
             auto token = codecs.substr(at, end - at);
-            const auto first = token.find_first_not_of(' ');
-            token = first == std::string::npos ? std::string() : token.substr(first, token.find_last_not_of(' ') - first + 1);
+            const auto first = token.find_first_not_of(" \t");
+            token = first == std::string::npos ? std::string() : token.substr(first, token.find_last_not_of(" \t") - first + 1);
             if (codecNumber(token) == 2) wideAvailable = true;
             at = end + 1;
         }
         m_codecs = codecs;
-        m_codec = m_offeredCodec = 0;
+        m_haveBac = true;
+        const bool changed = m_wideAvailable != wideAvailable;
         m_wideAvailable = wideAvailable;
         ok();
+        if (changed)
+        {
+            if (m_codecLocked || m_bt.scoHandle() != 0) m_codecDirty = true;
+            else if (m_codec || m_offeredCodec)
+            {
+                m_codec = 0;
+                m_offeredCodec = m_allowWide && wideAvailable ? 2 : 1;
+                reply(m_offeredCodec == 2 ? "+BCS: 2" : "+BCS: 1");
+            }
+        }
     }
     else if (line.rfind("AT+BCS=", 0) == 0)
     {
-        const int codec = codecNumber(line.substr(7));
-        if ((codec == 1 || codec == 2) && codec == m_offeredCodec)
+        auto token = line.substr(7);
+        const auto first = token.find_first_not_of(" \t");
+        token = first == std::string::npos ? "" : token.substr(first, token.find_last_not_of(" \t") - first + 1);
+        const int codec = codecNumber(token);
+        if (codec == 1 || codec == 2)
         {
-            m_codec = m_offeredCodec;
+            // An unsolicited supported selection also establishes negotiation.
+            if (!m_haveBac && codec == 2) m_wideAvailable = true;
+            m_haveBac = true;
             ok();
+            const bool locked = m_codecLocked || m_bt.scoHandle() != 0;
+            if (locked || (codec == 2 && (!m_wideAvailable || !m_allowWide)))
+            {
+                const int offered = locked && m_codec ? m_codec : 1;
+                m_offeredCodec = offered;
+                if (codec != offered) reply(offered == 2 ? "+BCS: 2" : "+BCS: 1");
+            }
+            else m_codec = m_offeredCodec = codec; // includes late answers and duplicates
         }
-        else reply("ERROR");
+        else
+        {
+            ok();
+            if (!m_offeredCodec) m_offeredCodec = m_allowWide && m_wideAvailable ? 2 : 1;
+            reply(m_offeredCodec == 2 ? "+BCS: 2" : "+BCS: 1");
+        }
     }
     else if (line == "AT+CIND=?")
     {
@@ -523,7 +580,8 @@ int HfpAg::findHandsFreeChannel()
     m_sdpOut.reset();
     m_sdpReply.clear();
     if (!m_bt.openChannel(m_sdpOut, 0x0001, [this](std::uint32_t, const std::uint8_t* d, int n) {
-            if (n > 0 && n <= 1100 && m_sdpReply.empty()) m_sdpReply.assign(d, d + n);
+            if (n > 0 && n <= 1100 && m_sdpReply.empty() &&
+                HfpSdpReply::matches(d, static_cast<std::size_t>(n), m_sdpTransaction)) m_sdpReply.assign(d, d + n);
         }))
     {
         logLine("hfp: sdp channel to the headset failed");
@@ -531,21 +589,26 @@ int HfpAg::findHandsFreeChannel()
     }
     HfpSdpReply reply;
     int channel = 0;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    for (unsigned transaction = 1; transaction <= 8 && !m_bt.cancelled(); ++transaction)
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    unsigned emptyPages = 0;
+    for (unsigned transaction = 1; transaction <= 128 && !m_bt.cancelled(); ++transaction)
     {
         std::vector<std::uint8_t> request = {6, 0, static_cast<std::uint8_t>(transaction), 0, 15,
             0x35, 3, 0x19, 0x11, 0x1e, 4, 0, 0x35, 5, 0x0a, 0, 4, 0, 4};
         request.push_back(static_cast<std::uint8_t>(reply.continuation.size()));
         request.insert(request.end(), reply.continuation.begin(), reply.continuation.end());
         request[4] = static_cast<std::uint8_t>(request.size() - 5);
+        m_sdpTransaction = transaction;
         m_sdpReply.clear();
+        const auto previous = reply.attributes.size();
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now()).count();
         if (left <= 0 || !m_bt.send(m_sdpOut.theirCid, request.data(), static_cast<int>(request.size())) ||
-            !m_bt.wait([this] { return !m_sdpReply.empty(); }, static_cast<std::uint32_t>(left)) ||
-            !reply.append(m_sdpReply, transaction)) break;
+            !m_bt.wait([this] { return !m_sdpReply.empty() || m_sdpOut.closed; }, static_cast<std::uint32_t>(left)) ||
+            m_sdpOut.closed || m_sdpReply.empty() || !reply.append(m_sdpReply, transaction)) break;
         if (reply.continuation.empty()) { channel = reply.channel(); break; }
+        if (reply.attributes.size() == previous) { if (++emptyPages > 4) break; }
+        else emptyPages = 0;
     }
     logLine("hfp: bounded SDP answer: %zu bytes, RFCOMM channel %d", reply.attributes.size(), channel);
     m_bt.closeChannel(m_sdpOut);
@@ -640,6 +703,8 @@ int HfpAg::openAudio(bool allowWide, const std::function<bool()>& beforeSco)
     }
     reply("+VGS: 12");
     reply("+VGM: 8"); // the AirPods distort at 15
+    m_allowWide = allowWide;
+    if (m_codecDirty) { m_codec = m_offeredCodec = 0; m_codecDirty = false; }
     bool wide = allowWide && m_wideAvailable;
     if (wide)
     {
@@ -657,7 +722,7 @@ int HfpAg::openAudio(bool allowWide, const std::function<bool()>& beforeSco)
             m_bt.wait([this] { return m_codec != 0; }, 3000);
         }
     }
-    else if (!m_codecs.empty() && m_codec != 1)
+    else if (m_haveBac && m_codec != 1)
     {
         // Narrowband by choice: a headset that negotiates codecs may still be on mSBC.
         m_codec = 0;
@@ -665,20 +730,34 @@ int HfpAg::openAudio(bool allowWide, const std::function<bool()>& beforeSco)
         reply("+BCS: 1");
         m_bt.wait([this] { return m_codec != 0; }, 3000);
     }
-    if ((!m_codecs.empty() && m_codec != 1 && m_codec != 2) || !slcUp())
+    if ((m_haveBac && m_codec != 1 && m_codec != 2) || !slcUp())
     {
         logLine("hfp: no agreed audio codec or service level connection lost; keeping A2DP");
         return 0;
     }
     wide = m_codec == 2;
-    const bool negotiated = !m_codecs.empty();
+    bool negotiated = m_haveBac;
     logLine("hfp: codec agreed %d (%s)", wide ? 2 : 1, wide ? "mSBC" : "CVSD");
     if (!beforeSco() || !slcUp())
     {
         return 0;
     }
+    // A headset may introduce negotiation while route preparation polls.
+    if (!negotiated && m_haveBac)
+    {
+        negotiated = true;
+        if (!m_codec)
+        {
+            m_offeredCodec = m_allowWide && m_wideAvailable ? 2 : 1;
+            reply(m_offeredCodec == 2 ? "+BCS: 2" : "+BCS: 1");
+        }
+    }
+    // A changed BAC during route preparation restarts negotiation in this session.
+    if (negotiated && m_codec == 0 && m_offeredCodec)
+        m_bt.wait([this] { return m_codec != 0; }, 3000);
+    negotiated = negotiated || m_haveBac;
     wide = m_codec == 2; // beforeSco may poll and receive a new BAC.
-    if (negotiated ? (m_codec != 1 && m_codec != 2) : (!m_codecs.empty() || m_codec != 0))
+    if (negotiated ? (m_codec != 1 && m_codec != 2) : (m_haveBac || m_codec != 0))
     {
         return 0;
     }
@@ -696,7 +775,7 @@ int HfpAg::openAudio(bool allowWide, const std::function<bool()>& beforeSco)
                             {0x03c8, 0x0007, 0x01, "S1"},
                             {0x03c4, 0xffff, 0x01, "D1"}};
     const auto codecReady = [this](int codec, bool requireAgreement) {
-        return slcUp() && (requireAgreement ? m_codec == codec : (m_codecs.empty() && m_codec == 0));
+        return slcUp() && (requireAgreement ? m_codec == codec : (m_codec == 0 || m_codec == 1));
     };
     const auto tryChain = [this, &codecReady](const Setting* chain, int count, std::uint16_t voice, int codec,
                                               bool requireAgreement) {
@@ -709,7 +788,9 @@ int HfpAg::openAudio(bool allowWide, const std::function<bool()>& beforeSco)
                         chain[i].name, codecName);
                 return -1;
             }
+            m_codecLocked = true;
             const int status = m_bt.setupSco(chain[i].packets, chain[i].latency, chain[i].retransmission, voice);
+            m_codecLocked = false;
             logLine("hfp: voice link %s (%s) -> %d", chain[i].name, codecName, status);
             if (!codecReady(codec, requireAgreement))
             {
@@ -725,11 +806,27 @@ int HfpAg::openAudio(bool allowWide, const std::function<bool()>& beforeSco)
             {
                 return codec;
             }
+            if (m_codecDirty && slcUp() && !m_bt.cancelled())
+            {
+                m_codecDirty = false;
+                m_codec = 0;
+                m_offeredCodec = m_allowWide && m_wideAvailable ? 2 : 1;
+                reply(m_offeredCodec == 2 ? "+BCS: 2" : "+BCS: 1");
+                m_bt.wait([this] { return m_codec != 0; }, 3000);
+                return m_codec ? -2 : -1; // restart with the newly agreed transport
+            }
         }
         return 0;
     };
     // voice setting: transparent for mSBC; CVSD from 8-bit two's complement samples
-    const int result = tryChain(wide ? msbc : cvsd, wide ? 2 : 4, wide ? 0x0063 : 0x0040, wide ? 2 : 1, negotiated);
+    int result = -1;
+    for (unsigned renegotiation = 0; renegotiation < 3; ++renegotiation)
+    {
+        negotiated = negotiated || m_haveBac;
+        wide = m_codec == 2;
+        result = tryChain(wide ? msbc : cvsd, wide ? 2 : 4, wide ? 0x0063 : 0x0040, wide ? 2 : 1, negotiated);
+        if (result != -2) break;
+    }
     if (result > 0)
     {
         return result;
@@ -740,15 +837,17 @@ int HfpAg::openAudio(bool allowWide, const std::function<bool()>& beforeSco)
     }
     if (wide && slcUp() && !m_bt.cancelled())
     {
+        m_allowWide = false; // failed wideband transport: late wide selections get a CVSD re-offer
         m_codec = 0;
         m_offeredCodec = 1;
         reply("+BCS: 1");
         if (m_bt.wait([this] { return m_codec == 1; }, 3000) && codecReady(1, true))
         {
-            const int fallback = tryChain(cvsd, 4, 0x0040, 1, true);
-            if (fallback > 0)
+            for (unsigned renegotiation = 0; renegotiation < 3; ++renegotiation)
             {
-                return fallback;
+                const int fallback = tryChain(cvsd, 4, 0x0040, 1, true);
+                if (fallback > 0) return fallback;
+                if (fallback != -2) break;
             }
         }
     }
@@ -758,6 +857,13 @@ int HfpAg::openAudio(bool allowWide, const std::function<bool()>& beforeSco)
 void HfpAg::closeAudio()
 {
     m_bt.dropSco();
+    if (m_codecDirty && slcUp())
+    {
+        m_codecDirty = false;
+        m_codec = 0;
+        m_offeredCodec = m_allowWide && m_wideAvailable ? 2 : 1;
+        reply(m_offeredCodec == 2 ? "+BCS: 2" : "+BCS: 1");
+    }
 }
 
 namespace

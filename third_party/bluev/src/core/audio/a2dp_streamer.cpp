@@ -326,7 +326,7 @@ bool StreamRun::run()
     m_waitUntil = m_capturing ? 0 : m_streamStart;
     m_lastStats = m_streamStart;
 
-    while (!m_bt.cancelled() && !m_bt.linkLost() && !m_media.closed && !m_session.stopRequested())
+    while (!m_bt.cancelled() && !m_bt.linkLost() && !m_media.closed && !m_session.peerReleased() && !m_session.stopRequested())
     {
         if (m_capturing)
         {
@@ -337,6 +337,12 @@ bool StreamRun::run()
             feedSilenceAndRestart();
         }
 
+        if (m_session.suspended())
+        {
+            m_fifo.clear();
+            m_bt.poll(20);
+            continue;
+        }
         // trim the fifo if it grew past the target latency
         // ponytail: cut once down to half the limit (50 ms) with a 5 ms crossfade
         if (m_framesTarget > 0 && m_fifo.size() > m_trimLimit)

@@ -605,6 +605,10 @@ class Radio
             for (;;)
             {
                 m_streamer.run(capturing || m_mix.call);
+                if (m_a2dp.peerReleased() && !m_stopSession && !m_wantSco && !m_resetA2dp && m_bt.linkUp())
+                {
+                    if (m_a2dp.resumeAfterPeerClose()) continue;
+                }
                 if (m_stopSession || !m_bt.linkUp() || (!m_wantSco && !m_resetA2dp))
                 {
                     break;

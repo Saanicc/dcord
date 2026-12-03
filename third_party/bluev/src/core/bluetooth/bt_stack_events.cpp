@@ -561,8 +561,6 @@ void BtStack::onCompletedPackets(const std::uint8_t* e, int n)
 
 void BtStack::onLinkKeyNotification(const std::uint8_t* e)
 {
-    bool junk = false;
-
     if (!isTarget(e))
     {
         return;
@@ -572,21 +570,6 @@ void BtStack::onLinkKeyNotification(const std::uint8_t* e)
     m_key.type = e[22];
     m_key.have = true;
 
-    for (const BtDevice& d : m_devices)
-    {
-        if (d.address == m_key.peer)
-        {
-            junk = isJunkDevice(d.classOfDevice, d.name);
-            break;
-        }
-    }
-    if (junk)
-    {
-        logLine("not saving key for TV/speaker %s", addressText(m_key.peer).c_str());
-        m_bondStore.removeKey(m_local, m_key.peer);
-        m_key = BondKey{};
-        return;
-    }
     if (!m_bondStore.saveKey(m_local, m_key))
     {
         logLine("link key: cannot write the key of %s", addressText(m_key.peer).c_str());
