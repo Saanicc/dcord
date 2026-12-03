@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include "voice_audio.h"
 
 #include <arpa/inet.h>
@@ -6,6 +7,7 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -289,7 +291,7 @@ static size_t relay_tx_len;
 static uint64_t relay_play_bytes, relay_mic_bytes;
 static int64_t relay_log_ms;
 static struct {
-    unsigned seq;
+    unsigned seq, activation;
     int input, pending, completing;
     uint64_t preference_token;
     int64_t deadline;
@@ -808,7 +810,7 @@ static void client_drop(void)
 // Independent authentication slots prevent one parked listener starving the others.
 typedef struct {
     int fd, role;
-    char key[CORE_KEY_LEN + 1];
+    char key[CORE_KEY_LEN + 2];
     size_t len;
     int64_t at;
 } audio_pending;
@@ -826,7 +828,7 @@ static void check_pending_one(audio_pending *p)
     if (p->fd < 0)
         return;
     if (now_ms() - p->at >= 2000) { pending_drop(p); return; }
-    size_t wanted = CORE_KEY_LEN + (p->len && !p->role && p->key[0] == '@');
+    size_t wanted = CORE_KEY_LEN + (p->role == 1 ? 0 : 2);
     ssize_t r = recv(p->fd, p->key + p->len, wanted - p->len, MSG_DONTWAIT);
     if (r > 0)
         p->len += (size_t)r;
@@ -835,7 +837,6 @@ static void check_pending_one(audio_pending *p)
         return;
     }
     int framed = !p->role && p->len && p->key[0] == '@';
-    wanted = CORE_KEY_LEN + framed;
     if (p->len < wanted) {
         if (now_ms() - p->at > 2000) {
             LOG("voice audio: refused a connection that sent no key");
@@ -843,7 +844,10 @@ static void check_pending_one(audio_pending *p)
         }
         return;
     }
-    if (!core_key_ok(p->key + framed, p->len - framed)) {
+    size_t prefix = p->role == 1 ? 0 : 2;
+    if ((prefix && (p->key[1] != VOICE_RELAY_VERSION ||
+         (p->key[0] != '@' && (p->role != 0 || p->key[0] != '#')))) ||
+        !core_key_ok(p->key + prefix, p->len - prefix)) {
         LOG("voice audio: refused a connection with the wrong key");
         pending_drop(p);
         return;
@@ -921,6 +925,8 @@ static void accept_client(void)
         int listener = role == 2 ? relay_listen_fd : role ? usb_listen_fd : listen_fd;
         if (listener < 0)
             continue;
+        struct pollfd ready = {.fd = listener, .events = POLLIN};
+        if (poll(&ready, 1, 0) <= 0 || !(ready.revents & POLLIN)) continue;
         struct sockaddr_in a;
         socklen_t l = sizeof a;
         int fd = accept(listener, (struct sockaddr *)&a, &l);
@@ -931,10 +937,7 @@ static void accept_client(void)
             continue;
         }
         int flags = fcntl(fd, F_GETFL, 0);
-        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-            close(fd);
-            continue;
-        }
+        if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
         p->fd = fd;
         p->role = role;
         p->at = now_ms();
@@ -1177,6 +1180,7 @@ static void pending_push(const int16_t *pcm)
 
 static void pending_flush(uint8_t *scratch)
 {
+    if (dave_dirty) refresh_keys();
     if (!attached || mute || system_mute || deaf || !audio_ok || !enc_opus || udp_dead ||
         (dave_version > 0 && (!encryptor || !dave_ready)))
         return;
@@ -1699,11 +1703,11 @@ static void relay_service_check(void)
 {
     pthread_mutex_lock(&mu);
     unsigned call = relay_call_active;
-    unsigned pick_seq = relay_pick.seq;
+    unsigned pick_seq = relay_pick.seq, activation = relay_pick.activation;
     pthread_mutex_unlock(&mu);
     const char *state = overlay_state();
     pthread_mutex_lock(&mu);
-    if (relay_pick.pending && relay_pick.preference_token && relay_pick.seq == pick_seq && !strcmp(state, "off")) relay_pick_finish(0, "overlay off");
+    if (relay_pick.pending && relay_pick.preference_token && relay_pick.seq == pick_seq && relay_pick.activation == activation && !strcmp(state, "off")) relay_pick_finish(0, "overlay off");
     relay_notice_tick(call, now_ms(), state);
     pthread_mutex_unlock(&mu);
 }
@@ -1738,10 +1742,7 @@ static int listen_loopback(int port)
         return -1;
     }
     int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-        close(fd);
-        return -1;
-    }
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     return fd;
 }
 
@@ -2309,6 +2310,7 @@ int vau_relay_pick(int input)
     uint64_t token = prefs_overlay_preview();
     int rc = connected ? 0 : overlay_reload();
     pthread_mutex_lock(&mu);
+    ++relay_pick.activation;
     relay_pick.preference_token = token;
     if (connected) relay_pick_finish(1, "already connected");
     else if (rc != 0) relay_pick_finish(0, "reload refused");

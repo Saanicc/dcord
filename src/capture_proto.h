@@ -29,8 +29,11 @@
 #define CAP_GAP_BUCKETS 6
 static inline int cap_gap_bucket(long long gap_us, long long period_us)
 {
-    const long long tenths = period_us > 0 ? gap_us * 10 / period_us : 0;
-    return tenths < 5 ? 0 : tenths < 9 ? 1 : tenths <= 11 ? 2 : tenths <= 15 ? 3 : tenths <= 25 ? 4 : 5;
+    if (period_us <= 0) return 0;
+    // Widen before scaling so even extreme signed 64-bit inputs cannot overflow.
+    const __int128 gap = (__int128)gap_us * 10, period = period_us;
+    return gap < period * 5 ? 0 : gap < period * 9 ? 1 : gap <= period * 11 ? 2 :
+           gap <= period * 15 ? 3 : gap <= period * 25 ? 4 : 5;
 }
 #define CAP_ELF_NAME "dcord-capture.elf" // in the app's assets
 // Deadline nesting shared by the separate core and helper. Remote cleanup may make up to

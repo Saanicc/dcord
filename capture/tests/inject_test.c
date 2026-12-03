@@ -457,7 +457,7 @@ static int broker_cases(void)
         if (invalid == 1) b.shared->request.len = SL_RPC_BYTES + 1;
         if (invalid == 2) b.shared->request.sequence = 99;
         atomic_store(&b.shared->ready, b.shared->request.sequence);
-        assert(!send_byte(b.channel[1]));
+        assert(!transfer_byte(b.channel[1], 1, rpc_ms() + 1000, NULL));
         assert(sl_broker_poll(&b, 10) == -2 && !t.detached && !t.setregs_calls);
         assert(!sl_broker_recover(&b) && !sl_broker_close(&b)); cases++;
     }

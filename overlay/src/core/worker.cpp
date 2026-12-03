@@ -28,6 +28,7 @@ namespace {
 using Object=void;using Method=void;using Update=void(*)(Object*);
 using PadCall=PadData(*)(int);
 using ShareCall=void(*)(void*);
+using RunningBigAppCall=int(*)();
 constexpr int kind_void=1,kind_class=0x12,kind_valuetype=0x11;
 constexpr std::uint32_t bit_l3=0x4000,bit_r3=0x8000;
 // Hold Options: the game takes the press first (most open their pause menu), then the
@@ -56,8 +57,12 @@ std::atomic<unsigned> scene_attempts{0},create_attempts{0},text_updates{0},share
 std::atomic<std::uint32_t> last_buttons{0};
 std::atomic<std::uint64_t> last_share_at{0};
 std::atomic<int> game_found{0},root_found{0},widgets_created{0},widget_removed{0};
+constexpr std::uint64_t pack_open_config(std::uint32_t gen,std::uint32_t mask){
+    return (std::uint64_t(gen)<<32)|mask;
+}
 std::atomic<bool> gesture_requested{false},recording_buttons{false};
-std::atomic<std::uint32_t> opening_buttons{bit_options};
+std::atomic<std::uint64_t> open_config{pack_open_config(0,bit_options)};
+std::atomic<std::uint32_t> pad_open_gen[8]{};
 std::atomic<std::uint64_t> options_since[8]{};
 std::atomic<bool> options_fired[8]{},gesture_release[8]{};
 // Capture (the app's panel is open): pad_hook ORs newly pressed buttons in and keeps the
@@ -73,8 +78,11 @@ int pad_slot(int device){return device<0?0:device&7;}
 void clear_deferred_down(){
     for(auto& down:deferred_down)down.store(0,std::memory_order_release);
 }
-void set_gesture_release_all(){
-    for(auto& rel:gesture_release)rel.store(true,std::memory_order_release);
+void bump_open_generation(){
+    std::uint64_t cur=open_config.load(std::memory_order_acquire);
+    while(!open_config.compare_exchange_weak(cur,
+        pack_open_config(std::uint32_t(cur>>32)+1u,std::uint32_t(cur)),
+        std::memory_order_acq_rel,std::memory_order_acquire)){}
 }
 std::atomic<unsigned> pad_logged{0};
 std::uint64_t command_seq=0;                 // UI thread only
@@ -105,7 +113,7 @@ constexpr std::size_t chat_limit=16384;     // chat.bin, bytes
 char last_text[text_limit]{};                // UI thread only
 char last_chat[chat_limit]{};                // UI thread only
 float ui_screen_w=1920,ui_screen_h=1080;     // UI thread only
-struct WidgetSlot{std::uint32_t handle=0,asset=0;bool label=false;char path[160]{};};
+struct WidgetSlot{std::uint32_t handle=0,asset=0;bool label=false;char path[200]{};};
 // Bounded pool: Discord UI uses 209 widgets including the button recorder.
 // 224 slots cost about 38 KB plus at most 448 pinned handles.
 constexpr std::uint32_t widget_limit=224;
@@ -352,6 +360,13 @@ void free_handle(std::uint32_t& handle){
     handle=0; // unpublish before freeing: single owner, no UAF or double-free
     if(h)fn<void(*)(std::uint32_t)>(GcFree)(h);
 }
+void slot_release(std::uint32_t id){
+    if(!id||id>widget_limit)return;
+    WidgetSlot& slot=widget_slots[id-1];
+    free_handle(slot.asset);
+    free_handle(slot.handle);
+    slot.label=false;slot.path[0]=0;
+}
 void slots_release(){
     for(auto& slot:widget_slots){
         free_handle(slot.asset);
@@ -420,10 +435,12 @@ void* engine_add_panel(void*,const oui::Rect* r,const oui::Color* c){
     no_skin(class_panel,panel);
     UiColor back=ui_color(*c);
     (void)prop_set(class_panel,panel,"BackgroundColor",&back);
-    hook_diag::stage(hook_diag::add_panel,3); // attach
-    if(!append_child(root,panel)){note_async("UI panel attach failed");return nullptr;}
     std::uint32_t id=slot_store(panel,false);
-    return id?reinterpret_cast<void*>(std::uintptr_t(id)):nullptr;}
+    if(!id){note_async("UI panel slot failed");return nullptr;}
+    hook_diag::stage(hook_diag::add_panel,3); // attach
+    root=scene_root_handle?fn<void*(*)(std::uint32_t)>(GcTarget)(scene_root_handle):nullptr;
+    if(!root||!append_child(root,slot_object(id))){slot_release(id);note_async("UI panel attach failed");return nullptr;}
+    return reinterpret_cast<void*>(std::uintptr_t(id));}
 // Kabuki's 12.x label recipe (Font and TextColor were left out of the first 13.00 runs):
 // a UIFont value built with its (size, style, weight) constructor and set unboxed, the
 // text colour as float[4], and the system theme's colours off. A missing property only
@@ -467,10 +484,13 @@ void* engine_add_label(void*,void* parent,const oui::Rect* r,const char* text){
        !prop_set_int(class_label,label,"Visible",shown)||
        !prop_set(class_label,label,"Text",fn<void*(*)(void*,const char*)>(StringNew)(domain,text))){
         note_async("UI label props failed");return nullptr;}
-    hook_diag::stage(hook_diag::add_label,3); // attach
-    if(!append_child(owner,label)){note_async("UI label attach failed");return nullptr;}
     std::uint32_t id=slot_store(label,true);
-    return id?reinterpret_cast<void*>(std::uintptr_t(id)):nullptr;}
+    if(!id){note_async("UI label slot failed");return nullptr;}
+    hook_diag::stage(hook_diag::add_label,3); // attach
+    owner=parent?slot_object(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(parent)))
+                :(scene_root_handle?fn<void*(*)(std::uint32_t)>(GcTarget)(scene_root_handle):nullptr);
+    if(!owner||!append_child(owner,slot_object(id))){slot_release(id);note_async("UI label attach failed");return nullptr;}
+    return reinterpret_cast<void*>(std::uintptr_t(id));}
 bool engine_set_text(void*,void* widget,const char* text){
     hook_diag::Scope diagnostic(hook_diag::set_text);
     void* label=slot_object(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(widget)));
@@ -506,11 +526,11 @@ void hold_game(){
     if(game_busy.test_and_set(std::memory_order_acquire))return;
     const auto now=now_ms();
     if(teardown.load(std::memory_order_acquire)||!enabled.load(std::memory_order_acquire)||
-       (request.shell_app>0?focus_held.load(std::memory_order_acquire):holding.load(std::memory_order_acquire))||now<next_hold_ms){
+       (holding.load(std::memory_order_acquire)&&(request.shell_app<=0||focus_held.load(std::memory_order_acquire)))||now<next_hold_ms){
         game_busy.clear(std::memory_order_release);return;
     }
     next_hold_ms=now+200;
-    const int app=fn<int(*)()>(RunningBigApp)();
+    const int app=fn<RunningBigAppCall>(RunningBigApp)();
     if(app<=0){
         note_async("HOLD skipped game=%x shell=%x",unsigned(app),unsigned(request.shell_app));
         game_busy.clear(std::memory_order_release);return;
@@ -549,14 +569,12 @@ bool release_game_locked(const char* why){
         if(release_attempts<3)++release_attempts;
         next_release_ms=now+(release_attempts>=3?2000:200);
         if(focus_held.load(std::memory_order_acquire)){
-            const bool gone=request.functions[RunningBigApp]&&fn<int(*)()>(RunningBigApp)()!=app;
-            focus=gone?-1:(app>0?fn<int(*)(int)>(SetControllerFocus)(app):-1);
-            if(focus>=0||gone||release_attempts>=3){
+            const bool gone=app<=0||(request.functions[RunningBigApp]&&fn<RunningBigAppCall>(RunningBigApp)()!=app);
+            focus=gone?-1:fn<int(*)(int)>(SetControllerFocus)(app);
+            if(focus>=0||gone){
                 focus_held.store(false,std::memory_order_release);
-                if(focus<0){
-                    holding.store(false,std::memory_order_release);
+                if(focus<0)
                     note_async("RELEASE dropping focus game=%x gone=%d attempts=%u",app,int(gone),release_attempts);
-                }
             }
         }
         if(impose_held.load(std::memory_order_acquire)){
@@ -639,8 +657,11 @@ bool engine_set_image(void*,void* widget,const char* path){
     if(!box||!path||!class_asset||!method_asset_ctor)return false;
     if(!std::strcmp(slot->path,path))return true;
     void* asset=nullptr;std::uint32_t pin=0;
-    if(path[0]&&access(path,R_OK)==0){
-        char uri[200];std::snprintf(uri,sizeof uri,"file://%s",path);
+    if(path[0]){
+        if(access(path,R_OK)!=0)return false;
+        char uri[208];
+        const int n=std::snprintf(uri,sizeof uri,"file://%s",path);
+        if(n<0||std::size_t(n)>=sizeof uri)return false;
         void* text=fn<void*(*)(void*,const char*)>(StringNew)(domain,uri);
         asset=text?fn<void*(*)(void*,void*)>(ObjectNew)(domain,class_asset):nullptr;
         pin=asset?fn<std::uint32_t(*)(void*,int)>(GcNew)(asset,1):0;
@@ -650,7 +671,9 @@ bool engine_set_image(void*,void* widget,const char* path){
         asset=fn<void*(*)(std::uint32_t)>(GcTarget)(pin);}
     if(!prop_set(class_image,box,"Image",asset)){if(pin)fn<void(*)(std::uint32_t)>(GcFree)(pin);return false;}
     free_handle(slot->asset);
-    slot->asset=pin;std::snprintf(slot->path,sizeof slot->path,"%s",path);
+    slot->asset=pin;
+    if(std::strlen(path)<sizeof slot->path)std::snprintf(slot->path,sizeof slot->path,"%s",path);
+    else slot->path[0]=0;
     return true;}
 void* engine_add_image(void*,const oui::Rect* r,const char* path){
     hook_diag::Scope diagnostic(hook_diag::add_image);
@@ -667,10 +690,12 @@ void* engine_add_image(void*,const oui::Rect* r,const char* path){
     (void)prop_set_int(class_image,box,"DisposeImageOutOfScreen",no);
     (void)prop_set_int(class_image,box,"ImageScaleType",stretch);
     no_skin(class_image,box);
-    if(!append_child(root,box)){note_async("UI image attach failed");return nullptr;}
     std::uint32_t id=slot_store(box,false);
-    void* widget=id?reinterpret_cast<void*>(std::uintptr_t(id)):nullptr;
-    if(widget&&path&&path[0]&&!engine_set_image(nullptr,widget,path))note_async("UI image %s not shown",path);
+    if(!id){note_async("UI image slot failed");return nullptr;}
+    root=scene_root_handle?fn<void*(*)(std::uint32_t)>(GcTarget)(scene_root_handle):nullptr;
+    if(!root||!append_child(root,slot_object(id))){slot_release(id);note_async("UI image attach failed");return nullptr;}
+    void* widget=reinterpret_cast<void*>(std::uintptr_t(id));
+    if(path&&path[0]&&!engine_set_image(nullptr,widget,path))note_async("UI image %s not shown",path);
     return widget;}
 bool engine_set_tint(void*,void* widget,const oui::Color* c){
     hook_diag::Scope diagnostic(hook_diag::set_tint);
@@ -710,13 +735,23 @@ bool engine_set_hold(void*,int ms){
 bool engine_set_open(void*,int mode,std::uint32_t combo){
     hook_diag::Scope diagnostic(hook_diag::set_open);
     const auto mask=oui::open_buttons(mode,combo);
-    if(opening_buttons.exchange(mask)!=mask)set_gesture_release_all();
+    std::uint64_t cur=open_config.load(std::memory_order_acquire);
+    while(std::uint32_t(cur)!=mask){
+        if(open_config.compare_exchange_weak(cur,
+            pack_open_config(std::uint32_t(cur>>32)+1u,mask),
+            std::memory_order_acq_rel,std::memory_order_acquire))break;
+    }
     return true;}
 bool engine_set_recording(void*,bool on){
     hook_diag::Scope diagnostic(hook_diag::set_recording);
     clear_deferred_down();
-    recording_buttons.store(on,std::memory_order_release);
-    set_gesture_release_all();
+    if(on){
+        recording_buttons.store(true,std::memory_order_release);
+        bump_open_generation();
+    }else{
+        bump_open_generation();
+        recording_buttons.store(false,std::memory_order_release);
+    }
     gesture_requested.store(false,std::memory_order_release);
     pending_down.store(0,std::memory_order_release);
     return true;}
@@ -891,7 +926,7 @@ void update_hook(Object* instance){
     hook_diag::stage(hook_diag::upd,12); // feeds returned / idle watchdog
     oui::Builder builder=ui_builder();
     if(capture.load(std::memory_order_acquire)&&
-       (request.shell_app>0?!focus_held.load(std::memory_order_acquire):!holding.load(std::memory_order_acquire))&&
+       (!holding.load(std::memory_order_acquire)||(request.shell_app>0&&!focus_held.load(std::memory_order_acquire)))&&
        !teardown.load(std::memory_order_acquire))hold_game();
     if(!capture.load(std::memory_order_acquire)&&(focus_held.load(std::memory_order_acquire)||impose_held.load(std::memory_order_acquire)))
         (void)release_game("retry",true);
@@ -934,16 +969,25 @@ void note_share(std::uint64_t at){
         last_buttons.load(std::memory_order_relaxed));
 }
 // Runs on the pad thread; timestamps are explicit for deterministic host tests.
-void poll_open_gesture(std::uint32_t buttons,std::uint64_t now,int device=0){
+std::uint32_t poll_open_gesture_state(std::uint32_t buttons,std::uint64_t now,int device,bool& gated){
     const int d=pad_slot(device);
     consumed_buttons[d].fetch_and(buttons,std::memory_order_relaxed);
-    const auto mask=opening_buttons.load(std::memory_order_relaxed);
-    if(recording_buttons.load(std::memory_order_acquire)||gesture_release[d].load(std::memory_order_acquire)){
+    const bool rec=recording_buttons.load(std::memory_order_acquire);
+    const std::uint64_t cfg=open_config.load(std::memory_order_acquire);
+    const std::uint32_t mask=std::uint32_t(cfg),gen=std::uint32_t(cfg>>32);
+    if(pad_open_gen[d].load(std::memory_order_relaxed)!=gen){
+        pad_open_gen[d].store(gen,std::memory_order_relaxed);
         options_since[d].store(0,std::memory_order_relaxed);
         options_fired[d].store(false,std::memory_order_relaxed);
-        if(!buttons&&!recording_buttons.load(std::memory_order_acquire))
-            gesture_release[d].store(false,std::memory_order_release);
-        return;}
+        gesture_release[d].store(true,std::memory_order_release);
+    }
+    if(rec||gesture_release[d].load(std::memory_order_acquire)){
+        options_since[d].store(0,std::memory_order_relaxed);
+        options_fired[d].store(false,std::memory_order_relaxed);
+        if(!buttons&&!rec)gesture_release[d].store(false,std::memory_order_release);
+        gated=true;
+        return mask;}
+    gated=false;
     if((buttons&mask)==mask){
         const std::uint64_t since=options_since[d].load(std::memory_order_relaxed);
         if(!since)options_since[d].store(now,std::memory_order_relaxed);
@@ -958,6 +1002,10 @@ void poll_open_gesture(std::uint32_t buttons,std::uint64_t now,int device=0){
     else{
         options_since[d].store(0,std::memory_order_relaxed);
         options_fired[d].store(false,std::memory_order_relaxed);}
+    return mask;
+}
+[[maybe_unused]] void poll_open_gesture(std::uint32_t buttons,std::uint64_t now,int device=0){ // tests drive the gesture through this
+    bool gated=false;(void)poll_open_gesture_state(buttons,now,device,gated);
 }
 PadData pad_hook(int device){
     hook_diag::Scope diagnostic(hook_diag::pad);
@@ -975,12 +1023,12 @@ PadData pad_hook(int device){
     const int d=pad_slot(device);
     held_by_pad[d].store(buttons,std::memory_order_relaxed);held_at[d].store(now_ms(),std::memory_order_relaxed);
     hook_diag::stage(hook_diag::pad,4); // opening gesture
-    poll_open_gesture(buttons,now_ms(),device);
+    bool gesture_gated=false;
+    const auto mask=poll_open_gesture_state(buttons,now_ms(),device,gesture_gated);
     hook_diag::stage(hook_diag::pad,5); // capture / repeats
     if(capture.load(std::memory_order_acquire)){
         std::uint32_t down=data.down&~(bit_l3|bit_r3);
-        const auto mask=opening_buttons.load(std::memory_order_relaxed);
-        const bool defer=mask!=bit_options&&!recording_buttons.load(std::memory_order_acquire)&&!gesture_release[d].load(std::memory_order_acquire);
+        const bool defer=mask!=bit_options&&!gesture_gated;
         if(defer){
             down&=~consumed_buttons[d].load();
             deferred_down[d].fetch_or(down&mask&buttons);
@@ -1073,6 +1121,21 @@ bool resolve_update_methods(){
     return entry&&now_ms()<request.deadline_ms;
 }
 void hook_step(const char* text){note("HOOKSTEP %s",text);}
+void cleanup_uninstalled_hooks(){
+    auto do_munmap=fn<MunmapCall>(TargetMunmap);
+    if(!update_hook_store.was_installed){
+        original.store(nullptr,std::memory_order_release);
+        discard_uninstalled_hook(update_hook_store,do_munmap);
+    }
+    if(!pad_hook_store.was_installed){
+        pad_original.store(nullptr,std::memory_order_release);
+        discard_uninstalled_hook(pad_hook_store,do_munmap);
+    }
+    if(!share_hook_store.was_installed){
+        share_original.store(nullptr,std::memory_order_release);
+        discard_uninstalled_hook(share_hook_store,do_munmap);
+    }
+}
 bool prepare_update_hook(void* entry){
     auto query=fn<ProtectionQuery>(QueryProtection);
     note("HOOKSTEP prepare begin");
@@ -1088,7 +1151,7 @@ bool prepare_update_hook(void* entry){
         update_hook_store.trampoline);
     original.store(reinterpret_cast<Update>(update_hook_store.trampoline),std::memory_order_release);
     note("HOOKSTEP install begin");
-    if(!install_hook(update_hook_store,query)){note("REFUSED hook installation/protection restore");return false;}
+    if(!install_hook(update_hook_store,query)){cleanup_uninstalled_hooks();note("REFUSED hook installation/protection restore");return false;}
     note("HOOKSTEP installed");
     return true;
 }
@@ -1104,7 +1167,7 @@ bool install_pad_hook(){
                      fn<MprotectCall>(TargetMprotect),fn<MmapCall>(TargetMmap),fn<MunmapCall>(TargetMunmap))){
         note("REFUSED pad hook preparation");return false;}
     pad_original.store(reinterpret_cast<PadCall>(pad_hook_store.trampoline),std::memory_order_release);
-    if(!install_hook(pad_hook_store,query)){note("REFUSED pad hook installation");return false;}
+    if(!install_hook(pad_hook_store,query)){cleanup_uninstalled_hooks();note("REFUSED pad hook installation");return false;}
     return true;
 }
 bool resolve_input_methods(){
@@ -1121,10 +1184,12 @@ bool resolve_input_methods(){
     auto query=fn<ProtectionQuery>(QueryProtection);
     if(!prepare_hook(pad_hook_store,pad_entry,reinterpret_cast<void*>(&pad_hook),query,fn<MprotectCall>(TargetMprotect),fn<MmapCall>(TargetMmap),fn<MunmapCall>(TargetMunmap),hook_step)||
        !prepare_hook(share_hook_store,share_entry,reinterpret_cast<void*>(&share_hook),query,fn<MprotectCall>(TargetMprotect),fn<MmapCall>(TargetMmap),fn<MunmapCall>(TargetMunmap),hook_step)){
+        cleanup_uninstalled_hooks();
         note("REFUSED input hook preparation");return false;}
     pad_original.store(reinterpret_cast<PadCall>(pad_hook_store.trampoline),std::memory_order_release);
     share_original.store(reinterpret_cast<ShareCall>(share_hook_store.trampoline),std::memory_order_release);
     if(!install_hook(pad_hook_store,query)||!install_hook(share_hook_store,query)){
+        cleanup_uninstalled_hooks();
         note("REFUSED input hook installation");return false;}
     input_enabled.store(true,std::memory_order_release);
     return true;
@@ -1163,15 +1228,15 @@ State run_audio_probe(){
     auto foreground=[&]{user=-1;user_rc=request.functions[UserGetForegroundUser]?
         fn<int(*)(int*)>(UserGetForegroundUser)(&user):-1;};
     auto report=[&]{
-        foreground();int app=-1,app_rc=-1;
-        if(request.functions[RunningBigApp])app_rc=fn<int(*)(int*)>(RunningBigApp)(&app);
+        foreground();int app=-1;
+        if(request.functions[RunningBigApp])app=fn<RunningBigAppCall>(RunningBigApp)();
         const double peak_db=peak?20*std::log10(double(peak)/32768.0):-INFINITY;
         const double rms_db=count&&squares>0?10*std::log10(squares/double(count)/(32768.0*32768.0)):-INFINITY;
         note("AUDIOPROBE elapsed=%.1fs passes=%llu out_fail=%llu out_rc=0x%08x mic=%d mic_open_rc=0x%08x "
-             "peak=%.1fdBFS rms=%.1fdBFS samples=%llu in_fail=%llu in_rc=0x%08x user=0x%x user_rc=0x%08x app=0x%x app_rc=0x%08x",
+             "peak=%.1fdBFS rms=%.1fdBFS samples=%llu in_fail=%llu in_rc=0x%08x user=0x%x user_rc=0x%08x app=0x%x",
              double(now_ms()-began)/1000,(unsigned long long)passes,(unsigned long long)out_errors,unsigned(last_out),
              mic,unsigned(mic_rc),peak_db,rms_db,(unsigned long long)count,(unsigned long long)in_errors,
-             unsigned(last_in),unsigned(user),unsigned(user_rc),unsigned(app),unsigned(app_rc));
+             unsigned(last_in),unsigned(user),unsigned(user_rc),unsigned(app));
         peak=0;squares=0;count=0;last_log=now_ms();};
     char stop[256];path(stop,sizeof stop,worker_dir,"stop-probe");
     note("AUDIOPROBE start 440Hz -20dBFS peak; stop=%s deadline=%llu",stop,(unsigned long long)request.deadline_ms);
@@ -1280,8 +1345,16 @@ State run(){
     drain_callbacks();
     capture.store(false,std::memory_order_release);
     // ~3 s covers the 2 s impose backoff after three failed attempts (CodeRabbit #58).
-    for(unsigned attempt=0;attempt<15&&!release_game("teardown",false,true);attempt++)
-        usleep(200000); // pace teardown attempts too; never leave the game without its controller
+    bool game_released=false;
+    for(unsigned attempt=0;attempt<16;attempt++){
+        if(release_game("teardown",false,true)){game_released=true;break;}
+        if(attempt+1<16)usleep(200000); // pace teardown attempts too; never leave the game without its controller
+    }
+    if(!game_released||focus_held.load(std::memory_order_acquire)||impose_held.load(std::memory_order_acquire)){
+        note("TEARDOWN game release unresolved focus_held=%d impose_held=%d",
+            int(focus_held.load(std::memory_order_acquire)),int(impose_held.load(std::memory_order_acquire)));
+        if(result==State::Passed)result=State::Failed;
+    }
     auto query=fn<ProtectionQuery>(QueryProtection);
     // Every installed hook gets its removal attempted; a failed one must not
     // short-circuit the rest.
@@ -1293,9 +1366,10 @@ State run(){
     for(auto* hook:hooks)if(!restore_hook_protection(*hook)){
         note("HOOK protection restore unresolved page=%p size=%zu prot=%x",
             hook->page,hook->page_size,hook->original_prot);removed=false;}
+    cleanup_uninstalled_hooks();
     if(!removed)result=State::RemoveFailed;
-    // A pending callback may still use Mono and our trampolines. The module and
-    // trampolines stay mapped; widget handles were freed after tree removal.
+    // A pending callback may still use Mono and installed trampolines. The module and
+    // installed trampolines stay mapped; widget handles were freed after tree removal.
     fn<void(*)(void*)>(ThreadDetach)(thread);
     note_flush();
     note("RESULT state=%d updates=%llu pad_polls=%llu share=%u chords=%u doubles=%u game=%d root=%d widgets=%d removed=%d",

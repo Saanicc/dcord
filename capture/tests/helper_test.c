@@ -8,6 +8,7 @@
 #define CONN_FILE "./helper-test.conn"
 #define LOCK_PATH "./helper-test.lock"
 #define LOG_PATH "./helper-test.log"
+#define LOG_PREV_PATH "./helper-test.prev.log"
 #define NO_PICTURE_MS 1200u
 #define MODE_WAIT_MS 700u
 #define MODE_POLL_MS 2u
@@ -22,8 +23,21 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <time.h>
+#include <sys/ioctl.h>
+#include <stdarg.h>
+#include <errno.h>
 
 static _Atomic uint64_t test_clock_offset_ms;
+static int fail_nonblock_ioctl;
+static int test_ioctl(int fd, unsigned long request, ...)
+{
+    va_list ap;
+    va_start(ap, request);
+    void *argument = va_arg(ap, void *);
+    va_end(ap);
+    if (fail_nonblock_ioctl) { errno = ENOTTY; return -1; }
+    return ioctl(fd, request, argument);
+}
 static int test_clock_gettime(clockid_t clk, struct timespec *t)
 {
     int r = clock_gettime(clk, t);
@@ -37,8 +51,10 @@ static int test_clock_gettime(clockid_t clk, struct timespec *t)
 }
 
 #define clock_gettime test_clock_gettime
+#define ioctl test_ioctl
 #include "../src/helper.c"
 #undef clock_gettime
+#undef ioctl
 #undef main
 #include <assert.h>
 
@@ -52,6 +68,8 @@ enum scenario { OK, VIDEO_OPEN_FAIL, VIDEO_START_FAIL, BAD_HEADERS, VIDEO_OVERSI
                 RECOVER_NOTHING_ALWAYS, RECOVER_WINDOW_ELAPSED, RECOVER_WINDOW_EXHAUSTED,
                 RECOVER_LAST = RECOVER_WINDOW_EXHAUSTED };
 static enum scenario scenario;
+static int force_read_pause;
+static uint32_t forced_pause_mode;
 static uint8_t scratch[0x4000], video_mem[FRAME_CAP];
 static const uint64_t video_handle = 0x1234567800000012ull;
 static unsigned calls[FUNCTION_COUNT], vstop, vclose, detached, freed, attachments, mode_samples, reads_in_session, mode_calls_in_session;
@@ -68,6 +86,7 @@ static const uint8_t real_sps[] = {
 static struct start_req profile;
 static _Atomic int fake_core_fd = -1; // set by main after the helper thread starts, read by it (TSan, R0-5)
 static int end_holds, end_attempts;
+static unsigned end_delay_us;
 static int end_report_fd = -1;
 static void send_simple(int fd, uint8_t type);
 
@@ -88,6 +107,7 @@ int sl_inject_end(sl_inject *ctx)
 {
     if (!ctx->attached) return 0;
     end_attempts++;
+    if (end_delay_us) usleep(end_delay_us);
     if (end_report_fd >= 0) assert(write(end_report_fd, "R", 1) == 1);
     if (end_holds > 0) { end_holds--; return SL_END_HELD; }
     // Mirror inject.c: restore only journaled ranges marked in scratch_owned.
@@ -138,6 +158,10 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t a[6], int save
     calls[id]++;
     switch (id) {
     case MODE:
+        if (force_read_pause && error_fired) {
+            *(uint32_t *)(uintptr_t)a[0] = forced_pause_mode;
+            break;
+        }
         mode_calls_in_session++;
         // R7-6: teardown's output-mode read is diagnostic, after the encoder closes.
         if (scenario == CLEANUP_MODE_QUERY_FAIL && vclose)
@@ -260,6 +284,7 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t a[6], int save
         memset((void *)(uintptr_t)a[3], 0x55, READ_META_LEN);
         usleep(1000);
         reads_in_session++;
+        if (force_read_pause) { error_fired = 1; return (int64_t)(int32_t)0x81950009u; }
         if (scenario == RESTORED_ABORT) { ctx->quarantined = ctx->aborted_restored = 1; return SL_CALL_ERROR; }
         if (scenario == TRANSPORT_FAIL) { ctx->quarantined = 1; return SL_CALL_ERROR; }
         if (scenario == READ_NOTHING_START || (scenario == READ_NOTHING_ONCE && reads_in_session == 3)) return (int64_t)(int32_t)0x81950002u;
@@ -452,6 +477,7 @@ static int run_helper(const struct start_req *req, struct seen *s, int *rc_out, 
 
 static void reset_fake(void)
 {
+    force_read_pause = 0;
     atomic_store(&test_clock_offset_ms, 0);
     memset(scratch, 0xab, sizeof scratch);
     memset(calls, 0, sizeof calls);
@@ -555,6 +581,133 @@ static int supervisor_cases(void)
     return 5;
 }
 
+static int always_cancelled(void) { return 1; }
+static unsigned cancel_checks;
+static int cancel_after_publish(void) { return ++cancel_checks > 1; }
+
+static void broker_deadline_cases(void)
+{
+    for (int phase = 0; phase < 4; phase++) {
+        int cancel = phase == 1;
+        sl_broker b;
+        assert(!sl_broker_open(&b));
+        b.timeout_ms = 30;
+        if (phase >= 2) {
+            b.context.attached = 1;
+            end_holds = phase == 2;
+            end_delay_us = phase == 2 ? 60000 : 10000;
+            if (phase == 3) b.timeout_ms = 1000;
+        }
+        pid_t child = fork(); assert(child >= 0);
+        if (!child) {
+            sl_broker_worker(&b);
+            if (cancel) sl_broker_set_cancel(always_cancelled);
+            if (phase == 3) { cancel_checks = 0; sl_broker_set_cancel(cancel_after_publish); }
+            sl_inject view = {0};
+            uint64_t start = now_ms();
+            int64_t result = sl_broker_request(&view, SL_RPC_END, 0, NULL, 0, NULL, 0, NULL);
+            if (phase == 3) {
+                assert(!result && cancel_checks > 1 && !view.attached && !view.quarantined && !b.failed);
+            } else {
+                assert(result == SL_CALL_ERROR && errno == (cancel ? ECANCELED : ETIMEDOUT));
+                assert(view.quarantined == !cancel && b.failed == !cancel && now_ms() - start < 1000);
+            }
+            unsigned sequence = b.sequence;
+            assert(sl_broker_request(&view, SL_RPC_END, 0, NULL, 0, NULL, 0, NULL) == SL_CALL_ERROR);
+            assert(b.sequence == sequence);
+            _exit(0);
+        }
+        sl_broker_parent(&b);
+        if (phase >= 2) {
+            assert(sl_broker_poll(&b, 1000) == (phase == 2 ? -1 : 0));
+            assert(b.context.attached == (phase == 2));
+        }
+        int status; assert(waitpid(child, &status, 0) == child);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        end_delay_us = 0;
+        assert(!sl_broker_recover(&b) && !sl_broker_close(&b));
+    }
+}
+
+static void log_cases(void)
+{
+    fclose(log_file); log_file = NULL;
+    unlink(LOG_PATH);
+    assert(!symlink("log-victim", LOG_PATH));
+    log_line("must not follow symlink");
+    assert(access("log-victim", F_OK) == -1);
+    unlink(LOG_PATH);
+    log_file = log_open(); assert(log_file);
+    assert(!ftruncate(fileno(log_file), LOG_LIMIT - 10));
+    pid_t child = fork(); assert(child >= 0);
+    if (!child) { log_line("worker after rotation"); _exit(0); }
+    int status; assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    log_line("parent after rotation");
+    struct stat st;
+    assert(!stat(LOG_PATH, &st) && st.st_size <= LOG_LIMIT);
+    assert(!stat(LOG_PREV_PATH, &st) && st.st_size == LOG_LIMIT - 10);
+    FILE *file = fopen(LOG_PATH, "r"); assert(file);
+    char lines[2048] = {0}; assert(fread(lines, 1, sizeof lines - 1, file)); fclose(file);
+    assert(strstr(lines, "worker after rotation") && strstr(lines, "parent after rotation"));
+}
+
+static void command_cases(void)
+{
+    const uint8_t types[] = {CAP_START, CAP_STOP, CAP_KEYFRAME};
+    for (unsigned i = 0; i < sizeof types; i++) {
+        for (int flags = 0; flags < 2; flags++) {
+            int pair[2]; assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+            net_fd = pair[0]; net_dead = stop_requested = key_requested = 0; inbox_len = 0;
+            uint8_t message[CAP_HEADER_BYTES + 24] = {0};
+            uint32_t len = flags ? (i ? 0 : 24) : 1;
+            cap_pack_header(message, types[i], flags ? CAP_KEY : 0, len);
+            assert(send(pair[1], message, CAP_HEADER_BYTES + len, 0) == (ssize_t)(CAP_HEADER_BYTES + len));
+            struct start_req request; int got = 0;
+            net_poll(&request, &got, 100);
+            assert(net_dead && !stop_requested && !key_requested && !got);
+            close(pair[0]); close(pair[1]); net_fd = -1;
+        }
+    }
+    net_dead = 0;
+    int fd = socket(AF_INET, SOCK_STREAM, 0); assert(fd >= 0);
+    struct sockaddr_in address = {.sin_family = AF_INET};
+    assert(connect_core(fd, (struct sockaddr *)&address, sizeof address, now_ms()) == -1 && errno == ETIMEDOUT);
+    quit = 1;
+    assert(connect_core(fd, (struct sockaddr *)&address, sizeof address, now_ms() + 100) == -1 && errno == ECANCELED);
+    quit = 0; close(fd);
+    for (fail_nonblock_ioctl = 0; fail_nonblock_ioctl < 2; fail_nonblock_ioctl++) {
+        int listener = socket(AF_INET, SOCK_STREAM, 0); assert(listener >= 0);
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(!bind(listener, (struct sockaddr *)&address, sizeof address) && !listen(listener, 1));
+        socklen_t len = sizeof address;
+        assert(!getsockname(listener, (struct sockaddr *)&address, &len));
+        fd = socket(AF_INET, SOCK_STREAM, 0); assert(fd >= 0);
+        assert(!connect_core(fd, (struct sockaddr *)&address, sizeof address, now_ms() + 1000));
+        int peer = accept(listener, NULL, NULL); assert(peer >= 0);
+        close(peer); close(fd); close(listener);
+        address.sin_port = 0;
+    }
+    fail_nonblock_ioctl = 0;
+}
+
+static void first_read_pause_cases(void)
+{
+    for (int exhausted = 0; exhausted < 2; exhausted++) {
+        for (int mode = 0; mode < 2; mode++) {
+            scenario = OK; reset_fake(); profile = profiles[0];
+            force_read_pause = 1; forced_pause_mode = mode ? 0x40 : 0;
+            struct recovery_window window = {0};
+            if (exhausted) for (int i = 0; i < RECOVERY_MAX; i++) recovery_record(&window, now_ms());
+            int pair[2]; assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+            net_fd = pair[0]; net_dead = stop_requested = key_requested = quit = 0; inbox_len = 0;
+            assert(capture_session(&profile, &window, 0) == SESS_PAUSED);
+            assert(!segment.frames && segment.paused_display && vstop == 1 && vclose == 1 && detached == 1);
+            close(pair[0]); close(pair[1]); net_fd = -1;
+        }
+    }
+    force_read_pause = 0;
+}
+
 int main(void)
 {
     char dir[] = "/tmp/capture-helper-XXXXXX";
@@ -604,6 +757,10 @@ int main(void)
         arbitrator_running = 0;
     }
     stop_result = 0;
+    log_cases();
+    command_cases();
+    broker_deadline_cases();
+    first_read_pause_cases();
     int cases = 0;
 
     // Every profile: the selector/fps flag/bitrate/size/rate budget reach the encoder, the bitrate
@@ -683,7 +840,14 @@ int main(void)
         if (scenario == MODE_QUERY_FAIL) assert(strstr(s.error, "could not be checked"));
         if (scenario == MODE_QUERY_ONCE) assert(rc == 0 && s.videos >= 8);
         if (scenario == MODE_OTHER) assert(rc == 0 && s.videos >= 8 && !s.states[CAP_ERROR]);
-        if (scenario == VIDEO_OPEN_FAIL) assert(vclose == 0);
+        if (scenario == VIDEO_OPEN_FAIL) {
+            assert(vclose == 0);
+            FILE *file = fopen(LOG_PATH, "r"); assert(file);
+            char line[600]; int found = 0;
+            while (fgets(line, sizeof line, file))
+                if (strstr(line, "OpenVideo failed: result=0xffffffffffffffff mode=0x30 profile=1280x720@30 bitrate=10000000")) found = 1;
+            fclose(file); assert(found);
+        }
         if (scenario == VIDEO_START_FAIL) assert(vstop == 1 && vclose == 1);
         if (scenario == MODE_120HZ || scenario == MODE_TRANSITION) {
             assert(rc == 0 && s.states[CAP_RECOVERING] >= 1 && s.paused_states >= 1 && s.states[CAP_LIVE] == 1 && !s.states[CAP_ERROR]);
@@ -771,6 +935,7 @@ int main(void)
     fclose(log_file); log_file = NULL;
     cases += supervisor_cases();
     unlink(CONN_FILE); unlink(LOCK_PATH); unlink(LOG_PATH);
+    unlink(LOG_PREV_PATH); unlink(LOG_PATH ".lock");
     assert(!chdir("/") && !rmdir(dir));
     printf("PASS: %d helper lifecycle/recovery cases (4 profiles, failures, recovery, mode guard); no hardware calls performed\n", cases);
     return 0;

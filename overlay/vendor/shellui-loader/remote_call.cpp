@@ -17,9 +17,18 @@ long call_until_breakpoint_on_private_stack(pid_t pid,std::uintptr_t address,
     if(target_executed)*target_executed=false;
     if(pid<=0||!address||!expected_trap||pt_regs_dirty())return -1;
     constexpr std::size_t stack_size=128*1024;
-    auto stack=pt_mmap(pid,0,stack_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    pt_call_result mmap_res{0,-1};
+    const int mmap_rc=pt_mmap_ex(pid,0,stack_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0,&mmap_res);
+    const intptr_t stack=mmap_res.completed?static_cast<intptr_t>(mmap_res.value):-1;
     if(pt_regs_dirty()) {
         if(registers_restored)*registers_restored=false;
+        return -1;
+    }
+    if(mmap_rc!=0) {
+        if(stack>0) {
+            (void)pt_munmap_cleanup(pid,stack,stack_size);
+            if(registers_restored&&pt_regs_dirty())*registers_restored=false;
+        }
         return -1;
     }
     if(stack<=0)return -1;
