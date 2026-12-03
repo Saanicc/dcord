@@ -6,12 +6,14 @@
 #define usb_headset_devices web_usb_devices
 #define ga_tv_app_ready web_ga_tv_app_ready
 #define hs_power web_hs_power
+#define remote_auth_restart web_remote_auth_restart
 #include "../src/web.c"
 #undef http_request
 #undef vau_routes
 #undef usb_headset_devices
 #undef ga_tv_app_ready
 #undef hs_power
+#undef remote_auth_restart
 
 #include <assert.h>
 #include <sys/stat.h>
@@ -42,6 +44,8 @@ static void bluetooth_power(void)
         assert(power_calls == on + 1 && power_on == on);
     }
 }
+static int qr_restarts;
+void web_remote_auth_restart(void) { ++qr_restarts; }
 
 static atomic_int audio_ready_calls;
 void web_ga_tv_app_ready(void)
@@ -400,6 +404,30 @@ static void rest_reply(int status, const char *body, char *out, size_t cap)
         n += (size_t)got;
     out[n] = 0;
     close(sv[1]);
+}
+
+static void qr_restart_auth(const char *key)
+{
+    for (int variant = 0; variant < 5; ++variant) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        char request[512], response[512];
+        int n = snprintf(request, sizeof request,
+                         "%s /api/qr-restart HTTP/1.0\r\nHost: localhost\r\n%s"
+                         "X-Core-Key: %s\r\nContent-Length: 0\r\n\r\n",
+                         variant == 4 ? "GET" : "POST",
+                         variant == 1 ? "" : "X-Discord-Native: 1\r\n",
+                         variant == 2 ? "wrong" : key);
+        assert(write(sv[1], request, (size_t)n) == n);
+        handle(sv[0], variant != 3);
+        close(sv[0]);
+        ssize_t got = read(sv[1], response, sizeof response - 1);
+        assert(got > 0);
+        response[got] = 0;
+        close(sv[1]);
+        assert(qr_restarts == 1);
+        assert(strstr(response, variant == 0 ? "202 Accepted" : variant == 4 ? "404" : "403"));
+    }
 }
 
 static void quitting_api(const char *key)
@@ -826,6 +854,7 @@ int main(void)
     assert(!key_header_ok(req, strstr(req, "\r\n\r\n") + 4)); // in the body: not a header
     assert(core_key_ok(disk, CORE_KEY_LEN) && !core_key_ok(disk, CORE_KEY_LEN - 1));
 
+    qr_restart_auth(disk);
     relay_api(disk);
     audio_ready_auth(disk);
     request_deadline_and_bounds(disk);

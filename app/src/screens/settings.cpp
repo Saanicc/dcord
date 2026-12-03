@@ -975,7 +975,8 @@ bool SettingsScreen::update(const discord::Snapshot &s, const hui::InputFrame &i
             bt_connect_awaiting_poll_ = false;
         }
     }
-    if (bt_connect_awaiting_poll_ && (s.voice_seq != bt_connect_voice_seq_ || s.bt.state != "idle"))
+    if (bt_connect_awaiting_poll_ && (s.bt.state != "idle" ||
+        s.bt.message == "the paired headset did not answer" || s.bt.message.rfind("Could not connect", 0) == 0))
         bt_connect_awaiting_poll_ = false;
     if (!bt_open_ || !s.bt.on ||
         (!bt_pending_awaiting(s.bt) && !bt_pending_valid(s.bt, bt_connecting_addr_, time_, bt_connect_deadline_))) {
@@ -1057,7 +1058,8 @@ bool SettingsScreen::handle_input(const discord::Snapshot &s, const hui::InputFr
         const auto event = dropdown_.handle(input, row ? row->key : nullptr, row ? row->count : 0);
         if (event == SettingsDropdown::Event::picked)
         {
-            if (dropdown_.option != row->level) set_pref(dropdown_.key.c_str(), dropdown_.option);
+            const int stored = dropdown_.key == "golive_bitrate" ? s.prefs.golive_bitrate : row->level;
+            if (dropdown_.option != stored) set_pref(dropdown_.key.c_str(), dropdown_.option);
             feedback.play(hui::audio::Cue::select);
         }
         else if (event == SettingsDropdown::Event::closed)
