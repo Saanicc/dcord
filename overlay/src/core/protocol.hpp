@@ -11,10 +11,26 @@
 namespace overlay {
 constexpr std::uint64_t magic=0x31434f504c564f44ULL;
 constexpr unsigned version=14;
+#ifdef OVERLAY_PARENT_DIR
+inline const char* const parent_dir=OVERLAY_PARENT_DIR;
+#else
 constexpr const char* parent_dir="/data/dcord/overlay";
+#endif
+#ifdef OVERLAY_WORKER_DIR
+inline const char* const worker_dir=OVERLAY_WORKER_DIR;
+#else
 constexpr const char* worker_dir="/user/data/dcord/overlay";
+#endif
+#ifdef OVERLAY_PARENT_LOGS
+inline const char* const parent_logs=OVERLAY_PARENT_LOGS;
+#else
 constexpr const char* parent_logs="/data/dcord/logs";
+#endif
+#ifdef OVERLAY_WORKER_LOGS
+inline const char* const worker_logs=OVERLAY_WORKER_LOGS;
+#else
 constexpr const char* worker_logs="/user/data/dcord/logs";
+#endif
 enum Function:unsigned {RootDomain,ThreadAttach,ThreadDetach,AssemblyOpen,AssemblyImage,ClassFromName,
     MethodFromName,MethodSignature,SignatureInstance,SignatureCount,SignatureReturn,TypeKind,
     CompileMethod,StringNew,RuntimeInvoke,GcNew,GcTarget,GcFree,QueryProtection,
@@ -84,7 +100,7 @@ constexpr std::uint64_t keepalive_stale_ms=5000;
 // An app action for the core (worker_dir/cmd.bin): a short word, a fresh seq each time.
 struct Command {std::uint64_t signature=magic,seq=0;char text[48]{};};
 // A typed message for the core (worker_dir/send.bin): up to 2000 characters, UTF-8, len bytes, for
-// the text chat channel (digits; empty: the call's own chat).
+// the exact displayed chat channel (nonempty digits; core never re-resolves it).
 struct Outbox {std::uint64_t signature=magic,seq=0;std::uint32_t len=0,reserved=0;char channel[24]{};char text[8192]{};};
 struct Attempt {std::uint64_t signature=magic,epoch=0,token=0;std::int32_t pid=0;std::uint32_t reserved=0;};
 inline std::uint64_t now_ms(){timespec t{};if(clock_gettime(CLOCK_MONOTONIC,&t))return 0;
@@ -97,7 +113,15 @@ inline bool valid(const Request& r,int pid,std::uint64_t build,std::uint64_t epo
     for(unsigned i=0;i<FunctionCount;i++)if(!address(r.functions[i])&&!((optional(i)||r.mode==Mode::AudioProbe)&&!r.functions[i]))return false;
     return true;
 }
+// GCC flags this checked snprintf as possible truncation once tests override the directories.
+#if defined(__GNUC__)&&!defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-truncation"
+#endif
 inline bool path(char* out,std::size_t n,const char* dir,const char* file){int rc=std::snprintf(out,n,"%s/%s",dir,file);return rc>=0&&std::size_t(rc)<n;}
+#if defined(__GNUC__)&&!defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 inline bool read_regular(const char* p,void* out,std::size_t cap,std::size_t& got,bool exact_eof){
     got=0;
     int fd=open(p,O_RDONLY|O_NONBLOCK|O_NOFOLLOW);

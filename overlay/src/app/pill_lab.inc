@@ -315,20 +315,28 @@ void change(int direction,int multiplier,bool cycle=false){
 } // namespace
 
 void reset(){
+    // Queue old raster files before forgetting them and preserve pending retirements.
+    if(image_path[0])queue_retire(image_path);
+    if(lab_raster_state.load(std::memory_order_acquire)==2){
+        if(lab_raster_res.path[0])queue_retire(lab_raster_res.path);
+        lab_raster_res={};
+        lab_raster_state.store(0,std::memory_order_release);
+    }
     lab::preset(0);background=live_icon=time_label=eye=count_label=mic=nullptr;
     editor=selection=title=range_label=hint=status_label=nullptr;
     for(void*& p:rows)p=nullptr;
     for(void*& p:time_probes)p=nullptr;
     for(void*& p:count_probes)p=nullptr;
     editor_visible=captured=true;dirty=have_shape=shape_pending=false;selected=probe_wait=0;
-    started=last_change=last_raster_attempt=shape_since=save_retry_at=version=0;last_second=~0u;
+    started=last_change=last_raster_attempt=shape_since=save_retry_at=0;last_second=~0u;
     image_path[0]=time_text[0]=count_text[0]=probe_key[0]=0;time_width=count_width=0;
     std::snprintf(status,sizeof status,"Ready");rendered_shape={};wanted_shape={};
-    lab_raster_state.store(0,std::memory_order_relaxed);lab_raster_req={};lab_raster_want={};lab_raster_res={};
-    lab_raster_gen=0;lab_raster_pending=false;lab_raster_in_flight=false;lab_queued_shape={};
-    lab_save_state.store(0,std::memory_order_relaxed);lab_save_req={};lab_save_want={};lab_save_res={};
-    lab_save_gen=edit_revision=0;lab_save_pending=false;lab_save_in_flight=false;
-    for(int i=0;i<kLabRetireSlots;i++){lab_retire_state[i].store(0,std::memory_order_relaxed);lab_retire_paths[i][0]=0;}
+    ++lab_raster_gen;lab_raster_want={};lab_raster_pending=false;lab_raster_in_flight=false;lab_queued_shape={};
+    if(lab_save_state.load(std::memory_order_acquire)==2){
+        lab_save_res={};
+        lab_save_state.store(0,std::memory_order_release);
+    }
+    ++lab_save_gen;edit_revision=0;lab_save_want={};lab_save_pending=false;lab_save_in_flight=false;
 }
 bool build(Builder& b){
     reset();load();started=last_change=lab_now();dirty=true;

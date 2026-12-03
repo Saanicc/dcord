@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Voice audio (0.5.0): Opus, DAVE frame crypto and RTP for the voice connection, and the
 // loopback socket the app streams PCM over (docs/voice-audio.md). voice.c drives the engine;
 // the packet, VAD, jitter and mixer functions below are plain and the self-checks call them.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Voice protocol pieces with no sockets or threads: transport encryption, IP discovery,
 // gateway JSON and binary frames. voice.c drives them; tests/selftest.c checks them.
 #pragma once

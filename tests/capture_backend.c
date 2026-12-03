@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <limits.h>
 #include <opus.h>
 #include <poll.h>
 #include <pthread.h>
@@ -205,7 +206,8 @@ static void load_sample(void)
 
 enum mode { H_NORMAL, H_BAD_TOKEN_FIRST, H_RECOVER, H_PAUSE_120HZ, H_DIES, H_ERROR, H_GARBAGE, H_NONE, H_WRONG_PROFILE, H_DEAF, H_FRAGMENTED, H_COALESCED, H_FLOOD, H_SLOW_HELLO,
             H_SILENT, H_PARTIAL, H_NO_IDR, H_NO_PROGRESS, H_RECOVER_HANG,
-            H_EOF_HELLO, H_EOF_PROFILE, H_EOF_HEADERS, H_SHORT_COMMANDS, H_COMMAND_STALL, H_STOP_ERROR, H_STOP_OTHER_ERROR, H_RECOVER_ERROR, H_BUSY_FIRST, H_LAUNCH_DELAY };
+            H_EOF_HELLO, H_EOF_PROFILE, H_EOF_HEADERS, H_SHORT_COMMANDS, H_COMMAND_STALL, H_STOP_ERROR, H_STOP_OTHER_ERROR, H_RECOVER_ERROR, H_BUSY_FIRST, H_LAUNCH_DELAY, H_BAD_PROFILE_DIM, H_BAD_PROFILE_FPS,
+            H_BAD_PROFILE_FLAGS, H_BAD_HEADERS_FLAGS, H_BAD_VIDEO_FLAGS, H_BAD_STATE_FLAGS, H_BAD_STATE };
 static enum mode mode;
 static _Atomic int key_partly_sent, finish_key;
 static unsigned command_writes;
@@ -311,22 +313,48 @@ static int connect_core(const uint8_t *token)
     return fd;
 }
 
-// Non-blocking look at what the core sent: returns a message type or 0; EOF sets *eof.
+static uint64_t test_ms(void)
+{
+    struct timespec t;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &t));
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+
+static int read_until(int fd, uint8_t *p, size_t len, uint64_t deadline)
+{
+    while (len) {
+        uint64_t now = test_ms();
+        if (now >= deadline) return -1;
+        struct pollfd pf = {.fd = fd, .events = POLLIN};
+        int ready = poll(&pf, 1, (int)(deadline - now));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) return -1;
+        ssize_t n = recv(fd, p, len, MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n <= 0) return -1;
+        p += n; len -= (size_t)n;
+    }
+    return 0;
+}
+
+// One deadline bounds the complete header and body, including fragmented commands.
 static int poll_msg(int fd, int wait_ms, int *eof, uint8_t *body, size_t *len)
 {
+    uint64_t deadline = test_ms() + (unsigned)(wait_ms > 0 ? wait_ms : 1000);
     struct pollfd pf = {.fd = fd, .events = POLLIN};
     if (poll(&pf, 1, wait_ms) <= 0)
         return 0;
     uint8_t h[CAP_HEADER_BYTES];
-    ssize_t n = recv(fd, h, sizeof h, MSG_WAITALL);
-    if (n != (ssize_t)sizeof h) {
+    if (read_until(fd, h, sizeof h, deadline)) {
         *eof = 1;
         return 0;
     }
     cap_header hh;
     assert(!cap_parse_header(h, &hh) && hh.len <= 64);
-    if (hh.len)
-        assert(recv(fd, body, hh.len, MSG_WAITALL) == (ssize_t)hh.len);
+    if (hh.len && read_until(fd, body, hh.len, deadline)) {
+        *eof = 1;
+        return 0;
+    }
     *len = hh.len;
     return hh.type;
 }
@@ -397,6 +425,26 @@ static void *helper_body(void *arg)
         assert(poll(&pf, 1, 3000) > 0);
         uint8_t b;
         hs.saw_eof = recv(fd, &b, 1, 0) <= 0;
+        close(fd); return NULL;
+    }
+    if (mode >= H_BAD_PROFILE_DIM && mode <= H_BAD_STATE) {
+        uint8_t profile[16] = {0}, state = mode == H_BAD_STATE ? 0xff : CAP_LIVE;
+        cap_put32(profile, mode == H_BAD_PROFILE_DIM ? UINT32_MAX : 1280);
+        cap_put32(profile + 4, 720);
+        cap_put32(profile + 8, mode == H_BAD_PROFILE_FPS ? UINT32_MAX : 30);
+        if (mode <= H_BAD_PROFILE_FLAGS)
+            send_msg(fd, CAP_PROFILE, mode == H_BAD_PROFILE_FLAGS ? CAP_KEY : 0, profile, sizeof profile);
+        else if (mode == H_BAD_HEADERS_FLAGS)
+            send_msg(fd, CAP_HEADERS, CAP_KEY, sample, (uint32_t)header_len);
+        else if (mode == H_BAD_VIDEO_FLAGS) {
+            send_msg(fd, CAP_PROFILE, 0, profile, sizeof profile);
+            send_msg(fd, CAP_HEADERS, 0, sample, (uint32_t)header_len);
+            send_msg(fd, CAP_VIDEO, CAP_PAUSED, sample + offsets[1], (uint32_t)sizes[1]);
+        } else send_msg(fd, CAP_STATE, mode == H_BAD_STATE_FLAGS ? CAP_PAUSED : 0, &state, 1);
+        struct pollfd pf = {.fd = fd, .events = POLLIN};
+        assert(poll(&pf, 1, 3000) > 0);
+        uint8_t byte;
+        hs.saw_eof = recv(fd, &byte, 1, 0) <= 0;
         close(fd); return NULL;
     }
     const int wrong = mode == H_WRONG_PROFILE;
@@ -685,9 +733,45 @@ static void *racer_thread(void *arg)
     return NULL;
 }
 
+static void deadline_cases(void)
+{
+    for (int payload = 0; payload < 2; payload++) {
+        int pair[2]; assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+        uint8_t message[CAP_HEADER_BYTES + 4] = {0}, body[64];
+        cap_pack_header(message, CAP_START, 0, 4);
+        size_t partial = payload ? CAP_HEADER_BYTES + 2 : 3;
+        assert(send(pair[1], message, partial, 0) == (ssize_t)partial);
+        uint64_t start = test_ms();
+        int eof = 0; size_t len = 0;
+        assert(!poll_msg(pair[0], 30, &eof, body, &len) && eof);
+        assert(test_ms() - start >= 30 && test_ms() - start < 1000);
+        close(pair[0]); close(pair[1]);
+    }
+}
+
+static void gap_cases(void)
+{
+    static const struct { long long gap, period; int bucket; } cases[] = {
+        {49, 100, 0}, {50, 100, 1}, {89, 100, 1}, {90, 100, 2},
+        {110, 100, 2}, {111, 100, 3}, {150, 100, 3}, {151, 100, 4},
+        {250, 100, 4}, {251, 100, 5},
+        {1, 3, 0}, {2, 3, 1}, {3, 3, 2}, {4, 3, 3}, {5, 3, 4}, {7, 3, 4}, {8, 3, 5},
+        {16666, 33333, 0}, {16667, 33333, 1}, {29999, 33333, 1}, {30000, 33333, 2},
+        {36666, 33333, 2}, {36667, 33333, 3}, {49999, 33333, 3}, {50000, 33333, 4},
+        {83332, 33333, 4}, {83333, 33333, 5},
+        {LLONG_MAX, LLONG_MAX, 2}, {LLONG_MAX, 1, 5},
+        {LLONG_MAX / 2, LLONG_MAX, 0}, {LLONG_MAX / 2 + 1, LLONG_MAX, 1},
+        {1, 0, 0}, {-1, 1, 0}
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++)
+        assert(cap_gap_bucket(cases[i].gap, cases[i].period) == cases[i].bucket);
+}
+
 int main(void)
 {
     char dir[] = "/tmp/capture-backend-XXXXXX";
+    deadline_cases();
+    gap_cases();
     load_sample();
     assert(mkdtemp(dir));
     snprintf(conn_path, sizeof conn_path, "%s/capture.conn", dir);
@@ -696,6 +780,14 @@ int main(void)
     capture_set_timeouts(3000, 2500);
     bc_set_sink(&sink);
     int cases = 0;
+    for (enum mode invalid = H_BAD_PROFILE_DIM; invalid <= H_BAD_STATE; invalid++) {
+        reset(invalid);
+        assert(bc_start() == 0);
+        WAIT(!strcmp(bc_state(), "error"), 6000);
+        check_stopped_clean();
+        assert(count_videos() == (invalid == H_BAD_VIDEO_FLAGS ? 1u : 0u));
+        cases++;
+    }
 
     // Every profile the prefs offer reaches the encoder as selector/flag/size/fps/bitrate (the
     // recommended 4, 6, 6 and 8 Mbit/s), and each run delivers the recording exactly. Only 720p30

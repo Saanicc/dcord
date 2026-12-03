@@ -76,7 +76,7 @@ static char fake_token[256];
 static int fake_http_status = 200;
 static const char *fake_http_body = "[]";
 static _Atomic int fake_http_calls = 0;
-static char fake_http_last_token[256];
+static char fake_http_last_token[256], fake_http_last_path[128];
 static int fake_reset_during_http = 0;
 static int fake_long_place = 0;
 static void (*fake_msg_sink)(const char *type, cJSON *d, int mention) = NULL;
@@ -146,7 +146,7 @@ int chat_msg_read(cJSON *m, chat_msg *out)
 http_response http_request(const char *method, const char *path, const char *json, const char *token)
 {
     (void)method;
-    (void)path;
+    snprintf(fake_http_last_path, sizeof fake_http_last_path, "%s", path);
     (void)json;
     fake_http_calls++;
     snprintf(fake_http_last_token, sizeof fake_http_last_token, "%s", token ? token : "");
@@ -323,6 +323,38 @@ int main(void)
     open_chat("600 601");
     assert(strcmp(app_chan, "500") == 0);
     assert(strcmp(open_chan, "600") == 0 && strcmp(open_focus, "601") == 0);
+    // Explicit overlay selection survives app navigation and all call transitions.
+    const char *target, *around;
+    overlay_note_channel("501");
+    chat_call_channel_locked("700");
+    current_chat_target_locked(&target, &around);
+    assert(!strcmp(target, "600") && !strcmp(around, "601"));
+    chat_call_channel_locked("");
+    current_chat_target_locked(&target, &around);
+    assert(!strcmp(target, "600"));
+    open_chat("602 0"); // Chat-list Open chat (no focused message).
+    chat_call_channel_locked("701");
+    current_chat_target_locked(&target, &around);
+    assert(!strcmp(target, "602"));
+    chat_back();
+    current_chat_target_locked(&target, &around);
+    assert(!strcmp(target, "701") && !around[0]);
+    chat_call_channel_locked("");
+    current_chat_target_locked(&target, &around);
+    assert(!strcmp(target, "501"));
+    open_chat("600 601");
+
+    chat_place destination = {0};
+    snprintf(destination.name, sizeof destination.name, "General");
+    char destination_title[72];
+    chat_destination_title(destination_title, sizeof destination_title, &destination, "700");
+    assert(!strcmp(destination_title, "#General"));
+    destination.voice = 1;
+    chat_destination_title(destination_title, sizeof destination_title, &destination, "700");
+    assert(!strcmp(destination_title, "General (voice)"));
+    chat_destination_title(destination_title, sizeof destination_title, NULL, "700");
+    assert(!strcmp(destination_title, "Channel 700"));
+
     // Overlong 24-digit ids must be rejected rather than truncated.
     open_chat("123456789012345678901234 601");
     open_chat("600 123456789012345678901234");
@@ -439,6 +471,35 @@ int main(void)
     snprintf(fake_token, sizeof fake_token, "tokC");
     post_thread(pending);
     assert(fake_http_calls == posts + 1 && strcmp(fake_http_last_token, "tokB") == 0);
+
+    // Outbox destination remains authoritative even if fallback changes before POST.
+    send_text("bound message", "800");
+    assert(post_count == 1);
+    pending = post_q[post_head];
+    post_count = post_head = 0;
+    overlay_note_channel("999");
+    chat_call_channel_locked("998");
+    post_thread(pending);
+    assert(!strcmp(fake_http_last_path, "/channels/800/messages"));
+    const int bound_posts = fake_http_calls;
+    send_text("no implicit call target", "");
+    assert(fake_http_calls == bound_posts && post_count == 0);
+    assert(strstr(chat_state.send_error, "no destination"));
+    fake_http_status = 403;
+    post_thread(outgoing_new("800", "rejected"));
+    assert(strstr(chat_state.send_error, "HTTP 403") && strstr(chat_state.send_error, "800"));
+    char error_feed[OVERLAY_FEED_MAX];
+    overlay_chat_feed(error_feed, sizeof error_feed, &chat_state, 0);
+    assert(strstr(error_feed, "Send failed: HTTP 403 (channel 800)"));
+    fake_http_status = 0;
+    post_thread(outgoing_new("800", "transport failure"));
+    assert(strstr(chat_state.send_error, "request failed"));
+    overlay_account_reset();
+    snprintf(fake_token, sizeof fake_token, "tokB");
+    fake_http_status = 201;
+    post_thread(outgoing_new("800", "created"));
+    assert(!chat_state.send_error[0]);
+    fake_http_status = 200;
 
     // No signed-in token: neither enqueue nor worker admission may POST.
     fake_token[0] = 0;
@@ -666,8 +727,10 @@ int main(void)
             assert(outgoing_enqueue(outgoing_new("800", "queued")) == 0);
         // Queue is full: next message is cleanly dropped (returns -1) instead of spawning a thread.
         assert(outgoing_enqueue(outgoing_new("800", "overflow")) == -1);
+        assert(strstr(chat_state.send_error, "queue full"));
         // Account reset drops stale queued items immediately.
         overlay_account_reset();
+        assert(!chat_state.send_error[0]);
         pthread_mutex_lock(&post_mu);
         assert(post_count == 0);
         pthread_mutex_unlock(&post_mu);

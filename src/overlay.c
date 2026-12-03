@@ -312,7 +312,7 @@ uint64_t overlay_read_command(const char *path, char *text, size_t cap)
 
 // The typed message in the outbox file: its seq (0 when there is none, or it is not valid) and
 // the text, NUL-terminated, into text (cap at least OVERLAY_TEXT_MAX + 1), and the chat's channel id
-// into channel (digits, "" for the call's chat).
+// into channel (digits; legacy empty targets are reported as send failures).
 uint64_t overlay_read_outbox(const char *path, char *text, size_t cap, char *channel, size_t channel_cap)
 {
     static overlay_outbox box; // the feed and tests only; 8 KB stays off the small thread stacks
@@ -378,6 +378,8 @@ static int chat_build(char *out, int cap, const overlay_chat *c, int skip, int n
     n += snprintf(one + n, sizeof one - (size_t)n, "\t%d\t", c->unseen < 0 ? 0 : c->unseen);
     n = put_text(one, sizeof one, n, c->focus, 23);
     n += snprintf(one + n, sizeof one - (size_t)n, "\t%d", c->rev < 0 ? 0 : c->rev);
+    if (c->send_error[0]) // optional appended text field; legacy headers remain valid
+        n = tab_put(one, sizeof one, n, c->send_error, 95);
     APPEND_LINE();
     for (int i = skip; i < c->nmsg; i++) {
         const overlay_msg *m = c->msgs + i;
@@ -965,7 +967,7 @@ static int write_line(const char *line)
 
 #if defined(__PROSPERO__) || defined(OVERLAY_ACCOUNT_TEST)
 // ---- the Chat and Mentions tabs ------------------------------------------------------------
-// One chat is shown: an Open chat's (until the call changes), else the call's own, else the channel the
+// One chat is shown: an Open chat's (until closed), else the call's own, else the channel the
 // app showed last. Its latest messages are fetched on a thread when it changes, live ones come from the
 // gateway (on_message); the mentions come from Discord's inbox once per account, then live. chat.bin has both.
 static pthread_mutex_t chat_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -974,7 +976,6 @@ static char chat_chan[24], loaded_focus[24]; // the channel the messages are of,
 static char app_chan[24];                    // the channel the app showed last
 static char open_chan[24], open_focus[24];   // Open chat's channel and message
 static char call_chan[24];                   // current call channel, mirrored under chat_mu
-static char last_call[24];
 static int open_rev; // Open chat commands so far (in the feed: a repeat of the same one still changes it)
 static int fetch_busy;
 static uint64_t fetch_seq;
@@ -1040,6 +1041,20 @@ static void current_chat_target_locked(const char **target, const char **around)
     *around = open_chan[0] ? open_focus : "";
 }
 
+// Called under chat_mu: call transitions only change the fallback, never an explicit choice.
+static void chat_call_channel_locked(const char *channel)
+{
+    snprintf(call_chan, sizeof call_chan, "%s", channel);
+}
+
+static void chat_destination_title(char *out, size_t cap, const chat_place *place, const char *channel)
+{
+    if (!place)
+        snprintf(out, cap, "Channel %s", channel);
+    else
+        snprintf(out, cap, "%s%s%s", place->dm || place->voice ? "" : "#", place->name, place->voice ? " (voice)" : ""); // PUI font has no emoji
+}
+
 static int msg_id_newer(const char *a, const char *b)
 {
     return strtoull(a, NULL, 10) > strtoull(b, NULL, 10);
@@ -1054,7 +1069,6 @@ void overlay_note_channel(const char *channel_id)
     pthread_mutex_lock(&chat_mu);
     if (strcmp(app_chan, channel_id) != 0) {
         snprintf(app_chan, sizeof app_chan, "%s", channel_id);
-        open_chan[0] = open_focus[0] = 0; // the user opened another: that one holds now
     }
     pthread_mutex_unlock(&chat_mu);
 }
@@ -1070,7 +1084,6 @@ void overlay_account_reset(void)
     app_chan[0] = 0;
     open_chan[0] = open_focus[0] = 0;
     call_chan[0] = 0;
-    last_call[0] = 0;
     fail_chan[0] = 0;
     fail_at = 0;
     fetch_busy = 0;
@@ -1122,7 +1135,7 @@ static void to_mention(const chat_msg *m, overlay_mention *out)
         snprintf(out->place, sizeof out->place, "Direct message");
         out->dm = 1;
     } else
-        snprintf(out->place, sizeof out->place, "%s \xc2\xb7 %s%s", p.server, p.voice ? "" : "#", p.name);
+        snprintf(out->place, sizeof out->place, "%s \xc2\xb7 %s%s%s", p.server, p.voice ? "" : "#", p.name, p.voice ? " (voice)" : "");
 }
 
 // A message event from the gateway (gateway thread).
@@ -1411,18 +1424,43 @@ typedef struct {
     char text[];
 } outgoing;
 
+static void send_failed(uint64_t gen, const char *channel, const char *reason, int status)
+{
+    pthread_mutex_lock(&chat_mu);
+    if (gen == account_gen) {
+        if (status)
+            snprintf(chat_state.send_error, sizeof chat_state.send_error,
+                     "Send failed: HTTP %d (channel %s)", status, channel);
+        else
+            snprintf(chat_state.send_error, sizeof chat_state.send_error,
+                     "Send failed: %s (channel %s)", reason, channel);
+    }
+    pthread_mutex_unlock(&chat_mu);
+}
+
 static void *post_thread(void *arg)
 {
     outgoing *m = arg;
     pthread_mutex_lock(&chat_mu);
     const int stale = m->gen != account_gen;
     pthread_mutex_unlock(&chat_mu);
-    if (stale || !m->token[0]) { free(m); return NULL; }
+    if (stale || !m->token[0]) {
+        send_failed(m->gen, m->channel, "account changed", 0);
+        free(m); return NULL;
+    }
     char path[64];
     char *json = chat_message_json(m->channel, m->text, NULL, NULL, NULL);
     snprintf(path, sizeof path, "/channels/%s/messages", m->channel);
     http_response r = http_request("POST", path, json, m->token);
     LOG("overlay: message of %zu bytes to %s -> %d", strlen(m->text), m->channel, r.status);
+    if (r.status < 200 || r.status >= 300)
+        send_failed(m->gen, m->channel, "request failed", r.status);
+    else { // a later success replaces an old failure
+        pthread_mutex_lock(&chat_mu);
+        if (m->gen == account_gen)
+            chat_state.send_error[0] = 0;
+        pthread_mutex_unlock(&chat_mu);
+    }
     free(r.body);
     free(json);
     free(m);
@@ -1460,6 +1498,7 @@ static int outgoing_enqueue(outgoing *m)
         const int stopping = post_stop;
         pthread_mutex_unlock(&post_mu);
         LOG("overlay: message dropped, %s", stopping ? "shutting down" : "send queue full");
+        send_failed(m->gen, m->channel, stopping ? "shutting down" : "queue full", 0);
         free(m);
         return -1;
     }
@@ -1468,6 +1507,25 @@ static int outgoing_enqueue(outgoing *m)
     pthread_cond_signal(&post_cv);
     pthread_mutex_unlock(&post_mu);
     return 0;
+}
+
+// The keyboard binds the displayed destination when opened. Never resolve it again here.
+static void send_text(const char *text, const char *target)
+{
+    pthread_mutex_lock(&chat_mu);
+    const uint64_t gen = account_gen;
+    pthread_mutex_unlock(&chat_mu);
+    const size_t n = target ? strlen(target) : 0;
+    if (!n || n >= sizeof(((overlay_outbox *)0)->channel) || strspn(target, "0123456789") != n) {
+        send_failed(gen, "?", "no destination", 0);
+        return;
+    }
+    outgoing *m = outgoing_new(target, text);
+    if (!m) {
+        send_failed(gen, target, "cannot queue message", 0);
+        return;
+    }
+    (void)outgoing_enqueue(m);
 }
 
 static void outgoing_drop_stale(uint64_t keep_gen)
@@ -1495,8 +1553,11 @@ static void *post_worker(void *arg)
         while (!post_stop && post_count == 0)
             pthread_cond_wait(&post_cv, &post_mu);
         if (post_stop) {
-            for (int i = 0; i < post_count; i++)
-                free(post_q[(post_head + i) % OVERLAY_POST_Q_CAP]);
+            for (int i = 0; i < post_count; i++) {
+                outgoing *dropped = post_q[(post_head + i) % OVERLAY_POST_Q_CAP];
+                send_failed(dropped->gen, dropped->channel, "shutting down", 0);
+                free(dropped);
+            }
             post_head = post_count = 0;
             post_exited = 1;
             pthread_cond_broadcast(&post_cv);
@@ -1759,11 +1820,7 @@ static void chat_tick(void)
     const time_t now = time(NULL);
     fetch_job *job = NULL;
     pthread_mutex_lock(&chat_mu);
-    snprintf(call_chan, sizeof call_chan, "%s", cur_call);
-    if (strcmp(cur_call, last_call) != 0) { // the call changed: Open chat's choice is over
-        snprintf(last_call, sizeof last_call, "%s", cur_call);
-        open_chan[0] = open_focus[0] = 0;
-    }
+    chat_call_channel_locked(cur_call);
     const char *target = "", *around = "";
     current_chat_target_locked(&target, &around);
     if (!target[0]) {
@@ -1814,13 +1871,10 @@ static void chat_tick(void)
     if (snap.chan[0]) {
         const int known = chat_place_of(snap.chan, &p);
         snap.kind = known && p.dm ? 'd' : 'c';
-        if (!known)
-            snprintf(snap.title, sizeof snap.title, "Chat");
-        else if (p.dm) {
-            snprintf(snap.title, sizeof snap.title, "%s", p.name);
+        chat_destination_title(snap.title, sizeof snap.title, known ? &p : NULL, snap.chan);
+        if (known && p.dm) {
             snprintf(snap.sub, sizeof snap.sub, "Direct message");
-        } else {
-            snprintf(snap.title, sizeof snap.title, "%s%s", p.voice ? "" : "#", p.name);
+        } else if (known) {
             snprintf(snap.sub, sizeof snap.sub, "%s", p.server);
         }
         if (known && p.dm && p.user[0]) {
@@ -1931,27 +1985,6 @@ static int legacy_running(void)
 static int running(void)
 {
     return running_at(OVERLAY_DIR "/status.bin", mono_ms());
-}
-
-// The overlay's keyboard sent text: to the text chat channel it names (digits, checked when the outbox is
-// read), or, with none, to the call's own chat (dropped outside a call).
-static void send_text(const char *text, const char *target)
-{
-    char *state = voice_state_json();
-    cJSON *v = state ? cJSON_Parse(state) : NULL;
-    free(state);
-    const char *st = cJSON_GetStringValue(cJSON_GetObjectItem(v, "state"));
-    const char *channel = target[0] ? target : cJSON_GetStringValue(cJSON_GetObjectItem(v, "channel"));
-    outgoing *m = NULL;
-    if (!channel || !channel[0] || strlen(channel) >= sizeof m->channel ||
-        (!target[0] && (!st || !strcmp(st, "idle") || !strcmp(st, "error"))))
-        LOG("overlay: message dropped, no chat to send it to");
-    else
-        m = outgoing_new(channel, text);
-    cJSON_Delete(v);
-    if (!m)
-        return;
-    (void)outgoing_enqueue(m);
 }
 
 // Stop the running service (its token from request.bin), restart the system UI (the
