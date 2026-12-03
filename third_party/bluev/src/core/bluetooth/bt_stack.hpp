@@ -231,6 +231,11 @@ class BtStack
     {
         return m_assumed;
     }
+    // Controller reports, including late reports for previously assumed packets.
+    long completionsConfirmed() const
+    {
+        return m_reported;
+    }
     // Completions and ACL data that belong to links that are not ours (the console's own).
     long otherTraffic() const
     {

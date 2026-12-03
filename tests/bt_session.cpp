@@ -1239,8 +1239,149 @@ static void peerConfigurationSupersedesSetup()
     }
 }
 
+static void prepareSuspendedStream(A2dpSession& session)
+{
+    session.m_sig.accept(0x44);
+    session.m_sig.up = session.m_sig.configured = true;
+    // Use a peer-selected endpoint distinct from the outgoing-setup endpoint.
+    const std::uint8_t configure[] = {0,3,4,12,1,0,7,6,0,0,0x11,0x15,40,40};
+    session.onSignal(configure, sizeof configure);
+    session.m_media.accept(0x45);
+    session.m_media.up = session.m_media.configured = true;
+    session.m_peerOpened = session.m_peerStarted = true;
+    const std::uint8_t suspend[] = {0,9,4};
+    session.onSignal(suspend, sizeof suspend);
+    assert(session.suspended() && session.m_remoteSeid == 12);
+}
+
+static void suspendSourceResume()
+{
+    Fixture f;
+    A2dpSession session(f.bt, f.clock);
+    prepareSuspendedStream(session);
+    const auto generation = session.streamGeneration();
+    const auto before = f.transport.sent.size();
+    assert(!session.resumeIfSuspended(false) && f.transport.sent.size() == before);
+    unsigned starts = 0;
+    f.transport.onPump = [&] {
+        f.clock.now += 10;
+        const auto& packet = f.transport.sent.back();
+        assert(packet[9] == avdtp::kStart && packet[10] == 12);
+        ++starts;
+        assert(session.suspended()); // sending Start alone must not clear Suspend
+        const std::uint8_t response[] = {static_cast<std::uint8_t>((session.m_label << 4) | 2),7};
+        session.onSignal(response, sizeof response);
+    };
+    assert(session.resumeIfSuspended(true));
+    assert(starts == 1 && !session.suspended() && session.m_peerStarted);
+    assert(session.streamGeneration() == generation && session.m_media.theirCid == 0x45);
+    assert(!session.resumeIfSuspended(true) && starts == 1);
+}
+
+static void suspendResumeBackoff()
+{
+    for (bool unanswered : {false, true})
+    {
+        Fixture f;
+        A2dpSession session(f.bt, f.clock);
+        prepareSuspendedStream(session);
+        std::size_t processed = f.transport.sent.size();
+        unsigned starts = 0;
+        f.transport.onPump = [&] {
+            f.clock.now += 100;
+            f.bt.m_ifCount = 0; f.bt.m_credits = 7;
+            if (processed == f.transport.sent.size()) return;
+            const auto& packet = f.transport.sent[processed++];
+            assert(packet[9] == avdtp::kStart && packet[10] == 12);
+            ++starts;
+            if (!unanswered)
+            {
+                const std::uint8_t reject[] = {static_cast<std::uint8_t>((session.m_label << 4) | 3),7,12,0x31};
+                session.onSignal(reject, sizeof reject);
+            }
+        };
+        for (unsigned attempt = 1; attempt <= 4; ++attempt)
+        {
+            const auto began = f.clock.now;
+            assert(!session.resumeIfSuspended(true) && session.suspended());
+            assert(starts == attempt && f.clock.now - began <= 1000);
+            assert(session.m_resumeAttempts == attempt);
+            assert(session.m_resumeAt == f.clock.now + (1000u << std::min(attempt - 1, 2u)));
+            if (attempt < 4)
+            {
+                f.clock.now = session.m_resumeAt - 1;
+                assert(!session.resumeIfSuspended(true) && starts == attempt);
+                ++f.clock.now;
+            }
+        }
+        f.clock.now += 60000;
+        const auto sent = f.transport.sent.size();
+        assert(!session.resumeIfSuspended(true) && f.transport.sent.size() == sent);
+        // A new peer Suspend gets a fresh bounded retry budget.
+        const std::uint8_t suspend[] = {0,9,4};
+        session.onSignal(suspend, sizeof suspend);
+        assert(session.m_resumeAttempts == 0);
+        processed = f.transport.sent.size(); // skip the Suspend accept
+        assert(!session.resumeIfSuspended(true) && starts == 5 && session.m_resumeAttempts == 1);
+    }
+}
+
+static void suspendResumeInterleavings()
+{
+    // Even a matching accept cannot revive a superseded or stopped stream.
+    for (unsigned scenario = 0; scenario < 7; ++scenario)
+    {
+        Fixture f;
+        A2dpSession session(f.bt, f.clock);
+        prepareSuspendedStream(session);
+        unsigned polls = 0;
+        bool cancelled = false;
+        f.bt.setCancel([&] { return cancelled; });
+        f.transport.onPump = [&] {
+            assert(++polls == 1);
+            f.clock.now += 10;
+            if (scenario <= 2)
+            {
+                const std::uint8_t signal[] = {0,static_cast<std::uint8_t>(
+                    scenario == 0 ? avdtp::kSuspend : scenario == 1 ? avdtp::kClose : avdtp::kAbort),4};
+                session.onSignal(signal, sizeof signal);
+            }
+            else if (scenario == 3)
+            {
+                const std::uint8_t configure[] = {0,3,4,16,1,0,7,6,0,0,0x21,0x15,40,40};
+                session.onSignal(configure, sizeof configure);
+            }
+            else if (scenario == 4) session.requestStop();
+            else if (scenario == 5) cancelled = true;
+            else f.bt.m_disconnected = true;
+            const std::uint8_t accept[] = {static_cast<std::uint8_t>((session.m_label << 4) | 2),7};
+            session.onSignal(accept, sizeof accept);
+        };
+        assert(!session.resumeIfSuspended(true) && polls == 1);
+        if (scenario != 3) assert(session.suspended());
+        if (scenario == 0) assert(session.m_resumeAttempts == 0 && !session.m_peerStarted);
+        if (scenario == 1 || scenario == 2) assert(session.peerReleased() && session.m_media.closed);
+        if (scenario == 3) assert(session.m_remoteSeid == 16 && !session.m_peerStarted);
+    }
+    // Pre-existing stop/cancel/link loss must not send or enter a wait.
+    for (unsigned scenario = 0; scenario < 3; ++scenario)
+    {
+        Fixture f;
+        A2dpSession session(f.bt, f.clock);
+        prepareSuspendedStream(session);
+        if (scenario == 0) session.requestStop();
+        else if (scenario == 1) f.bt.setCancel([] { return true; });
+        else f.bt.m_disconnected = true;
+        const auto sent = f.transport.sent.size();
+        assert(!session.resumeIfSuspended(true) && f.transport.sent.size() == sent && f.transport.pumps == 0);
+    }
+}
+
 int main()
 {
+    suspendSourceResume();
+    suspendResumeBackoff();
+    suspendResumeInterleavings();
     discoveryHintsAndBonds();
     configurationCounteroffers();
     retiredChannelDisconnects();

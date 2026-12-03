@@ -35,6 +35,9 @@ void A2dpSession::reset()
 {
     m_suspended = m_peerReleased = false;
     m_streamGeneration = 0;
+    m_suspendRevision = m_resumeAt = 0;
+    m_resumeAttempts = 0;
+    m_remoteSeid = 0;
     m_setupCommandFailed = false;
     m_activeCaps = 0;
     m_delayReporting = false;
@@ -54,12 +57,14 @@ void A2dpSession::reset()
 
 // send one AVDTP signaling command and wait for its answer; the type of the
 // answer (2 = accept) or -1
-int A2dpSession::command(std::uint8_t signal, const std::uint8_t* params, int len, std::uint64_t deadline)
+int A2dpSession::command(std::uint8_t signal, const std::uint8_t* params, int len, std::uint64_t deadline, bool resuming)
 {
     std::uint8_t cmd[2 + 62];
     const auto generation = m_streamGeneration;
-    for (int attempt = 0; attempt < 2 && !m_bt.cancelled(); attempt++)
+    const auto suspension = m_suspendRevision;
+    for (int attempt = 0; attempt < (resuming ? 1 : 2) && !m_bt.cancelled(); attempt++)
     {
+        if (resuming && (stopRequested() || m_bt.linkLost())) break;
         if (m_clock.nowMs() >= deadline) break;
         m_label = (m_label + 1) & 0xf;
         const std::size_t n = avdtp::buildCommand(m_label, signal, params, len, cmd);
@@ -69,17 +74,46 @@ int A2dpSession::command(std::uint8_t signal, const std::uint8_t* params, int le
         const auto now = m_clock.nowMs();
         if (now >= deadline) break;
         const auto left = static_cast<std::uint32_t>(std::min<std::uint64_t>(8000, deadline - now));
-        if (m_bt.wait([this, generation, signal] { return m_responseReady || m_streamGeneration != generation ||
+        if (m_bt.wait([this, generation, signal, suspension, resuming] { return m_responseReady || m_streamGeneration != generation ||
+                (resuming && (m_suspendRevision != suspension || m_media.closed || m_sig.closed)) ||
                 (signal == avdtp::kStart && stopRequested()); }, left))
         {
+            if (resuming && (m_suspendRevision != suspension || m_media.closed || m_sig.closed ||
+                    m_bt.cancelled() || m_bt.linkLost())) break;
             if (m_streamGeneration != generation || (signal == avdtp::kStart && stopRequested())) break;
             return m_response[0] & 3;
         }
         if (m_bt.linkLost()) break;
     }
-    m_setupCommandFailed = true;
+    if (!resuming) m_setupCommandFailed = true;
     logLine("avdtp: signal %#04x unanswered or superseded", signal);
     return -1;
+}
+
+bool A2dpSession::resumeIfSuspended(bool audioPending)
+{
+    if (!m_suspended || !audioPending || m_peerReleased || !m_peerConfigured ||
+        m_media.closed || m_sig.closed || !m_media.up || !m_media.configured ||
+        !m_remoteSeid || stopRequested() || m_bt.cancelled() || m_bt.linkLost() ||
+        m_resumeAttempts >= 4 || m_clock.nowMs() < m_resumeAt) return false;
+    const auto generation = m_streamGeneration;
+    const auto suspension = m_suspendRevision;
+    const unsigned attempt = ++m_resumeAttempts;
+    const int status = command(avdtp::kStart, &m_remoteSeid, 1, m_clock.nowMs() + 1000, true);
+    if (m_streamGeneration != generation || m_suspendRevision != suspension ||
+        m_peerReleased || m_media.closed || m_sig.closed || stopRequested() ||
+        m_bt.cancelled() || m_bt.linkLost()) return false;
+    if (status == avdtp::kAccept && m_responseLength >= 2 && m_response[1] == avdtp::kStart)
+    {
+        m_suspended = false;
+        m_peerStarted = true;
+        logLine("avdtp: source resumed after Suspend (attempt %u)", attempt);
+        return true;
+    }
+    // One Start per service call; failed attempts back off 1, 2, then 4 s.
+    m_resumeAt = m_clock.nowMs() + (1000u << std::min(attempt - 1, 2u));
+    if (attempt == 4) logLine("avdtp: resume exhausted 4 attempts; keeping stream suspended");
+    return false;
 }
 
 void A2dpSession::stop()
@@ -363,6 +397,7 @@ bool A2dpSession::configureSink(std::uint32_t caps, std::uint64_t deadline)
             m_activeCaps = c.freqMode | (static_cast<std::uint32_t>(c.cfg) << 8) |
                 (static_cast<std::uint32_t>(c.bitpool) << 16) | (static_cast<std::uint32_t>(c.bitpool) << 24);
             m_peerConfigured = true;
+            m_remoteSeid = static_cast<std::uint8_t>(m_sinkSeid << 2);
             return true;
         }
         if (status < 0) return false;
@@ -469,6 +504,7 @@ void A2dpSession::onSignal(const std::uint8_t* buf, int len)
         ++m_streamGeneration;
         m_suspended = false; // a fresh stream must not inherit Close/Abort's suspension
         m_peerSeid = peer.seid;
+        m_remoteSeid = peer.seid;
         if (m_media.closed) m_media.reset();
         m_delayReporting = false;
         for (int at = 4; at + 2 <= len; )
@@ -503,6 +539,9 @@ void A2dpSession::onSignal(const std::uint8_t* buf, int len)
     {
         m_peerStarted = false;
         m_suspended = true;
+        ++m_suspendRevision;
+        m_resumeAttempts = 0;
+        m_resumeAt = 0;
         n = avdtp::buildAccept(h.label, h.signal, rsp);
     }
     else if ((h.signal == avdtp::kClose || h.signal == avdtp::kAbort) && len >= 3)

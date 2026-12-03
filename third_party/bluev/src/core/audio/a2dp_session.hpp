@@ -59,6 +59,10 @@ class A2dpSession
     bool peerReleased() const { return m_peerReleased; }
     bool resumeAfterPeerClose();
     bool suspended() const { return m_suspended; }
+    // Service from the streamer, never from a signaling callback. True only
+    // when this call accepted a Start for the still-current suspension.
+    bool resumeIfSuspended(bool audioPending);
+    std::uint64_t streamGeneration() const { return m_streamGeneration; }
     L2Channel& media()
     {
         return m_media;
@@ -70,7 +74,7 @@ class A2dpSession
 
   private:
     void onSignal(const std::uint8_t* buf, int len);
-    int command(std::uint8_t signal, const std::uint8_t* params, int len, std::uint64_t deadline = ~std::uint64_t{0}); // the answer's type (2 = accept), or -1
+    int command(std::uint8_t signal, const std::uint8_t* params, int len, std::uint64_t deadline = ~std::uint64_t{0}, bool resuming = false); // the answer's type (2 = accept), or -1
     bool openSignaling(bool initiatedByUs, bool& openedByUs);
     void waitForPeerSetup(bool openedByUs);
     bool followPeer(std::uint64_t deadline); // the device configured the stream itself
@@ -106,6 +110,9 @@ class A2dpSession
     // the device may drive the AVDTP procedure itself when it reconnects
     bool m_suspended = false, m_peerReleased = false;
     std::uint64_t m_streamGeneration = 0;
+    std::uint64_t m_suspendRevision = 0, m_resumeAt = 0;
+    unsigned m_resumeAttempts = 0;
+    std::uint8_t m_remoteSeid = 0; // current remote endpoint, already shifted
     bool m_setupCommandFailed = false;
     std::uint32_t m_activeCaps = 0;
     bool m_peerConfigured = false, m_peerOpened = false, m_peerStarted = false;
