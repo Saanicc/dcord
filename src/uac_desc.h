@@ -105,26 +105,53 @@ static inline int uac_reaches_terminal(const uint8_t *data, size_t size,
     return 0;
 }
 
-static inline struct uac_feature uac_playback_feature(const uint8_t *data, size_t size,
-                                                     const struct uac_format *f)
+static inline struct uac_feature uac_playback_feature_reason(const uint8_t *data, size_t size,
+                                                            const struct uac_format *f, const char **reason)
 {
     const struct uac_feature empty = {0, 0, 0};
     struct uac_feature result = empty;
-    if (!f->present || f->channels < 1 || f->channels > 2) return result;
+    *reason = "no playback terminal or unsupported channels";
+    if (!data || size < 9 || !f->present || f->channels < 1 || f->channels > 2) return result;
+    const uint8_t *input = uac_entity(data, size, f->control_interface, f->terminal);
+    if (!input || input[0] < 6 || input[2] != 2 || uac_le16(input + 4) != 0x0101) return result;
+    *reason = "no physical output path to playback terminal";
     for (size_t off = data[0]; off < size; off += data[off]) {
         const uint8_t *terminal = data + off;
         if (terminal[1] != 0x24 || terminal[0] < (f->version == 0x200 ? 12 : 9) ||
             terminal[2] != 3 || uac_le16(terminal + 4) == 0x0101 ||
             uac_entity(data, size, f->control_interface, terminal[3]) != terminal) continue;
+        if (!uac_reaches_terminal(data, size, f->control_interface, f->version, terminal[7], f->terminal)) continue;
+        *reason = "cyclic or incomplete playback path";
         uint8_t id = terminal[7], seen[256] = {0};
         struct uac_feature found = empty;
         while (id && !seen[id] && id != f->terminal) {
             seen[id] = 1;
             const uint8_t *d = uac_entity(data, size, f->control_interface, id);
-            if (!d || d[2] != 6 || d[0] < 7) break; // Fail closed on mixers/selectors.
+            if (!d || d[0] < 7) { *reason = "missing or short entity on playback path"; break; }
+            if (d[2] == 4 || d[2] == 5) {
+                if (!d[4] || d[0] < 5u + d[4]) { *reason = "malformed mixer/selector"; break; }
+                uint8_t source = 0;
+                unsigned paths = 0;
+                for (unsigned pin = 0; pin < d[4]; pin++) {
+                    if (!uac_reaches_terminal(data, size, f->control_interface, f->version,
+                                              d[5 + pin], f->terminal)) continue;
+                    source = d[5 + pin];
+                    paths++;
+                }
+                if (paths != 1) { *reason = "ambiguous mixer/selector playback inputs"; break; }
+                // A downstream FU could also change microphone sidetone. Only
+                // accept a FU upstream of the mixing/selection point.
+                found = empty;
+                id = source;
+                continue;
+            }
+            if (d[2] != 6) { *reason = "unsupported entity on playback path"; break; }
             unsigned width = f->version == 0x200 ? 4 : d[5];
             unsigned start = f->version == 0x200 ? 5 : 6;
-            if (!width || width > 4 || d[0] < start + width + 1) break;
+            if (!width || width > 4 || d[0] < start + width + 1 || (d[0] - start - 1) % width) {
+                *reason = "malformed feature controls";
+                break;
+            }
             unsigned controls = (d[0] - start - 1) / width;
             unsigned mask = 0, mute = 0;
             for (unsigned ch = 0; ch < controls && ch <= f->channels; ch++) {
@@ -143,14 +170,36 @@ static inline struct uac_feature uac_playback_feature(const uint8_t *data, size_
         }
         // Every playback path from f->terminal must pass through the single qualifying FU.
         if (id == f->terminal) {
-            if (!found.id || result.id) return empty;
+            if (!found.id || (result.id && result.id != found.id)) {
+                *reason = "playback bypasses a common writable volume FU";
+                return empty;
+            }
             result = found;
-        } else if (uac_reaches_terminal(data, size, f->control_interface, f->version,
-                                        terminal[7], f->terminal)) {
+        } else {
             return empty;
         }
     }
+    if (result.id) {
+        // Never change a FU shared with the USB capture path.
+        for (size_t off = data[0]; off < size; off += data[off]) {
+            const uint8_t *t = data + off;
+            if (t[1] == 0x24 && t[0] >= (f->version == 0x200 ? 12 : 9) && t[2] == 3 &&
+                uac_le16(t + 4) == 0x0101 && uac_entity(data, size, f->control_interface, t[3]) == t &&
+                uac_reaches_terminal(data, size, f->control_interface, f->version, t[7], result.id)) {
+                *reason = "FU shared with USB capture";
+                return empty;
+            }
+        }
+        *reason = "exclusive playback FU";
+    }
     return result;
+}
+
+static inline struct uac_feature uac_playback_feature(const uint8_t *data, size_t size,
+                                                     const struct uac_format *f)
+{
+    const char *reason;
+    return uac_playback_feature_reason(data, size, f, &reason);
 }
 
 // Choose the first resolvable selector input. Runtime explicitly selects/verifies

@@ -23,6 +23,7 @@
 #include <sys/ioctl.h>
 #include <thread>
 #include <time.h>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -80,6 +81,8 @@ struct FakeDev {
     std::map<int, bool> iface_active; // interface_index -> kernel driver attached
     uint64_t desc_delay_us = 0;
     // Feature unit state
+    std::vector<uint8_t> product_string;
+    std::vector<std::tuple<uint8_t, uint16_t, uint16_t>> controls;
     bool has_fu = false;
     uint8_t fu_id = 2;
     uint8_t fu_mute = 0;
@@ -93,6 +96,9 @@ struct FakeDev {
     // UAC2 clock state
     std::map<uint8_t, uint8_t> selector_pin; // selector_id -> current pin
     std::map<uint8_t, uint32_t> clock_rate_hz; // clock_source_id -> single supported rate
+    std::map<uint8_t, uint32_t> clock_current_hz;
+    bool fail_clock_verify_once = false;
+    unsigned clock_set_attempts = 0;
     // Streaming / transfer state
     unsigned fs_init_calls = 0, timing_transfers = 0;
     bool freeze_clock_on_fs_init = false;
@@ -486,6 +492,13 @@ static int fake_ioctl(int fd, unsigned long req, ...)
         uint8_t cn = static_cast<uint8_t>(wval & 0xffu);
         auto *data = static_cast<uint8_t *>(c->ucr_data);
 
+        dev.controls.emplace_back(type, wval, widx);
+        if (type == 0x80 && breq == 6 && !dev.product_string.empty()) {
+            if (wlen > dev.product_string.size()) { errno = EPIPE; return -1; }
+            std::memcpy(data, dev.product_string.data(), wlen);
+            c->ucr_actlen = wlen;
+            return 0;
+        }
         // Endpoint rate SET_CUR (UAC1)
         if (type == 0x22 && breq == 1) {
             c->ucr_actlen = wlen;
@@ -567,10 +580,19 @@ static int fake_ioctl(int fd, unsigned long req, ...)
                 }
             }
             if (type == 0x21 && breq == 1 && cs == 1 && wlen == 4) {
+                dev.clock_set_attempts++;
+                dev.clock_current_hz[entity] = (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+                    ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
                 c->ucr_actlen = 4;
                 return 0;
             }
             if (type == 0xa1 && breq == 1 && cs == 1 && wlen == 4) {
+                if (dev.clock_current_hz.count(entity)) hz = dev.clock_current_hz[entity];
+                if (dev.fail_clock_verify_once && hz == 48000) {
+                    dev.fail_clock_verify_once = false;
+                    errno = EPIPE;
+                    return -1;
+                }
                 for (unsigned b = 0; b < 4; b++) data[b] = static_cast<uint8_t>(hz >> (8 * b));
                 c->ucr_actlen = 4;
                 return 0;
@@ -595,6 +617,14 @@ static void usb_headset_test_supervisor(Pending& pending, const Devices& devices
             fake::choice_pending_cleared = true;
         }
     }
+    unsigned outputs = 0, inputs = 0;
+    for (const auto& d : devices) { outputs += !!d.status.active_out; inputs += !!d.status.active_in; }
+    assert(outputs <= 1 && inputs <= 1);
+    unsigned requested_out = 0, requested_in = 0;
+    for (const auto& stream : streams) if (stream && !stream->stop) {
+        requested_out += !!stream->requested_out; requested_in += !!stream->requested_in;
+    }
+    assert(requested_out <= 1 && requested_in <= 1);
     for (const auto& stream : streams) if (stream && stream->ready) {
         const std::string node = stream->device.node;
         if (fake::seed_active_pending.exchange(false)) {
@@ -723,6 +753,26 @@ static void reset_driver_globals()
     g_nodes.clear();
 }
 
+template <typename Pred>
+static bool wait_for_fake(Pred pred, std::chrono::milliseconds timeout = std::chrono::seconds(5))
+{
+    std::unique_lock<std::mutex> lock(fake::mu);
+    return fake::cv.wait_for(lock, timeout, pred);
+}
+
+template <typename Pred>
+static bool wait_until_deadline(Pred pred, std::chrono::milliseconds timeout = std::chrono::seconds(5))
+{
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!pred()) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        std::unique_lock<std::mutex> lock(fake::mu);
+        fake::cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(1)));
+    }
+    return true;
+}
+
 static void test_r2_3_choices_now()
 {
     fake::reset();
@@ -805,14 +855,12 @@ static void test_r2_12_prefs_loaded_gate()
     pthread_t th;
     assert(pthread_create(&th, nullptr, worker, nullptr) == 0);
     // Advance well past the 5 s startup delay while prefs_loaded() is still 0.
-    while (fake::now_us.load() < 15000000u) std::this_thread::yield();
+    assert(wait_until_deadline([] { return fake::now_us.load() >= 15000000u; }));
     assert(fake::opendir_calls.load() == 0);
     assert(fake::open_calls.load() == 0);
     // Once prefs load, discovery runs.
     fake::prefs_ready = 1;
-    uint64_t start = fake::now_us.load();
-    while (fake::opendir_calls.load() == 0 && fake::now_us.load() - start < 20000000u)
-        std::this_thread::yield();
+    assert(wait_until_deadline([] { return fake::opendir_calls.load() > 0; }));
     assert(fake::opendir_calls.load() > 0);
     g_stop = true;
     pthread_join(th, nullptr);
@@ -824,7 +872,7 @@ static void test_r2_12_prefs_loaded_gate()
     fake::pace_usleep = true;
     fake::prefs_ready = 0;
     assert(pthread_create(&th, nullptr, worker, nullptr) == 0);
-    while (fake::now_us.load() < 2000000u) std::this_thread::yield();
+    assert(wait_until_deadline([] { return fake::now_us.load() >= 2000000u; }));
     g_stop = true;
     pthread_join(th, nullptr);
     assert(g_done && fake::opendir_calls.load() == 0);
@@ -1075,6 +1123,17 @@ static void test_r2_19_state_restoration()
         }
     }
     // Mid-stream failure: queued unity buffers must drain before hardware rises.
+    for (unsigned i = 0; i < USB_AUDIO_TRANSFERS; i++) {
+        Slot& out = s.slots[i];
+        out.format = &s.formats.playback;
+        assert(usb_audio_geometry(out.format, USB_AUDIO_FULL, &out.geometry));
+        out.packets = out.geometry.packets;
+        out.packet_bytes = out.geometry.bytes;
+        s.prepare(i, true);
+        for (unsigned p = 0; p < out.packets; p++)
+            for (unsigned n = 0; n < out.packet_bytes; n += 2) put_le(out.buffer[p] + n, 8192, 2);
+        assert(s.start(i));
+    }
     s.hardware_volume = true;
     s.hardware_known = true;
     s.hardware_settled = false;
@@ -1101,8 +1160,16 @@ static void test_r2_19_state_restoration()
             assert(dev.fu_mute_attempts == streaming_mute_attempts && dev.fu_vol[1] < 0 && dev.fu_vol[2] < 0);
             fake::ga_queued = 3000;
         }
-        assert(s.submit(0, false));
-        const int16_t first = (int16_t)uac_le16(slot.buffer[0]);
+        usb_fs_complete complete{};
+        assert(fake_ioctl(s.fd, USB_FS_COMPLETE, &complete) == 0 && complete.ep_index == n);
+        s.slots[n].busy = false;
+        // Every other original unity-gain buffer remains untouched until its completion.
+        for (unsigned pending = n + 1; pending < USB_AUDIO_TRANSFERS; pending++) {
+            assert(s.slots[pending].busy);
+            assert((int16_t)uac_le16(s.slots[pending].buffer[0]) == 8192);
+        }
+        assert(s.submit(n, false));
+        const int16_t first = (int16_t)uac_le16(s.slots[n].buffer[0]);
         assert(first > 0 && first <= (int16_t)(0.25f * headset_volume_gain(5) * 32768) + 1);
     }
     {
@@ -1162,6 +1229,11 @@ static void test_r2_19_state_restoration()
         assert(dev.fu_vol[2] != -16 * 256);
         dev.fail_fu_set_ch = -1;
     }
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        fake::devs["/dev/ugen1.1"].fail_fu_set_ch = 2;
+        fake::devs["/dev/ugen1.1"].fail_fu_set_once = true;
+    }
     s2.dead = true; // EIO on kernel-free device, NOT gone!
     s2.leased = false;
     s2.gone = false;
@@ -1171,7 +1243,7 @@ static void test_r2_19_state_restoration()
         const auto& dev = fake::devs["/dev/ugen1.1"];
         assert(dev.fu_mute == 1 && dev.fu_vol[1] == -14 * 256 && dev.fu_vol[2] == -16 * 256);
         assert(dev.fu_set_attempts[1] == left_attempts && dev.fu_mute_attempts == mute_attempts);
-        assert(dev.fu_set_attempts[2] == right_attempts + 1);
+        assert(dev.fu_set_attempts[2] == right_attempts + 2);
         bool reset_alt = false;
         for (auto p : dev.set_alts) if (p.first == 1 && p.second == 0) reset_alt = true;
         assert(reset_alt); // Dead kernel-free device still reset to zero_alt!
@@ -1230,6 +1302,101 @@ static void test_r2_22_clock_selector_fallback_and_restore()
         assert(fake::devs["/dev/ugen1.1"].selector_pin[20] == 1);
     }
     s2.close_device();
+}
+
+static void test_w4_b7_controls()
+{
+    fake::reset();
+    reset_driver_globals();
+    const std::string node = "/dev/ugen1.1";
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        fake::FakeDev dev;
+        dev.node = node;
+        dev.config_desc = make_fu_playback_desc();
+        dev.has_fu = true;
+        dev.fu_mute = 1;
+        dev.fu_vol[1] = dev.fu_vol[2] = -12 * 256;
+        dev.fail_fu_set_ch = 2; // Permanent single-channel failure.
+        fake::devs[node] = dev;
+    }
+    Device d;
+    bool busy = false;
+    assert(inspect(node, d, busy));
+    Stream s;
+    s.device = d.status; s.identity = d; s.formats = d.desc;
+    s.fd = fake_open(node.c_str(), O_RDWR);
+    s.open_volume();
+    assert(!s.hardware_volume);
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        const auto& dev = fake::devs[node];
+        assert(dev.fu_vol[1] == -12 * 256 && dev.fu_vol[2] == -12 * 256);
+        assert(dev.fu_mute == 0);
+    }
+    // Odd/truncated strings must preserve the caller's fallback name.
+    for (const auto& bytes : std::vector<std::vector<uint8_t>>{{3, 3, 'X'}, {5, 3, 'X', 0, 'Y'}, {4, 2, 'X', 0}}) {
+        {
+            std::lock_guard<std::mutex> lock(fake::mu);
+            fake::devs[node].product_string = bytes;
+        }
+        char name[32] = "fallback";
+        product_name(s.fd, 1, name, sizeof name);
+        assert(!strcmp(name, "fallback"));
+    }
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        fake::devs[node].product_string = {4, 3, 'X', 0};
+    }
+    char name[32] = "fallback";
+    product_name(s.fd, 1, name, sizeof name);
+    assert(!strcmp(name, "X"));
+    s.close_device();
+
+    for (unsigned access : {0u, 1u, 2u, 3u}) {
+        fake::reset();
+        reset_driver_globals();
+        {
+            std::lock_guard<std::mutex> lock(fake::mu);
+            fake::FakeDev dev;
+            dev.node = node;
+            dev.clock_rate_hz[10] = 48000;
+            dev.clock_current_hz[10] = 44100;
+            fake::devs[node] = dev;
+        }
+        Stream clock;
+        clock.fd = fake_open(node.c_str(), O_RDWR);
+        uac_format f{};
+        f.clock_source = 10;
+        f.clock_controls = (uint8_t)access;
+        // Only a declared read-only clock (1) skips SET_CUR; others are tried and verified.
+        assert(clock.try_clock_path(f, now_ms() + 2000) == (access != 1));
+        {
+            std::lock_guard<std::mutex> lock(fake::mu);
+            assert(fake::devs[node].clock_set_attempts == (access != 1 ? 1u : 0u));
+            if (access == 1) assert(fake::devs[node].clock_current_hz[10] == 44100);
+        }
+        clock.close_device();
+        {
+            std::lock_guard<std::mutex> lock(fake::mu);
+            assert(fake::devs[node].clock_current_hz[10] == 44100);
+        }
+    }
+    // A candidate that changes its clock then fails verification must roll back.
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        fake::devs[node].fail_clock_verify_once = true;
+    }
+    Stream rollback;
+    rollback.fd = fake_open(node.c_str(), O_RDWR);
+    uac_format f{};
+    f.clock_source = 10; f.clock_controls = 3;
+    assert(!rollback.try_clock_path(f, now_ms() + 2000));
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        assert(fake::devs[node].clock_current_hz[10] == 44100);
+    }
+    rollback.close_device();
 }
 
 static void test_r2_23_measure_speed_stall()
@@ -1336,26 +1503,6 @@ static void test_r2_24_stale_game_audio_reselection()
     }
 }
 
-template <typename Pred>
-static bool wait_for_fake(Pred pred, std::chrono::milliseconds timeout = std::chrono::seconds(5))
-{
-    std::unique_lock<std::mutex> lock(fake::mu);
-    return fake::cv.wait_for(lock, timeout, pred);
-}
-
-template <typename Pred>
-static bool wait_until_deadline(Pred pred, std::chrono::milliseconds timeout = std::chrono::seconds(5))
-{
-    auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (!pred()) {
-        auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) return false;
-        std::unique_lock<std::mutex> lock(fake::mu);
-        fake::cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(1)));
-    }
-    return true;
-}
-
 static void test_exhausted_connection_check()
 {
     fake::reset();reset_driver_globals();
@@ -1413,8 +1560,7 @@ static void test_r2_25_r2_8_worker_discovery()
     }
     pthread_t th;
     assert(pthread_create(&th, nullptr, worker, nullptr) == 0);
-    while (usb_headset_devices(nullptr, 0) == 0 && fake::now_us.load() < 60000000u)
-        std::this_thread::yield();
+    assert(wait_until_deadline([] { return usb_headset_devices(nullptr, 0) != 0; }));
     assert(usb_headset_devices(nullptr, 0) == 1);
     {
         std::lock_guard<std::mutex> lock(fake::mu);
@@ -1524,6 +1670,99 @@ static void test_r2_25_r2_8_worker_discovery()
     }
     fake::clock_ceiling_us = fake::now_us.load() + 2000000u;
     assert(wait_until_deadline([] { return fake::choice_pending_cleared.load(); }));
+    g_stop = true;
+    pthread_join(th, nullptr);
+}
+
+static void test_all_fu_diagnostics()
+{
+    fake::reset();
+    reset_driver_globals();
+    const std::string node = "/dev/ugen1.1";
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        fake::FakeDev dev;
+        dev.node = node;
+        dev.has_fu = true;
+        dev.config_desc = make_fu_playback_desc();
+        for (size_t off = 9; off < dev.config_desc.size(); off += dev.config_desc[off]) {
+            if (dev.config_desc[off + 1] != 0x24 || dev.config_desc[off + 2] != 3) continue;
+            const std::vector<uint8_t> mic = {
+                12, 0x24, 2, 7, 1, 2, 0, 1, 0, 0, 0, 0,
+                9, 0x24, 6, 8, 7, 1, 3, 3, 0,
+                13, 0x24, 4, 6, 2, 2, 8, 2, 3, 0, 0, 0, 0,
+            };
+            dev.config_desc[off + 7] = 6;
+            dev.config_desc.insert(dev.config_desc.begin() + off, mic.begin(), mic.end());
+            break;
+        }
+        dev.config_desc = fix_total_len(dev.config_desc);
+        fake::devs[node] = dev;
+    }
+    Device d;
+    bool busy = false;
+    assert(inspect(node, d, busy));
+    Stream s;
+    s.device = d.status; s.identity = d; s.formats = d.desc;
+    s.fd = fake_open(node.c_str(), O_RDWR);
+    s.open_volume();
+    assert(s.feature.id == 2 && s.hardware_volume);
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        unsigned mic_reads = 0;
+        for (const auto& c : fake::devs[node].controls) {
+            if (std::get<0>(c) == 0x21) assert(std::get<2>(c) == 0x0200);
+            if (std::get<2>(c) == 0x0800) {
+                assert(std::get<0>(c) == 0xa1);
+                mic_reads++;
+            }
+        }
+        assert(mic_reads == 4); // Master/channel mute + volume advertised by microphone FU.
+        fake::devs[node].controls.clear();
+    }
+    s.diagnose_controls();
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        assert(fake::devs[node].controls.empty()); // Diagnostics run only once for this open.
+    }
+    s.close_device();
+}
+
+static void test_known_idle_busy_retry()
+{
+    fake::reset();
+    reset_driver_globals();
+    const std::string node = "/dev/ugen1.1";
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        fake::prefs["usb_headset"] = USB_AUDIO_OFF;
+        fake::FakeDev dev;
+        dev.node = node;
+        dev.config_desc = make_fu_playback_desc();
+        fake::devs[node] = dev;
+    }
+    pthread_t th;
+    assert(pthread_create(&th, nullptr, worker, nullptr) == 0);
+    assert(wait_until_deadline([] { return usb_headset_devices(nullptr, 0) == 1; }));
+    {
+        std::lock_guard<std::mutex> lock(fake::mu);
+        fake::devs[node].busy_count = 2;
+        fake::FakeDev other;
+        other.node = "/dev/ugen1.2";
+        other.pid++;
+        other.config_desc = make_fu_playback_desc();
+        fake::devs[other.node] = other; // Node change forces refresh of the known idle headset.
+    }
+    usb_headset_device snap[2]{};
+    assert(wait_until_deadline([&] {
+        {
+            std::lock_guard<std::mutex> lock(fake::mu);
+            if (fake::devs[node].open_attempts < 4) return false;
+        }
+        // Open counts precede publication; the new node also has a discovery settle delay.
+        return usb_headset_devices(snap, 2) == 2;
+    }));
+    assert(snap[0].vid == 0x0b0e && snap[0].pid == 0x0e37 && snap[0].name[0]);
     g_stop = true;
     pthread_join(th, nullptr);
 }
@@ -1796,10 +2035,13 @@ int main()
     test_r2_18_handback_all_detached_and_deadline();
     test_r2_19_state_restoration();
     test_r2_22_clock_selector_fallback_and_restore();
+    test_w4_b7_controls();
     test_r2_23_measure_speed_stall();
     test_r2_24_stale_game_audio_reselection();
     test_exhausted_connection_check();
     test_r2_25_r2_8_worker_discovery();
+    test_all_fu_diagnostics();
+    test_known_idle_busy_retry();
     test_measured_capture_only_selection();
     test_r14_10_unplug_during_close();
     std::puts("PASS: USB headset driver host tests (R2-3, R2-6, R2-7, R2-8, R2-12, R2-13, R2-16, R2-17, R2-18, R2-19, R14-10, R2-22, R2-23, R2-24, R2-25)");
