@@ -2,7 +2,7 @@
 // The Discord overlay UI against a fake Builder: the core's line, the talking card, the
 // call panel, its tiles and focus.
 #include "../src/app/overlay_ui.hpp"
-static char pill_test_dir[128]{};
+static char pill_test_dir[160]{}; // holds the test's 160-byte temp paths
 #define LIVE_PILL_HOST
 #define LIVE_PILL_DIR pill_test_dir
 #include "../src/app/discord_app.inc"
