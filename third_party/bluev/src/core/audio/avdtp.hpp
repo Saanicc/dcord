@@ -14,9 +14,14 @@ enum Signal : std::uint8_t
     kGetCapabilities = 2,
     kGetAllCapabilities = 0x0c, // AVDTP 1.3; the answer is the same list
     kSetConfiguration = 3,
+    kGetConfiguration = 4,
+    kReconfigure = 5,
     kOpen = 6,
     kStart = 7,
     kClose = 8,
+    kSuspend = 9,
+    kAbort = 10,
+    kSecurityControl = 11,
     kDelayReport = 0x0d, // AVDTP 1.3: the sink's playback delay
 };
 

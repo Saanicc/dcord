@@ -12,6 +12,7 @@ namespace bluev
 class L2capReassembler
 {
   public:
+    static constexpr unsigned kMaxPayload = 4092;
     // One ACL packet's payload; `flags` is the handle field of its header.
     // True when a whole frame is ready: read it with cid(), payload() and
     // payloadLength(), then release() it. A continuation with no start, or one
@@ -44,7 +45,7 @@ class L2capReassembler
     }
 
   private:
-    std::uint8_t m_buf[4096];
+    std::uint8_t m_buf[kMaxPayload + 4];
     std::uint32_t m_need = 0; // bytes of the frame including its header; 0 = none in progress
     std::uint32_t m_len = 0;  // bytes so far
 };

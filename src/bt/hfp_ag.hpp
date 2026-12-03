@@ -73,6 +73,9 @@ class HfpAg
     std::vector<std::uint8_t> m_sdpReply;
     std::uint32_t m_hfFeatures = 0;
     std::string m_codecs; // what AT+BAC listed
+    unsigned m_sdpTransaction = 0;
+    bool m_haveBac = false;
+    bool m_codecLocked = false, m_codecDirty = false, m_allowWide = true;
     int m_offeredCodec = 0;
     bool m_wideAvailable = false;
     int m_codec = 0;      // what AT+BCS confirmed

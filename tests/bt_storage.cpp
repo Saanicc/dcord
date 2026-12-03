@@ -58,7 +58,7 @@ static void continuedSdp()
     const std::vector<std::uint8_t> second{7, 0, 2, 0, 6, 0, 3, 3, 8, 7, 0};
     assert(reply.append(first, 1) && reply.channel() == 0);
     const std::vector<std::uint8_t> stalled{7, 0, 2, 0, 4, 0, 0, 1, 0xaa};
-    assert(!reply.append(stalled, 2)); // No attributes added, even with a valid token.
+    assert(reply.append(stalled, 2)); // Bounded empty intermediate pages are valid.
     assert(!reply.append(second, 3)); // mismatched transaction
     assert(reply.append(second, 2) && reply.channel() == 7);
     // Split a valid descriptor over three replies carrying the same token.
@@ -73,6 +73,47 @@ static void continuedSdp()
     assert(malformed.channel() == 0);
     HfpSdpReply string; string.attributes = {0x25, 5, 0x19, 0, 3, 8, 7};
     assert(string.channel() == 0); // bytes inside a string are not protocol descriptors
+    // UUID16/32/128, uint8/uint16 channels and extra descriptor fields.
+    const std::vector<std::vector<std::uint8_t>> uuids = {
+        {0x19,0,3}, {0x1a,0,0,0,3},
+        {0x1c,0,0,0,3,0,0,0x10,0,0x80,0,0,0x80,0x5f,0x9b,0x34,0xfb}};
+    for (const auto& uuid : uuids)
+    for (const auto& port : std::vector<std::vector<std::uint8_t>>{{8,7}, {9,0,7}})
+    {
+        HfpSdpReply semantic;
+        std::vector<std::uint8_t> descriptor = uuid;
+        descriptor.insert(descriptor.end(), port.begin(), port.end());
+        descriptor.insert(descriptor.end(), {8,99}); // extension, not another channel
+        semantic.attributes = {0x35, static_cast<std::uint8_t>(descriptor.size())};
+        semantic.attributes.insert(semantic.attributes.end(), descriptor.begin(), descriptor.end());
+        assert(semantic.channel() == 7);
+        // An unrelated malformed sibling has a known outer sequence boundary.
+        semantic.attributes.insert(semantic.attributes.end(), {0x35, 2, 0x25, 99});
+        assert(semantic.channel() == 7);
+        auto validWithBadSibling = semantic.attributes;
+        semantic.attributes = {0x35, 2, 0x25, 99};
+        semantic.attributes.insert(semantic.attributes.end(), validWithBadSibling.begin(), validWithBadSibling.end());
+        assert(semantic.channel() == 7); // malformed bounded sibling may precede the descriptor, too
+        // Unknown boundary cannot be skipped at the top level.
+        semantic.attributes.push_back(0x35);
+        assert(semantic.channel() == 0);
+    }
+    HfpSdpReply unrelated;
+    unrelated.attributes = {0x35,5,0x19,0,0x19,8,7}; // L2CAP UUID, not RFCOMM
+    assert(unrelated.channel() == 0);
+    unrelated.attributes = {0x35,6,0x19,0,3,9,1,7}; // channel cannot fit RFCOMM range
+    assert(unrelated.channel() == 0);
+    for (unsigned declared : {10u, 20u})
+    {
+        HfpSdpReply padded;
+        auto response = std::vector<std::uint8_t>{7,0,1,0,static_cast<std::uint8_t>(declared),
+            0,7,0x35,5,0x19,0,3,8,7,0,0xff,0xff};
+        assert(padded.append(response, 1) && padded.channel() == 7);
+        response[4] = 9; // descriptor present, continuation byte outside declared envelope
+        HfpSdpReply truncated;
+        assert(!truncated.append(response, 1));
+    }
+
 }
 int main()
 {

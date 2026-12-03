@@ -57,6 +57,10 @@ struct L2Channel
     bool closed = false;          // the device closed it, or the link went down
     std::uint32_t theirMtu = 672; // 672 is the L2CAP default until they say otherwise
 
+    unsigned configAttempts = 0;
+    std::uint16_t receiveMtu = 672;
+    bool omitMtu = false, configRetry = false, configPending = false;
+
     // Optional profile hooks, called on the stack thread without waiting.
     std::function<void()> onClosed, onWritable;
 
@@ -68,6 +72,9 @@ struct L2Channel
         up = false;
         configured = false;
         closed = false;
+        configAttempts = 0;
+        receiveMtu = 672;
+        omitMtu = configRetry = configPending = false;
     }
     // forget a previous session's state
     void reset()
@@ -80,6 +87,9 @@ struct L2Channel
         configured = false;
         closed = false;
         theirMtu = 672;
+        receiveMtu = 672;
+        configAttempts = 0;
+        omitMtu = configRetry = configPending = false;
     }
 };
 
@@ -177,7 +187,9 @@ class BtStack
     }
 
     // ---- L2CAP (bt_stack_l2cap.cpp) ----
-    bool openChannel(L2Channel& channel, std::uint16_t psm, FrameHandler handler);
+    bool openChannel(L2Channel& channel, std::uint16_t psm, FrameHandler handler,
+                     std::uint64_t deadline = ~std::uint64_t{0});
+    void retireChannel(L2Channel& channel); // nonblocking close from profile callbacks
     void closeChannel(L2Channel& channel);
     // accept an inbound connection to `psm` on `channel`; binding a PSM again
     // replaces the channel (at most two PSMs)
@@ -218,6 +230,11 @@ class BtStack
     long completionsAssumed() const
     {
         return m_assumed;
+    }
+    // Controller reports, including late reports for previously assumed packets.
+    long completionsConfirmed() const
+    {
+        return m_reported;
     }
     // Completions and ACL data that belong to links that are not ours (the console's own).
     long otherTraffic() const
@@ -304,7 +321,7 @@ class BtStack
     void onChannelRequest(std::uint8_t id, const std::uint8_t* params);
     void onChannelResponse(const std::uint8_t* params);
     void onConfigureRequest(std::uint8_t id, const std::uint8_t* params, std::uint16_t length);
-    void onConfigureResponse(const std::uint8_t* params);
+    void onConfigureResponse(const std::uint8_t* params, std::uint16_t length);
     void onChannelClose(std::uint8_t id, const std::uint8_t* params);
     void onEchoRequest(std::uint8_t id, const std::uint8_t* params, std::uint16_t length);
     void onInformationRequest(std::uint8_t id, const std::uint8_t* params);
@@ -314,8 +331,9 @@ class BtStack
         Accepted,
         OpenedByPeer
     };
-    Request requestChannel(L2Channel& channel, std::uint16_t psm);
-    bool configureChannel(L2Channel& channel);
+    Request requestChannel(L2Channel& channel, std::uint16_t psm, std::uint64_t deadline = ~std::uint64_t{0});
+    bool configureChannel(L2Channel& channel, std::uint64_t deadline = ~std::uint64_t{0});
+    bool sendConfiguration(L2Channel& channel);
     void dispatch(std::uint32_t cid, const std::uint8_t* data, int length);
     void addChannel(L2Channel& channel, FrameHandler handler);
     L2Channel* channelByTheirs(std::uint16_t cid);
@@ -379,7 +397,6 @@ class BtStack
     // inquiry
     std::vector<BtDevice> m_devices;
     bool m_inqDone = false;
-    int m_skippedLogged = 0;
 
     // flow control: `m_credits` ACL buffers free of `m_creditsMax`; `m_inflight`
     // is a ring of send times of packets not yet reported completed

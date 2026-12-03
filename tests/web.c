@@ -16,6 +16,7 @@
 #undef remote_auth_restart
 
 #include <assert.h>
+#include <signal.h>
 #include <sys/stat.h>
 
 static int power_calls, power_on;
@@ -771,6 +772,8 @@ static void quit_drain_and_signout(const char *key)
 
 int main(void)
 {
+    // Replies may land on a socketpair end the test already closed (R20-11); the core ignores SIGPIPE too.
+    signal(SIGPIPE, SIG_IGN);
     bluetooth_power();
     decline_call();
     effective_owner_json();
