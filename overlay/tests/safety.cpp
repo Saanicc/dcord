@@ -24,7 +24,6 @@ static int refused_query(void*,void**,void**,int*){return -1;}
 static void check_jump(const std::uint8_t* code,const void* to){
     assert(code[0]==0x48&&code[1]==0xb8&&code[10]==0xff&&code[11]==0xe0);
     std::uintptr_t address=0;std::memcpy(&address,code+2,8);assert(address==reinterpret_cast<std::uintptr_t>(to));
-    for(unsigned i=0;i<15;i++)assert(code[i]!=0xff||code[i+1]!=0x25);
 }
 int main(){
     Request r;r.pid=123;r.epoch=456;r.build=789;r.token=1;r.deadline_ms=15000;
@@ -55,6 +54,9 @@ int main(){
     const std::uint8_t rip_relative[]={0x48,0x8b,0x05,0,0,0,0},relative_call[]={0xe8,0,0,0,0};
     assert(!home_bridge::decode_relocatable_instruction(rip_relative,sizeof rip_relative));
     assert(!home_bridge::decode_relocatable_instruction(relative_call,sizeof relative_call));
+    // R9-29: valid destination addresses whose little-endian bytes include FF 25 must pass.
+    {std::uint8_t jump[16]{};const void* target=reinterpret_cast<const void*>(std::uintptr_t(0x0000123425ff5678ULL));
+     absolute_jump(jump,target);check_jump(jump,target);}
     const int protections[]={PROT_READ|PROT_EXEC,PROT_EXEC};
     for(int original_prot:protections){
         active=Hook{};observed=0;
