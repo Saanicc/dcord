@@ -679,9 +679,11 @@ static void api_bt(int c, const char *path, const char *body)
     cJSON *in = cJSON_Parse(body ? body : "");
     const char *addr = cJSON_GetStringValue(cJSON_GetObjectItem(in, "addr"));
     int r = -1;
-    if (strcmp(path, "/api/bt/power") == 0)
-        r = hs_power(cJSON_IsTrue(cJSON_GetObjectItem(in, "on")));
-    else if (strcmp(path, "/api/bt/scan") == 0)
+    if (strcmp(path, "/api/bt/power") == 0) {
+        cJSON *on = cJSON_GetObjectItem(in, "on");
+        if (cJSON_IsBool(on))
+            r = hs_power(cJSON_IsTrue(on));
+    } else if (strcmp(path, "/api/bt/scan") == 0)
         r = hs_scan();
     else if (strcmp(path, "/api/bt/connect") == 0)
         r = hs_connect(addr);

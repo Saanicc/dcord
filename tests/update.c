@@ -5,6 +5,11 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <sys/statvfs.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+static void *update_test_realloc(void *p, size_t n);
+static char *update_test_strdup(const char *s);
 static ssize_t update_test_write(int fd, const void *data, size_t size);
 static int update_test_unlink(const char *path);
 static int update_test_link(const char *from, const char *to);
@@ -13,6 +18,8 @@ static int update_test_fflush(FILE *f);
 static int update_test_fclose(FILE *f);
 static int update_test_rename(const char *from, const char *to);
 static int update_test_statvfs(const char *path, struct statvfs *fs);
+#define realloc update_test_realloc
+#define strdup update_test_strdup
 #define link update_test_link
 #define fsync update_test_fsync
 #define fflush update_test_fflush
@@ -23,6 +30,8 @@ static int update_test_statvfs(const char *path, struct statvfs *fs);
 #define unlink update_test_unlink
 #define http_get_url fake_get_url // GitHub, served from memory (flow())
 #include "../src/update.c"
+#undef realloc
+#undef strdup
 #undef link
 #undef fsync
 #undef fflush
@@ -40,6 +49,19 @@ static int update_test_statvfs(const char *path, struct statvfs *fs);
 #include "data_paths.h"
 #include "tls.h"
 
+static int realloc_fault, strdup_fault;
+static void *update_test_realloc(void *p, size_t n)
+{
+    if (realloc_fault && !--realloc_fault) { errno = ENOMEM; return NULL; }
+    return realloc(p, n);
+}
+static char *update_test_strdup(const char *s)
+{
+    if (strdup_fault && !--strdup_fault) { errno = ENOMEM; return NULL; }
+    return strdup(s);
+}
+static int immediate_undo_fault, close_undo_fault;
+static int undo_install_fault, undo_watch, undo_synced, undo_cut, undo_restored, undo_sync_fault;
 // Faults are one-shot, so undo can complete after the failing operation.
 static int durability_fault, watch_atomic, watch_added, race_fault, force_copy;
 static int update_test_link(const char *from, const char *to)
@@ -59,6 +81,14 @@ static int fd_matches(int fd, const char *suffix)
 }
 static int update_test_fsync(int fd)
 {
+    if (undo_watch && fd_matches(fd, "/staged")) {
+        if (undo_sync_fault) {
+            undo_sync_fault = 0;
+            errno = EIO;
+            return -1;
+        }
+        undo_synced = 1;
+    }
     if ((durability_fault == 1 && fd_matches(fd, "/added")) ||
         (durability_fault == 2 && fd_matches(fd, "")) ||
         (durability_fault == 3 && fd_matches(fd, "/previous"))) {
@@ -79,7 +109,8 @@ static int update_test_fflush(FILE *f)
 }
 static int update_test_fclose(FILE *f)
 {
-    int fail = durability_fault == 5 && fd_matches(fileno(f), "/added");
+    int fail = (durability_fault == 5 || close_undo_fault) && fd_matches(fileno(f), "/added");
+    if (fail) close_undo_fault = 0;
     int r = fclose(f);
     if (fail) {
         durability_fault = 0;
@@ -90,12 +121,32 @@ static int update_test_fclose(FILE *f)
 }
 static int update_test_rename(const char *from, const char *to)
 {
+    if (immediate_undo_fault &&
+        ((immediate_undo_fault == 1 && strstr(from, "/staged/assets")) ||
+         (immediate_undo_fault == 2 && strstr(from, "/previous/assets")))) {
+        immediate_undo_fault = immediate_undo_fault == 1 ? 2 : 0;
+        errno = EIO;
+        return -1;
+    }
+    if (undo_install_fault && strstr(from, "/staged/eboot.bin")) {
+        undo_install_fault = 0;
+        undo_watch = 1;
+        undo_synced = 0;
+        errno = EIO;
+        return -1;
+    }
+    int undo_restore = undo_watch && strstr(from, "/previous/") && !strncmp(to, app_dir, strlen(app_dir));
+    if (undo_restore) assert(undo_synced);
     if (watch_added && strstr(from, "/staged/sce_module")) {
         char path[300], name[256];
         snprintf(path, sizeof path, "%s/added", work);
         assert(read_line(path, name, sizeof name) == 0 && !strcmp(name, "sce_module"));
     }
     int r = rename(from, to);
+    if (undo_restore && r == 0) {
+        undo_synced = 0;
+        if (++undo_restored == undo_cut) _exit(0);
+    }
     if (watch_atomic) {
         char boot[300], version[300];
         snprintf(boot, sizeof boot, "%s/eboot.bin", app_dir);
@@ -391,6 +442,17 @@ static void zips(void)
     snprintf(path, sizeof path, "%s/assets/a.txt", out);
     assert(has(path, "art"));
     remove_tree(out);
+    const char *directory_entry[] = {"PPSA99072/assets/"};
+    const char *empty_entry[] = {""};
+    for (int symlinked = 0; symlinked < 2; symlinked++) {
+        assert(mkdir(out, 0777) == 0);
+        snprintf(path, sizeof path, "%s/assets", out);
+        if (symlinked) assert(symlink("missing", path) == 0);
+        else put_file(path, "only copy");
+        make_zip(zip, directory_entry, empty_entry, 1, 0);
+        assert(update_unzip(zip, out, 1 << 20, NULL, why, sizeof why) != 0);
+        remove_tree(out);
+    }
     const char *bad[][1] = {{"PPSA99072/../x"}, {"PPSA99072//x"}, {"other/x"}, {"PPSA99072/a\\b"}};
     for (int i = 0; i < 4; i++) {
         mkdir(out, 0777);
@@ -535,6 +597,66 @@ static void wave3_durability(void)
     assert(swap_in(0) == 0 && restore() == 0);
     force_copy = watch_atomic = 0;
     assert(app_has("eboot.bin", "old boot"));
+}
+
+static void wave4_recovery(void)
+{
+    char path[400], why[96];
+    char **list = NULL;
+    folders("0.4.0", "0.5.0", 0);
+    snprintf(path, sizeof path, "%s/empty", work);
+    assert(mkdir(path, 0700) == 0);
+    assert(entries(path, &list) == 0 && list == NULL);
+    snprintf(path, sizeof path, "%s/staged", work);
+    for (int i = 1; i <= 3; i++) {
+        realloc_fault = i;
+        assert(entries(path, &list) == -1 && list == NULL && !realloc_fault);
+        strdup_fault = i;
+        assert(entries(path, &list) == -1 && list == NULL && !strdup_fault);
+    }
+    assert(journal_write("swapping", "0.5.0", "0.4.0") == 0);
+    immediate_undo_fault = close_undo_fault = 1;
+    assert(swap_in(0) == -2 && !immediate_undo_fault && !close_undo_fault);
+    assert(recovery_pending());
+    strcpy(u.zip_url, "https://github.com/r/app.zip");
+    u.manifest.size = 1;
+    u.state = "failed";
+    u.want_start = 0;
+    assert(update_start(why, sizeof why) == -1 && !u.want_start);
+    assert(stage() == -1 && recovery_pending());
+    snprintf(path, sizeof path, "%s/previous/assets/font", work);
+    assert(has(path, "old font"));
+    assert(swap_in(1) == 0 && app_has("assets/font", "new font"));
+
+    // An undo sync failure leaves the new entry staged and the old backup intact.
+    folders("0.4.0", "0.5.0", 0);
+    assert(journal_write("swapping", "0.5.0", "0.4.0") == 0);
+    undo_install_fault = undo_sync_fault = 1;
+    assert(swap_in(0) == -2 && !undo_sync_fault);
+    undo_watch = 0;
+    assert(swap_in(1) == 0 && app_has("assets/font", "new font") && app_has("eboot.bin", "new boot"));
+
+    // Reboot after either old entry is restored during undo. Forward replay must
+    // still finish with every entry from the new package, never a mixed version.
+    for (int cut = 1; cut <= 2; cut++) {
+        folders("0.4.0", "0.5.0", 0);
+        assert(journal_write("swapping", "0.5.0", "0.4.0") == 0);
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            undo_install_fault = 1;
+            undo_cut = cut;
+            undo_restored = 0;
+            (void)swap_in(0);
+            _exit(1);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        assert(recovery_pending() && swap_in(1) == 0);
+        assert(app_has("assets/font", "new font") && app_has("version.txt", "0.5.0") && app_has("eboot.bin", "new boot"));
+    }
+    memset(&u.manifest, 0, sizeof u.manifest);
+    u.zip_url[0] = 0;
 }
 
 static void wave3_bad_mirror(void)
@@ -1108,6 +1230,7 @@ int main(void)
     zips();
     swaps();
     wave3_durability();
+    wave4_recovery();
     wave3_bad_mirror();
     wave3_start_race();
     journals();

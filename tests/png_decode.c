@@ -58,8 +58,45 @@ static void reject(const unsigned char *png, size_t n)
     assert(malloc_calls == 0 && largest_realloc <= n && !idat_allocation);
 }
 
+static void transparency(void)
+{
+    for (int type = 0; type <= 2; type += 2) {
+        unsigned char png[1024], raw[] = {0, 7, 8, 9, 7, 8, 10};
+        unsigned char ihdr[13] = {0}, key[] = {0, 7, 0, 8, 0, 9};
+        put32(ihdr, 2); put32(ihdr + 4, 1);
+        ihdr[8] = 8; ihdr[9] = (unsigned char)type;
+        if (!type) { raw[1] = 7; raw[2] = 8; }
+        unsigned char compressed[128] = {0x78, 0x01, 1};
+        unsigned raw_size = type ? 7 : 3;
+        compressed[3] = (unsigned char)raw_size;
+        compressed[4] = 0;
+        compressed[5] = (unsigned char)~raw_size;
+        compressed[6] = 255;
+        memcpy(compressed + 7, raw, raw_size);
+        put32(compressed + 7 + raw_size, (uint32_t)adler32(1, raw, raw_size));
+        size_t size = raw_size + 11;
+        FILE *f = fmemopen(png, sizeof png, "wb");
+        assert(f && fwrite("\x89PNG\r\n\x1a\n", 1, 8, f) == 8);
+        assert(chunk(f, "IHDR", ihdr, 13) == 0);
+        assert(chunk(f, "tRNS", key, type ? 6 : 2) == 0);
+        assert(chunk(f, "IDAT", compressed, (size_t)size) == 0);
+        assert(chunk(f, "IEND", NULL, 0) == 0);
+        long n = ftell(f);
+        assert(fclose(f) == 0);
+        unsigned char *rgba = NULL;
+        int w = 0, h = 0;
+        assert(png_decode(png, (size_t)n, &rgba, &w, &h) == 0 && w == 2 && h == 1);
+        assert(rgba[3] == 0 && rgba[7] == 255);
+        free(rgba);
+        // The 16-bit key must be representable in the accepted 8-bit sample format.
+        png[41] = 1;
+        reject(png, (size_t)n);
+    }
+}
+
 int main(void)
 {
+    transparency();
     unsigned char png[8192];
     size_t n = fixture("tests/data/png-r0-4.bin", png, sizeof png);
     assert(n == 87);

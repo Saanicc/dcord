@@ -1441,6 +1441,12 @@ static void test_overlay_feed(void)
                            "\"author\":{\"id\":\"2\",\"username\":\"bob\",\"global_name\":\"Bob\",\"avatar\":\"abc\"}}");
     assert(chat_msg_read(j, &cm) && cm.mine && !strcmp(cm.text, "hi @Bob!") && !strcmp(cm.name, "Bob") &&
            !strcmp(cm.avatar, "abc") && !strcmp(cm.author, "2"));
+    cJSON_ReplaceItemInObject(j, "content", cJSON_CreateString("<@1>"));
+    assert(chat_msg_read(j, &cm) && cm.mine && !strcmp(cm.text, "Mention"));
+    cJSON_AddItemToObject(j, "embeds", cJSON_CreateArray());
+    assert(chat_msg_read(j, &cm) && !strcmp(cm.text, "Mention"));
+    cJSON_AddItemToArray(cJSON_GetObjectItem(j, "embeds"), cJSON_CreateObject());
+    assert(chat_msg_read(j, &cm) && !strcmp(cm.text, "Embed"));
     struct tm want = {.tm_year = 126, .tm_mon = 10, .tm_mday = 6, .tm_hour = 18, .tm_min = 14, .tm_sec = 3};
     assert(cm.at == timegm(&want));
     cJSON_Delete(j);

@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // No devices: migration and log I/O stay inside a temporary directory.
+#include <fcntl.h>
+#include <stdarg.h>
+#include <unistd.h>
+static int log_test_open(const char *path, int flags, ...);
+static ssize_t log_test_write(int fd, const void *data, size_t size);
+#define open log_test_open
+#define write log_test_write
 #include "../src/log.c" // exercise the bounded writer without flooding stderr
+#undef open
+#undef write
 #include "../src/data_paths.h"
 
 #include <assert.h>
@@ -8,6 +17,39 @@
 #include <stdint.h>
 #include <sys/file.h>
 
+static int fail_log_open;
+static pthread_mutex_t sink_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sink_wake = PTHREAD_COND_INITIALIZER;
+static int stall_write, sink_entered;
+static int log_test_open(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    if (fail_log_open && strstr(path, "/core.log")) {
+        fail_log_open = 0;
+        errno = EIO;
+        return -1;
+    }
+    return open(path, flags, mode);
+}
+static ssize_t log_test_write(int fd, const void *data, size_t size)
+{
+    pthread_mutex_lock(&sink_lock);
+    while (stall_write) {
+        sink_entered = 1;
+        pthread_cond_broadcast(&sink_wake);
+        pthread_cond_wait(&sink_wake, &sink_lock);
+    }
+    pthread_mutex_unlock(&sink_lock);
+    return write(fd, data, size);
+}
+
+extern int data_test_leave_errno;
 extern int data_test_missing_eperm;
 extern int data_test_missing_guard_einval;
 extern int data_test_missing_tv_einval;
@@ -406,7 +448,14 @@ static void rotation(const char *root)
     assert(pthread_mutex_lock(&queue_lock) == 0);
     queue_line("must skip a busy queue");
     assert(queue_count == 0);
-    log_info_printf("cleanup test audit"); // maintenance audit bypasses the busy queue
+    int saved_wait = log_info_wait_ms;
+    log_info_wait_ms = 40;
+    int64_t start = log_mono_ms();
+    log_info_printf("busy queue audit");
+    assert(log_mono_ms() - start < 500 && bytes(active) == was);
+    assert(pthread_mutex_unlock(&queue_lock) == 0);
+    log_info_printf("cleanup test audit");
+    log_flush(1000);
     assert(bytes(active) > was);
     FILE *audit = fopen(active, "r");
     const char *entry = "[discord] INFO cleanup test audit\n";
@@ -414,21 +463,38 @@ static void rotation(const char *root)
     assert(audit && fseek(audit, -(long)strlen(entry), SEEK_END) == 0);
     assert(fgets(audit_line, sizeof audit_line, audit) && !strcmp(audit_line, entry));
     fclose(audit);
-    assert(pthread_mutex_unlock(&queue_lock) == 0);
-    // R11-20: log_info_printf must not block indefinitely when file_lock is held.
-    {
-        int saved_wait = log_info_wait_ms;
-        log_info_wait_ms = 40;
-        stalled_audit_logged = 0;
-        assert(pthread_mutex_lock(&file_lock) == 0);
-        off_t before = bytes(active);
-        alarm(2);
-        log_info_printf("stalled sink audit");
-        alarm(0);
-        assert(bytes(active) == before && stalled_audit_logged == 1);
-        assert(pthread_mutex_unlock(&file_lock) == 0);
-        log_info_wait_ms = saved_wait;
-    }
+    // A stalled write never runs on the audit caller, and queue memory stays fixed.
+    alarm(5);
+    pthread_mutex_lock(&sink_lock);
+    stall_write = 1;
+    pthread_mutex_unlock(&sink_lock);
+    log_info_printf("stall writer here");
+    pthread_mutex_lock(&sink_lock);
+    while (!sink_entered) pthread_cond_wait(&sink_wake, &sink_lock);
+    pthread_mutex_unlock(&sink_lock);
+    start = log_mono_ms();
+    stalled_audit_logged = 0;
+    log_info_printf("stalled sink audit");
+    assert(log_mono_ms() - start < 500 && stalled_audit_logged);
+    log_info_wait_ms = 0;
+    for (int i = 0; i < 100; i++) log_info_printf("bounded audit %d", i);
+    pthread_mutex_lock(&queue_lock);
+    assert(audit_count == 64);
+    pthread_mutex_unlock(&queue_lock);
+    pthread_mutex_lock(&sink_lock);
+    stall_write = 0;
+    pthread_cond_broadcast(&sink_wake);
+    pthread_mutex_unlock(&sink_lock);
+    log_flush(1000);
+    alarm(0);
+    log_info_wait_ms = saved_wait;
+    // Failed reopen after rotation is retried on the following line.
+    assert(ftruncate(file_fd, LOG_FILE_LIMIT) == 0);
+    fail_log_open = 1;
+    file_line("failed rotation reopen");
+    assert(file_fd == -1 && !fail_log_open);
+    file_line("recovered logging");
+    assert(file_fd >= 0 && bytes(active) == (off_t)strlen("[discord] recovered logging\n"));
     // R1-11: log_flush drains queued LOG lines to core.log within its timeout.
     {
         LOG("flush-test-marker-r1-11");
@@ -449,8 +515,7 @@ static void rotation(const char *root)
     for (int i = 0; i < 4; i++)
         assert(pthread_join(threads[i], NULL) == 0);
     assert(bytes(active) <= LOG_FILE_LIMIT);
-    close(file_fd);
-    file_fd = -1;
+    log_flush(1000);
 }
 
 static void app_copy(const char *root)
@@ -683,6 +748,27 @@ static void cleanup(const char *root)
     assert(unlink(path) == 0);
     remove_all(legacy);
     assert(data_cleanup(data, probe, legacy, assets) == 0);
+    // Existing non-regular destination never authorizes deleting the legacy log.
+    snprintf(path, sizeof path, "%s/.cleanup-v1", data);
+    assert(unlink(path) == 0);
+    snprintf(path, sizeof path, "%s/capture.log", logs);
+    assert(unlink(path) == 0 && mkdir(path, 0700) == 0);
+    put(data, "capture.log", "only recoverable log");
+    assert(data_cleanup(data, probe, legacy, assets) == 1 && present(data, "capture.log"));
+    assert(rmdir(path) == 0);
+    assert(data_cleanup(data, probe, legacy, assets) == 0);
+    // EPERM from unlink of an existing file is denial, even on PS5.
+    snprintf(path, sizeof path, "%s/.cleanup-v1", data);
+    assert(unlink(path) == 0);
+    put(data, "usb-audio-probe.log", "denied");
+    snprintf(path, sizeof path, "%s/usb-audio-probe.log", data);
+    data_test_fail_unlink = path;
+    data_test_fail_errno = EPERM;
+    assert(data_cleanup(data, probe, legacy, assets) == 1 && !present(data, ".cleanup-v1"));
+    assert(present(data, "usb-audio-probe.log"));
+    data_test_fail_unlink = NULL;
+    data_test_fail_errno = EIO;
+    assert(data_cleanup(data, probe, legacy, assets) == 0);
     // An actual failed unlink leaves the marker absent, so the next run can finish.
     snprintf(path, sizeof path, "%s/.cleanup-v1", data);
     assert(unlink(path) == 0);
@@ -763,6 +849,51 @@ static void tv_marker(const char *directory)
     assert(data_tv_muted(directory, 0) == 0);
 }
 
+static void token_owner_and_copy_limits(const char *root)
+{
+    char current[400], old[400], path[600];
+    snprintf(current, sizeof current, "%s/token-current", root);
+    snprintf(old, sizeof old, "%s/token-old", root);
+    assert(mkdir(current, 0700) == 0);
+    put(current, "token", "legacy sign-in");
+    assert(data_prepare(old, current) == DATA_COPIED);
+    assert(data_token_migrate(current, "token-00000001") == 0);
+    data_token_forget_legacy(current, old, "token-00000002");
+    same_text(old, "token", "legacy sign-in");
+    put(old, "token-00000002", "other user");
+    data_token_forget_legacy(current, old, "token-00000001");
+    assert(!present(old, "token"));
+    same_text(old, "token-00000002", "other user");
+    // A receipt from a failed rename cannot claim a still-unmigrated token.
+    put(current, "token", "unclaimed");
+    put(old, "token", "unclaimed rollback");
+    data_token_forget_legacy(current, old, "token-00000001");
+    same_text(old, "token", "unclaimed rollback");
+    remove_all(old); remove_all(current);
+
+    assert(mkdir(current, 0700) == 0);
+    const char *names[] = {"token-00000001", "token-00000002"};
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s/%s", current, names[i]);
+        int fd = open(path, O_CREAT | O_WRONLY, 0600);
+        assert(fd >= 0 && ftruncate(fd, 9 * 1024 * 1024) == 0 && close(fd) == 0);
+    }
+    assert(data_prepare(old, current) & DATA_COPY_FAILED);
+    assert(!present(root, "token-old") && !present(current, ".rollback-copy-v1"));
+    for (int i = 0; i < 2; i++) put(current, names[i], "small");
+    assert(data_prepare(old, current) == DATA_COPIED);
+    remove_all(old); remove_all(current);
+    assert(mkdir(current, 0700) == 0);
+    for (int i = 0; i < 4097; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "ignored-%u", (unsigned)i);
+        put(current, name, "");
+    }
+    assert(data_prepare(old, current) & DATA_COPY_FAILED);
+    assert(!present(root, "token-old") && !present(current, ".rollback-copy-v1"));
+    remove_all(current);
+}
+
 int main(void)
 {
     char directory[] = "/tmp/dcord-data-logs-XXXXXX";
@@ -776,9 +907,13 @@ int main(void)
     data_test_missing_unlink_hits = 0;
     data_test_link_calls = 0;
     data_test_unsupported_at_calls = 0;
+    token_owner_and_copy_limits(directory);
     tv_marker(directory);
     migration(directory);
     unknown_errors(directory);
+    data_test_leave_errno = 1;
+    unknown_errors(directory);
+    data_test_leave_errno = 0;
     rotation(directory);
     app_copy(directory);
     cleanup(directory);
@@ -799,6 +934,7 @@ int main(void)
     assert(data_test_missing_guard_hits > 0);
     assert(data_test_unsupported_at_calls == 0 && data_test_missing_unlink_hits == 0);
     data_test_missing_guard_einval = 0;
+    log_flush(2000);
     remove_all(directory);
     puts("data/logs: migration, real rollback snapshot, rotation, contention, app tail cap/refresh, versioned cleanup, live-lock guards, unsupported *at avoidance, unknown errno retry and missing-path EPERM passed");
     return 0;

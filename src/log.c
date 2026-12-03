@@ -30,6 +30,8 @@ static pthread_cond_t queue_wake = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t queue_drained = PTHREAD_COND_INITIALIZER;
 static char pending[64][512];
 static unsigned queue_head, queue_count;
+static char audit_pending[64][512];
+static unsigned audit_head, audit_count;
 static int writer_busy;
 static int log_info_wait_ms = 200;
 static void file_line(const char *line);
@@ -59,17 +61,23 @@ static void *file_loop(void *unused)
     for (;;) {
         char line[512];
         pthread_mutex_lock(&queue_lock);
-        while (!queue_count)
+        while (!queue_count && !audit_count)
             pthread_cond_wait(&queue_wake, &queue_lock);
-        memcpy(line, pending[queue_head], sizeof line);
-        queue_head = (queue_head + 1) % 64;
-        queue_count--;
+        if (audit_count) {
+            memcpy(line, audit_pending[audit_head], sizeof line);
+            audit_head = (audit_head + 1) % 64;
+            audit_count--;
+        } else {
+            memcpy(line, pending[queue_head], sizeof line);
+            queue_head = (queue_head + 1) % 64;
+            queue_count--;
+        }
         writer_busy = 1;
         pthread_mutex_unlock(&queue_lock);
         file_line(line); // filesystem delays never hold the queue lock or a LOG caller
         pthread_mutex_lock(&queue_lock);
         writer_busy = 0;
-        if (!queue_count)
+        if (!queue_count && !audit_count)
             pthread_cond_broadcast(&queue_drained);
         pthread_mutex_unlock(&queue_lock);
     }
@@ -89,7 +97,7 @@ void log_flush(int timeout_ms)
         until.tv_nsec -= 1000000000L;
     }
     pthread_mutex_lock(&queue_lock);
-    while (queue_count > 0 || writer_busy) {
+    while (queue_count > 0 || audit_count > 0 || writer_busy) {
         if (pthread_cond_timedwait(&queue_drained, &queue_lock, &until) != 0)
             break;
     }
@@ -245,7 +253,7 @@ int log_init(const char *directory, const char *app_source)
     pthread_t writer;
     pthread_attr_t writer_attr;
     // Explicit stack: the default for a payload thread may be as small as 64 KiB.
-    int file_ok = file_fd >= 0 && pthread_attr_init(&writer_attr) == 0;
+    int file_ok = pthread_attr_init(&writer_attr) == 0;
     if (file_ok) {
         pthread_attr_setstacksize(&writer_attr, 256 * 1024);
         file_ok = pthread_create(&writer, &writer_attr, file_loop, NULL) == 0;
@@ -275,8 +283,15 @@ int log_init(const char *directory, const char *app_source)
     return file_ok ? 0 : -1;
 }
 
+static int64_t log_mono_ms(void);
 static void file_line_locked(const char *line)
 {
+    static int64_t next_open_ms;
+    if (file_fd < 0 && core_path[0] && log_mono_ms() >= next_open_ms) {
+        next_open_ms = log_mono_ms() + 5000; // a missing directory must not double every klog line
+        file_fd = LOG_FS_CALL(open(core_path, O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK | O_NOFOLLOW, 0600));
+        if (file_fd < 0) log_io_error("open", core_path);
+    }
     if (file_fd >= 0) {
         char output[544];
         int n = snprintf(output, sizeof output, "[discord] %s\n", line);
@@ -342,22 +357,23 @@ void log_info_printf(const char *fmt, ...)
 #else
     fprintf(stderr, "[discord] %s\n", line);
 #endif
-    // Cleanup must record each action even if the background queue is full,
-    // but must never wait indefinitely behind a stalled file sink.
-    int locked = 0;
+    // Reserve audit capacity separately from ordinary LOG traffic. Waiting covers
+    // queue admission only; all storage work belongs to the existing writer.
     const int64_t deadline = log_mono_ms() + log_info_wait_ms;
-    for (;;) {
-        if (pthread_mutex_trylock(&file_lock) == 0) {
-            locked = 1;
-            break;
+    while (atomic_load(&writer_ready)) {
+        int queued = 0;
+        if (pthread_mutex_trylock(&queue_lock) == 0) {
+            if (audit_count < 64) {
+                snprintf(audit_pending[(audit_head + audit_count) % 64], sizeof audit_pending[0], "%s", line);
+                audit_count++;
+                pthread_cond_signal(&queue_wake);
+                queued = 1;
+            }
+            pthread_mutex_unlock(&queue_lock);
         }
-        if (log_mono_ms() >= deadline)
+        if (queued || log_mono_ms() >= deadline)
             break;
         usleep(5000);
-    }
-    if (locked) {
-        file_line_locked(line);
-        pthread_mutex_unlock(&file_lock);
     }
     status_log(line);
 }
