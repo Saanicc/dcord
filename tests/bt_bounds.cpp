@@ -423,6 +423,8 @@ static void codecAndDlci(BtStack& bt)
     HfpAg ag(bt);
     ag.onAt("AT+BAC=12,20");
     assert(!ag.m_wideAvailable);
+    ag.onAt("AT+BAC=1,2,127,255,128,129,130,256"); // AirPods Pro, console 2026-12-03
+    assert(ag.m_wideAvailable && std::string(lastSend.begin(), lastSend.end()).find("ERROR") == std::string::npos);
     ag.onAt("AT+BAC=1,02");
     assert(ag.m_wideAvailable && ag.m_codec == 0);
     ag.m_offeredCodec = 1;

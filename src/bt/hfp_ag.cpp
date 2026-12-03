@@ -33,7 +33,7 @@ int codecNumber(const std::string& token)
     {
         if (digit < '0' || digit > '9') return 0;
         number = number * 10 + digit - '0';
-        if (number > 255) return 0;
+        if (number > 65535) return 0; // HFP: unknown codec IDs must be accepted (AirPods list 256)
     }
     return number;
 }
