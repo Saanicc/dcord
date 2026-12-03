@@ -181,7 +181,7 @@ int main(){
         FILE* f=std::fopen(path,"wb");assert(f);std::fputs("sentinel",f);assert(std::fclose(f)==0);};
     reset();
     assert(build(b));
-    assert(used==209&&used<=224);
+    assert(used==210&&used<=224);
     for(int i=0;i<used;i++)assert(!widgets[i].visible); // nothing before the core says anything
 
     // In a call, only talkers appear: no call title, self row, header or hints.
@@ -718,11 +718,13 @@ int main(){
      assert(scroll==9&&!std::strcmp(w(mrow[3].text)->text,"message 11")&&!std::strcmp(w(mrow[2].text)->text,"message 10"));
      padx(0x2);assert(scroll==10);
      chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t110\n",(many+men2).c_str());assert(scroll==10);} // the same focus does not pull it back
-    // Open chat with the Chat tab not answering: after a few seconds it shows what the core has.
+    // A slow Open chat must never enable compose against the previous channel.
     step(40);padx(0x400);step(40);padx(0x400);assert(page==2);padx(0x80);assert(pend_chan[0]&&page==1);
     chat_feed("H\tc\t556\t#other\tSomewhere\t\t0\t\n",men2.c_str()); // the core still has another chat
     assert(!std::strcmp(w(empty_text)->text,"Loading\xe2\x80\xa6")&&!std::strcmp(w(head_title)->text,"#raid-night"));
-    step(60*4+1);assert(!pend_chan[0]&&!std::strcmp(w(empty_text)->text,"No messages yet")&&!std::strcmp(w(head_title)->text,"#other"));
+    step(60*4+1);assert(pend_chan[0]&&loading()&&!w(in_field)->visible);
+    padx(0x20);assert(!kb); // timeout cannot send to #other
+    padx(0x10);assert(!pend_chan[0]&&!std::strcmp(sent,"chat back"));
     // An oversized command is not sent (cmd.bin holds 47 bytes).
     padx(0x400);step(40);padx(0x400);
     chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t\n","N\t12345678901234567890123\t12345678901234567890123\tX\t\tA\t1m\tt\n");
@@ -1196,6 +1198,35 @@ int main(){
         struct stat st_tmp{};
         assert(stat(temp_sym,&st_tmp)!=0);
         assert(unlink(live_image_path)==0&&rmdir(real_dir)==0);
+    }
+
+    // Compose destination stays visible with text and stays bound across feed/call changes.
+    {
+        reset();used=0;assert(build(b));
+        on_text(kCall,b);on_gesture(oui::Gesture::Chord,b);page=1;
+        on_chat("H\tc\t111\t#general\tGuild\t\t0\t\t1\n",b);
+        oui::app::open_kb(chat.chan,chat.title,b);render(b);
+        assert(!w(kb_destination)->visible); // empty: the placeholder names the destination
+        kb_type("hello");render(b);
+        assert(w(kb_destination)->visible && !std::strcmp(w(kb_destination)->text,"To #general"));
+        assert(!std::strcmp(w(kb_input)->text,"hello"));
+        on_text("3|-|o|1||0||||0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|",b);
+        assert(kb&&!std::strcmp(w(kb_destination)->text,"To #general"));
+        on_chat("H\tc\t222\tGeneral (voice)\tGuild\t\t0\t\t2\n",b);
+        assert(!std::strcmp(w(kb_destination)->text,"To #general"));
+        sent_texts=0;kb_send(b);
+        assert(sent_texts==1&&!std::strcmp(sent_channel,"111"));
+        oui::app::open_kb(chat.chan,chat.title,b);kb_type("voice chat");render(b);
+        assert(!std::strcmp(w(kb_destination)->text,"To General (voice)"));
+        kb_send(b);assert(sent_texts==2&&!std::strcmp(sent_channel,"222"));
+        on_chat("H\tc\t222\tGeneral (voice)\tGuild\t\t0\t\t3\tSend failed: HTTP 403 (channel 111)\n",b);
+        assert(shows("Send failed: HTTP 403 (channel 111)"));
+        oui::app::open_kb(chat.chan,chat.title,b);kb_type("retry");render(b);
+        assert(shows("Send failed: HTTP 403 (channel 111)"));
+        assert(shows("To General (voice)"));
+        // Legacy headers still parse; the appended error does not stick to a later empty field.
+        on_chat("H\tc\t222\tGeneral\tGuild\t\t0\t\n",b);
+        assert(!chat.send_error[0]);
     }
 
     // Bounded removal of this test's own flat temporary cache .

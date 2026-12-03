@@ -162,6 +162,7 @@ struct Msg { char id[24],avatar[64],name[40],time[12],text[140]; bool mine; };
 struct Men { char id[24],chan[24],place[80],avatar[64],name[40],age[8],text[140]; };
 struct Chat {
     char kind='-',chan[24]="",title[72]="",sub[72]="",icon[64]="",focus[24]="";
+    char send_error[96]="";
     int unseen=0;
     Msg msgs[kMsgMax]; int n=0;
     Men men[kMenMax]; int nmen=0;
@@ -217,8 +218,6 @@ int scroll=0;     // Chat: how many messages newer than the last row shown
 int men_sel=0,men_top=0; char men_id[24]=""; // Mentions: the selected one (kept by id) and the first row shown
 char last_focus[24]="";
 char pend_chan[24]="",pend_title[72]="",pend_sub[72]=""; // Open chat asked for: the Chat tab waits for it
-std::uint64_t pend_until=0;
-constexpr std::uint64_t kPendFrames=60*4;
 
 // The panel.
 char timer_shown[16]="\x01"; // the timer's text now
@@ -468,7 +467,7 @@ bool parse(const char* line,State& s){
 bool parse_chat(const char* feed,Chat& c){
     if(!feed||std::strncmp(feed,"H\t",2))return false;
     static Chat next; // 10 KB: off the stack
-    next.n=next.nmen=0;next.kind='-';next.chan[0]=next.title[0]=next.sub[0]=next.icon[0]=next.focus[0]=0;next.unseen=0;
+    next.n=next.nmen=0;next.kind='-';next.chan[0]=next.title[0]=next.sub[0]=next.icon[0]=next.focus[0]=0;next.unseen=0;next.send_error[0]=0;
     bool header=false;
     const char* p=feed;
     while(*p){
@@ -489,6 +488,8 @@ bool parse_chat(const char* feed,Chat& c){
             field(&q,next.icon,sizeof next.icon,'\t');
             field(&q,f,sizeof f,'\t');if(std::sscanf(f,"%d",&next.unseen)!=1||next.unseen<0)next.unseen=0;
             field(&q,next.focus,sizeof next.focus,'\t');
+            field(&q,f,sizeof f,'\t'); // revision (older headers may omit it)
+            field(&q,next.send_error,sizeof next.send_error,'\t');
         }else if(one[0]=='M'&&next.n<kMsgMax){
             Msg& m=next.msgs[next.n++];
             field(&q,m.id,sizeof m.id,'\t');field(&q,m.avatar,sizeof m.avatar,'\t');
@@ -534,7 +535,7 @@ void place(Builder& b,float tiles_top,float content_end){
     const Rect back_w[4]={{1390,hy+5,50,40},{1788,hy+5,62,40},{1687,hy+5,48,40},{1493,hy+5,96,40}};
     const Rect list_g[4]={{1347,hy+1,37,37},{1722,hy+1,37,37},{1528,hy+5,82,28},{0,0,1,1}};
     const Rect list_w[4]={{1392,hy+5,90,40},{1767,hy+5,100,40},{1618,hy+5,70,40},{0,0,1,1}};
-    const bool lists=!settings&&page>0,back=lists&&page==1&&chat.focus[0];
+    const bool lists=!settings&&page>0,back=lists&&page==1&&(chat.focus[0]||pend_chan[0]);
     for(int i=0;i<4;i++){
         b.set_rect(hint_icon[i],back?back_g[i]:lists?list_g[i]:call_g[i]);
         b.set_rect(hint_text[i],back?back_w[i]:lists?list_w[i]:call_w[i]);}
@@ -824,6 +825,7 @@ constexpr const char* kSymbols[3][kKbCols]={
     {"-","/",":",";","<","=",">","[","]","\\","^"},
     {"_","`","{","|","}","~",",",".","?","\xe2\x82\xac","\xc2\xa3"}};
 void* kb_field=nullptr; void* kb_input=nullptr; void* kb_pages=nullptr; void* kb_hl=nullptr;
+void* kb_destination=nullptr; // always visible while composing, including with typed text
 void* kb_measure=nullptr; // an inkless copy of the text before the caret: its width places the caret
 void* kb_bar=nullptr;     // the caret: a thin coral bar over the text (a "|" in it moved the letters)
 int kb_blink=0;           // frames since the last key: the caret blinks once it rests
@@ -944,8 +946,18 @@ void place_hl(Builder& b){
 void render_kb(Builder& b){
     const bool on=kb&&open;
     show(b,kb_field,on);show(b,kb_input,on);show(b,kb_pages,on);show(b,kb_hl,on);show(b,kb_bar,on);
-    show(b,kb_measure,on); // inkless; drawn only so PUI lays it out
+    show(b,kb_destination,on&&kb_len>0);show(b,kb_measure,on); // inkless measure; destination only while typing (empty: placeholder names it)
     if(!on)return;
+    char destination[80];std::snprintf(destination,sizeof destination,"To %s",kb_title[0]?kb_title:kb_channel);
+    // Reserve room for an ellipsis; keep whole UTF-8 characters inside the compose bar.
+    int end=0;float width=0;
+    while(destination[end]){
+        int bytes;const float advance=20*char_em(cp_at(destination,end,&bytes));
+        if(width+advance>kKbW-100)break;
+        width+=advance;end+=bytes;
+    }
+    if(destination[end])std::snprintf(destination+end,sizeof destination-std::size_t(end),"\xe2\x80\xa6");
+    b.set_text(kb_destination,destination);
     static char text[kKbMax*4+16]; // off the stack
     int caret_at=0;
     if(kb_len)field_text(text,sizeof text,&caret_at);
@@ -961,7 +973,7 @@ void render_kb(Builder& b){
         b.set_text(kb_measure,before);x=b.text_width(kb_measure);
         if(x<=0){x=0;for(int i=0;i<caret_at;){int n;x+=char_em(cp_at(before,i,&n))*kKbTextSize;i+=n;}}}
     else b.set_text(kb_measure,""); // nothing stale under the placeholder
-    b.set_rect(kb_bar,{kKbTextX+x,kKbFieldY+16,3,40});
+    b.set_rect(kb_bar,{kKbTextX+x,kKbFieldY+30,3,34});
     art(b,kb_pages,kb_page?"kb_symbols":kb_shift==2?"kb_caps":kb_shift?"kb_upper":"kb_lower");
     place_hl(b);
 }
@@ -983,7 +995,7 @@ void split_place(const char* place,char* server,std::size_t scap,char* chan,std:
     std::snprintf(chan,ccap,"%s",dot+4);
 }
 
-bool loading(){return pend_chan[0]&&std::strcmp(chat.chan,pend_chan)!=0&&frame_now<pend_until;}
+bool loading(){return pend_chan[0]&&std::strcmp(chat.chan,pend_chan)!=0;}
 bool chat_ready(){return chat.kind!='-'&&!loading();}
 int max_scroll(){return chat.n>kMsgRows?chat.n-kMsgRows:0;}
 int men_shown(){return chat.nmen<kMsgRows?chat.nmen:kMsgRows;}
@@ -1063,6 +1075,7 @@ float render_pages(Builder& b){
             if(chat.kind=='d'&&chat.icon[0])set_key_avatar(b,head_icon,chat.icon);
             else art(b,head_icon,"hash_icon");
         }
+        if(chat.send_error[0])b.set_text(head_sub,chat.send_error);
         b.set_rect(head_icon,{kRowX+6,kHeadY,64,64});
         const float room=kRowW-88;
         b.set_rect(head_title,{kRowX+88,kHeadY-2,room,38});
@@ -1377,7 +1390,7 @@ void render(Builder& b){
 
     b.set_text(hint_text[3],in_call?"Call chat":"Back");
     const bool act=settings?!settings_help:page==0||(page==1?chat_ready():chat.nmen>0);
-    const bool hints[4]={act,true,!settings||help_hint,!settings&&page==1&&chat.focus[0]&&!kb}; // another chat than the default
+    const bool hints[4]={act,true,!settings||help_hint,!settings&&page==1&&(chat.focus[0]||pend_chan[0])&&!kb}; // another chat than the default
     for(int i=0;i<4;i++){
         const bool on=open&&hints[i];
         show(b,hint_icon[i],on);show(b,hint_text[i],on);}
@@ -1387,8 +1400,8 @@ void render(Builder& b){
 }  // namespace
 
 void reset(){
-    st=State{};chat.n=chat.nmen=chat.unseen=0;chat.kind='-';chat.chan[0]=chat.title[0]=chat.sub[0]=chat.icon[0]=chat.focus[0]=0;
-    page=scroll=men_sel=men_top=0;men_id[0]=last_focus[0]=pend_chan[0]=0;pend_until=0;reveal=0;pill_x=-1;slide_t=99;
+    st=State{};chat.n=chat.nmen=chat.unseen=0;chat.kind='-';chat.chan[0]=chat.title[0]=chat.sub[0]=chat.icon[0]=chat.focus[0]=0;chat.send_error[0]=0;
+    page=scroll=men_sel=men_top=0;men_id[0]=last_focus[0]=pend_chan[0]=0;reveal=0;pill_x=-1;slide_t=99;
     tabs_bg=tab_on=tab_badge=tab_count=head_icon=head_title=head_sub=men_focus=in_field=in_text=in_kb=empty_text=nullptr;
     for(void*& w:page_word)w=nullptr;
     for(MsgRow& r:mrow)r=MsgRow{};
@@ -1408,7 +1421,7 @@ void reset(){
     for(int j=0;j<kOptions;j++)drop_word[j]=nullptr;
     nitro_note[0]=nitro_note[1]=nullptr;
     kb=false;kb_text[0]=0;kb_len=kb_chars=kb_caret=0;kb_shift=kb_page=0;kb_row=1;kb_col=0;kb_x=0.5f;kb_sx=kb_sy=0;
-    kb_field=kb_input=kb_pages=kb_hl=kb_measure=kb_bar=nullptr;kb_blink=kb_hold=0;kb_shown[0]=0;kb_style=-1;
+    kb_field=kb_input=kb_pages=kb_hl=kb_destination=kb_measure=kb_bar=nullptr;kb_blink=kb_hold=0;kb_shown[0]=0;kb_style=-1;
     dock=dock_mid=dock_end=title=clock=timer=timer_probe=tile_sub=tile_focus=rule=nullptr;std::snprintf(timer_shown,sizeof timer_shown,"\x01");probe_wait=0;timer_w=0;
     pill::preset(2);
     card=live_background=live_icon=live_time=live_eye=live_count=live_mic=nullptr;
@@ -1543,10 +1556,11 @@ bool build(Builder& b){
 
     // The keyboard, on top of everything (placed in render_kb).
     kb_field=image(b,{kKbX,kKbFieldY,kKbW,kKbFieldH},"kb_field");
-    kb_input=label(b,{kKbX+28,kKbFieldY+14,kKbW-56,46},30,3,kWhite);
+    kb_destination=label(b,{kKbX+28,kKbFieldY+3,kKbW-56,25},20,0,kDim);
+    kb_input=label(b,{kKbX+28,kKbFieldY+28,kKbW-56,40},30,3,kWhite);
     kb_pages=image(b,{kKbX,kKbY,kKbW,kKbH},"kb_lower");
     kb_hl=image(b,at,"kb_hl_1");
-    kb_measure=label(b,{kKbTextX,kKbFieldY+14,kKbW-56,46},kKbTextSize,3,Color{1,1,1,0});
+    kb_measure=label(b,{kKbTextX,kKbFieldY+28,kKbW-56,40},kKbTextSize,3,Color{1,1,1,0});
     kb_bar=image(b,at,"kb_caret");if(kb_bar)b.set_tint(kb_bar,kCoral);
 
     // Text is the overlay's job; pictures may be missing on a firmware without ImageBox.
@@ -1626,7 +1640,7 @@ void kb_move_caret(int dir){
 void kb_shift_key(){if(!kb_page)kb_shift=kb_shift==0?1:kb_shift==1?2:0;} // twice in a row: caps lock
 
 void kb_send(Builder& b){
-    if(!kb_len)return;
+    if(!kb_len||!kb_channel[0])return;
     if(!b.send_text(kb_text,kb_channel))return;
     kb_clear_draft_slot(kb_channel);
     kb_text[0]=0;kb_len=kb_chars=kb_caret=0;kb_shift=0;kb_page=0;
@@ -1780,6 +1794,7 @@ void open_kb(const char* channel,const char* name,Builder& b){
         kb_load_draft(next_chan);
         kb_shift=0;kb_page=0;
     }
+    if(!next_chan[0])return;
     kb=true;std::snprintf(kb_channel,sizeof kb_channel,"%s",next_chan);std::snprintf(kb_title,sizeof kb_title,"%s",next_name);
     kb_x=key_center(kb_row,kb_col);render(b);
 }
@@ -1791,7 +1806,7 @@ void chat_pad(std::uint32_t down,Builder& b){
         const int to=scroll+move<0?0:scroll+move>max_scroll()?max_scroll():scroll+move;
         if(to!=scroll){scroll=to;render(b);}}
     if((down&kTriangle)&&chat_ready())open_kb(chat.chan,chat.title,b);
-    if((down&kSquare)&&chat.focus[0]){b.send("chat back");chat.focus[0]=0;render(b);} // back to the call's chat (or the app's)
+    if((down&kSquare)&&(chat.focus[0]||pend_chan[0])&&b.send("chat back")){chat.focus[0]=pend_chan[0]=0;render(b);} // back to the call's chat (or the app's)
 }
 
 // Mentions: up/down select; Cross opens that chat (the core fetches it; the Chat tab waits for it).
@@ -1804,12 +1819,11 @@ void men_pad(std::uint32_t down,Builder& b){
         const Men& m=chat.men[men_sel];
         char command[64];
         if(std::snprintf(command,sizeof command,"chat %s %s",m.chan,m.id)>=48)return; // cmd.bin holds 47
-        b.send(command);
+        if(!b.send(command))return;
         std::snprintf(pend_chan,sizeof pend_chan,"%s",m.chan);
         char server[72],chan[72];split_place(m.place,server,sizeof server,chan,sizeof chan);
         std::snprintf(pend_title,sizeof pend_title,"%s",chan[0]?chan:m.name);
         std::snprintf(pend_sub,sizeof pend_sub,"%s",server[0]?server:"Direct message");
-        pend_until=frame_now+kPendFrames;
         scroll=0;last_focus[0]=0;
         set_page(1,b);}
 }
@@ -1958,7 +1972,6 @@ void on_tick(std::uint64_t frame,Builder& b){
     if(probe_wait&&open&&!--probe_wait){ // the widest timer text, laid out by now
         const float w=b.text_width(timer_probe);
         if(w>0){timer_w=w;place_timer(b);}}
-    if(pend_chan[0]&&frame_now>=pend_until){pend_chan[0]=0;if(open)render(b);} // the chat never came: what the core shows
     if(kb&&open&&kb_bar){ // the caret blinks (0.5 s on, 0.5 s off) while no key is pressed
         if(++kb_blink>=30&&kb_blink%30==0)show(b,kb_bar,(kb_blink/30)%2==0);}
     if(st.state!='x'&&frame_now-alive_at>kStaleFrames){ // no beat: as if the core quit
