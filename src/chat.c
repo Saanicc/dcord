@@ -1258,6 +1258,8 @@ int chat_msg_read(cJSON *m, chat_msg *out)
     if (!out->text[0])
         snprintf(out->text, sizeof out->text, "%s",
                  cJSON_GetArraySize(cJSON_GetObjectItem(m, "sticker_items")) > 0 ? "Sticker"
-                 : cJSON_GetArraySize(cJSON_GetObjectItem(m, "attachments")) > 0 ? "Attachment" : "Embed");
+                 : cJSON_GetArraySize(cJSON_GetObjectItem(m, "attachments")) > 0 ? "Attachment"
+                 : cJSON_GetArraySize(cJSON_GetObjectItem(m, "embeds")) > 0 ? "Embed"
+                 : out->mine ? "Mention" : "Message");
     return 1;
 }

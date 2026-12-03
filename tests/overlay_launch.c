@@ -33,7 +33,7 @@ static void stop_service(void) { ++stop_calls; fake_running_value = 0; }
 static int prefs_get(const char *key) { (void)key; return 1; }
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-static int next_fd, paused, resume_first, stalled, create_fail, creates;
+static int next_fd, paused, resume_first, stalled, create_fail, creates, fcntl_fail_cmd;
 static unsigned char streams[2][64];
 static size_t lengths[2], send_limit;
 static unsigned busy_ms, writable_delay_ms, sleep_calls, usleep_calls;
@@ -76,6 +76,10 @@ static int fake_fcntl(int fd, int cmd, ...)
 {
     (void)fd;
     assert(cmd == F_GETFL || cmd == F_SETFL);
+    if (cmd == fcntl_fail_cmd) {
+        errno = EINVAL;
+        return -1;
+    }
     return 0;
 }
 static int fake_connect(int fd, const struct sockaddr *to, socklen_t len)
@@ -183,6 +187,7 @@ int main(void)
     reloading = 0; // No worker runs in this seam.
     create_fail = 1;
     assert(overlay_reload() == -1 && !launch_state(NULL));
+    assert(launch_reload_result() == -1 && launch_reload_result() == 0);
     create_fail = 0;
     launching = 1;
     assert(overlay_reload() == -1);
@@ -206,6 +211,15 @@ int main(void)
     pthread_join(a, NULL);
     assert(lengths[0] == 8 && lengths[1] == 8);
     assert(!memcmp(streams[0], "AAAAAAAA", 8) && !memcmp(streams[1], "BBBBBBBB", 8));
+
+    // PS5 cannot rely on O_NONBLOCK taking effect: neither fcntl failure rejects upload.
+    const int failed_commands[] = {F_GETFL, F_SETFL};
+    for (size_t i = 0; i < sizeof failed_commands / sizeof *failed_commands; i++) {
+        fcntl_fail_cmd = failed_commands[i];
+        next_fd = 0; lengths[0] = 0; ticks = 0;
+        assert(send_elf(path_a) == 1 && lengths[0] == 8);
+    }
+    fcntl_fail_cmd = -1;
 
     // Busy but healthy elfldr can take 5 s before accepting writes.
     next_fd = 0;
@@ -279,6 +293,7 @@ int main(void)
     next_fd = 0; lengths[0] = 0;
     reload_job(NULL);
     assert(!launch_state(&stamped) && stamped == 0 && sleep_calls == 0);
+    assert(launch_reload_result() == -1 && launch_reload_result() == 0);
 
     // R8-19: reload_thread fails cleanly when service upload fails after restart.
     FILE *fr = fopen(rst_elf, "wb");
@@ -290,6 +305,7 @@ int main(void)
     next_fd = 0; lengths[0] = 0; lengths[1] = 0;
     reload_job(NULL);
     assert(!launch_state(&stamped) && stamped == 0 && sleep_calls == 1);
+    assert(launch_reload_result() == -1);
 
     // R8-19: reload_thread waits for running() confirmation; timeout clears launched_at.
     fs = fopen(svc_elf, "wb");
@@ -300,6 +316,7 @@ int main(void)
     next_fd = 0; lengths[0] = 0; lengths[1] = 0;
     reload_job(NULL);
     assert(!launch_state(&stamped) && stamped == 0 && usleep_calls == 100);
+    assert(launch_reload_result() == -1);
 
     // R8-19: reload_thread preserves launched_at when worker confirms running() within budget.
     fake_running_value = 0; fake_running_ready_after = 4; fake_running_calls = 0;
@@ -309,6 +326,7 @@ int main(void)
     ticks = 12000;
     reload_job(NULL);
     assert(!launch_state(&stamped) && stamped > 0 && usleep_calls < 100);
+    assert(launch_reload_result() == 1);
 
     // A fresh-looking current status must not confirm reload while legacy locks remain.
     fake_legacy = 1; fake_running_value = 1; fake_running_ready_after = 0;
@@ -317,6 +335,7 @@ int main(void)
     next_fd = 0; lengths[0] = lengths[1] = 0;
     reload_job(NULL);
     assert(!launch_state(&stamped) && stamped == 0 && usleep_calls == 100);
+    assert(launch_reload_result() == -1);
     assert(stop_calls == (int)before_stops);
     fake_legacy = 0;
 

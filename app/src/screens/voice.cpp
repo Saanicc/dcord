@@ -263,6 +263,11 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     const discord::Voice &v = s.voice;
     const bool live = v.active();
     relay_notice_ = std::max(0.0f, relay_notice_ - dt);
+    if (relay_wait_ && (relay_wait_left_ -= dt) <= 0.0f)
+    {
+        relay_wait_ = false;
+        relay_notice_ = 5.0f;
+    }
     if (s.overlay_pick.seq != relay_seen_)
     {
         relay_seen_ = s.overlay_pick.seq;
@@ -296,6 +301,7 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
             requests.push_back(r);
             relay_reply_ = s.relay_pick_reply;
             relay_wait_ = true;
+            relay_wait_left_ = 30.0f;
             relay_prompt_ = false;
             relay_notice_ = 0.0f;
             feedback.play(hui::audio::Cue::toggle);

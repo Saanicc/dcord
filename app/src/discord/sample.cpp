@@ -369,7 +369,21 @@ void apply_sample(Snapshot &s, const Request &r)
     {
         Bluetooth &b = s.bt;
         if (r.content == "power")
-            b.enabled = b.on = r.on, b.state = r.on ? "idle" : "off";
+        {
+            b.enabled = b.on = r.on;
+            b.state = r.on ? "idle" : "off";
+            if (!r.on)
+            {
+                b.name.clear();
+                b.addr.clear();
+                b.route.clear();
+                b.mic.clear();
+                b.message.clear();
+                b.connecting_addr.clear();
+                b.airpods = false;
+                b.delay_ms = -1;
+            }
+        }
         else if (r.content == "scan" && b.devices.size() < 2)
             b.devices.push_back({"00:1B:66:00:00:02", "Headphones", false});
         else if (r.content == "connect")
