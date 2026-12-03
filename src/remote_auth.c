@@ -2,6 +2,7 @@
 #include "json_num.h"
 #include "browser_auth.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,6 +24,13 @@
 
 #define REMOTE_AUTH_URL "wss://remote-auth-gateway.discord.gg/?v=2"
 #define QR_PREFIX "https://discord.com/ra/"
+
+static atomic_uint cancel_generation;
+
+void remote_auth_restart(void)
+{
+    atomic_fetch_add(&cancel_generation, 1);
+}
 
 static int64_t now_ms(void)
 {
@@ -109,7 +117,7 @@ static int redeem_ticket(mbedtls_pk_context *pk, const char *ticket, char *out, 
     return r;
 }
 
-int remote_auth_login(char *out, size_t cap)
+static int remote_auth_attempt(char *out, size_t cap, unsigned generation)
 {
     mbedtls_pk_context pk;
     mbedtls_pk_init(&pk);
@@ -144,7 +152,7 @@ int remote_auth_login(char *out, size_t cap)
     int interval = 0, acked = 1;
     char ticket[512] = "";
     for (;;) {
-        if (browser_auth_pending() || gateway_switching())
+        if (atomic_load(&cancel_generation) != generation || browser_auth_pending() || gateway_switching())
             break;
         int64_t now = now_ms(), wake = next_beat && next_beat < deadline ? next_beat : deadline;
         if (now >= deadline) {
@@ -153,6 +161,8 @@ int remote_auth_login(char *out, size_t cap)
         }
         int wait_ms = (int)(wake - now);
         int r = ws_recv(&ws, wait_ms > 1000 ? 1000 : wait_ms);
+        if (atomic_load(&cancel_generation) != generation)
+            break;
         if (r == 0) {
             if (next_beat && now_ms() >= next_beat) {
                 if (!acked) {
@@ -235,11 +245,30 @@ int remote_auth_login(char *out, size_t cap)
     ws_close(&ws, 1000);
     status_qr(NULL);
 
-    if (!browser_auth_pending() && ticket[0] && redeem_ticket(&pk, ticket, out, cap) == 0) {
+    if (atomic_load(&cancel_generation) == generation && !browser_auth_pending() &&
+        !gateway_switching() && ticket[0] && redeem_ticket(&pk, ticket, out, cap) == 0 &&
+        atomic_load(&cancel_generation) == generation) {
         LOG("remote auth: logged in");
         status_note(NULL);
         result = 0;
     }
     mbedtls_pk_free(&pk);
     return result;
+}
+
+int remote_auth_login(char *out, size_t cap)
+{
+    for (;;) {
+        unsigned generation = atomic_load(&cancel_generation);
+        int result = remote_auth_attempt(out, cap, generation);
+        if (atomic_load(&cancel_generation) == generation)
+            return result;
+        if (cap)
+            out[0] = 0;
+        status_qr(NULL);
+        status_note(NULL);
+        status_state("login");
+        if (browser_auth_pending() || gateway_switching())
+            return -1;
+    }
 }

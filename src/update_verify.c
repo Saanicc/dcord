@@ -367,7 +367,9 @@ int update_unzip(const char *zip_path, const char *dir, uint64_t max_total, void
             break;
         }
         if (!*rest || name[name_len - 1] == '/') {
-            if (usize || (mkdir(path, 0777) != 0 && errno != EEXIST))
+            struct stat st;
+            if (usize || (mkdir(path, 0777) != 0 && errno != EEXIST) ||
+                lstat(path, &st) != 0 || !S_ISDIR(st.st_mode))
                 r = fail(why, cap, "cannot write");
             continue;
         }

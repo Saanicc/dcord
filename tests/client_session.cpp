@@ -27,6 +27,7 @@ std::string fixture_core_key() { return fixture_key; }
 #include <cassert>
 #include <poll.h>
 #include <thread>
+#include "discord/sample.hpp"
 
 namespace hui::sys
 {
@@ -36,6 +37,7 @@ void log(const char *, ...) {}
 // Unused image paths still occur in the client's thread entry points.
 namespace discord
 {
+std::string mark_emoji(const std::string &raw, std::vector<Emoji> &) { return raw; } // sample.cpp send path
 std::size_t emoji_length(std::string_view, std::size_t) { return 0; }
 bool render_lottie(const std::string &, int, FrameSheet &, int) { return false; }
 bool decode_gif(const std::string &, FrameSheet &) { return false; }
@@ -48,6 +50,25 @@ void stbi_image_free(void *) {}
 
 int main()
 {
+    {
+        discord::Snapshot sample = discord::sample_snapshot();
+        sample.bt.name = "AirPods Pro";
+        sample.bt.addr = "aa:bb";
+        sample.bt.route = "airpods";
+        sample.bt.mic = "on";
+        sample.bt.airpods = true;
+        sample.bt.delay_ms = 150;
+        const auto bonds = sample.bt.devices.size();
+        discord::Request power;
+        power.kind = discord::Request::Kind::bt;
+        power.content = "power";
+        power.on = false;
+        discord::apply_sample(sample, power);
+        assert(!sample.bt.on && !sample.bt.enabled && sample.bt.state == "off");
+        assert(sample.bt.name.empty() && sample.bt.addr.empty() && sample.bt.route.empty());
+        assert(sample.bt.mic.empty() && !sample.bt.airpods && sample.bt.delay_ms == -1);
+        assert(sample.bt.devices.size() == bonds);
+    }
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     assert(listener >= 0);
     sockaddr_in address{};
@@ -59,20 +80,29 @@ int main()
     assert(listen(listener, 1) == 0);
     discord::Client client(ntohs(address.sin_port));
     const auto serve_one = [&](const std::string &body, int status, std::string *seen_request = nullptr) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        const auto wait_ready = [&](int fd, short events) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            assert(remaining > 0);
+            pollfd pfd{fd, events, 0};
+            const int rc = ::poll(&pfd, 1, static_cast<int>(remaining));
+            assert(rc == 1 && (pfd.revents & events));
+        };
         pollfd pending{listener, POLLIN, 0};
-        assert(::poll(&pending, 1, 3000) == 1 && (pending.revents & POLLIN));
+        wait_ready(pending.fd, POLLIN);
         int peer = accept(listener, nullptr, nullptr);
         assert(peer >= 0);
-        const timeval timeout{3, 0};
-        assert(setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) == 0);
-        assert(setsockopt(peer, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) == 0);
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        const int flags = fcntl(peer, F_GETFL, 0);
+        assert(flags >= 0 && fcntl(peer, F_SETFL, flags | O_NONBLOCK) == 0);
         constexpr std::size_t header_limit = 4096;
         std::string request;
         char buffer[1024];
         while (request.find("\r\n\r\n") == std::string::npos) {
-            assert(std::chrono::steady_clock::now() < deadline);
+            wait_ready(peer, POLLIN);
             const ssize_t n = recv(peer, buffer, sizeof buffer, 0);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+                continue;
             assert(n > 0);
             assert(static_cast<std::size_t>(n) <= header_limit - request.size());
             request.append(buffer, static_cast<std::size_t>(n));
@@ -90,8 +120,10 @@ int main()
             std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
         std::size_t sent = 0;
         while (sent < response.size()) {
-            assert(std::chrono::steady_clock::now() < deadline);
+            wait_ready(peer, POLLOUT);
             const ssize_t n = send(peer, response.data() + sent, response.size() - sent, 0);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+                continue;
             assert(n > 0);
             sent += static_cast<std::size_t>(n);
         }
@@ -107,9 +139,37 @@ int main()
         assert(::poll(&pending, 1, 20) == 0); // no queued second /api/quit connection
     };
     const auto poll = [&](const char *state, const char *session) {
-        const std::string body = std::string("{\"api_version\":5,\"state\":\"") + state + "\"" + session + "}";
+        const std::string body = std::string("{\"api_version\":6,\"state\":\"") + state + "\"" + session + "}";
         exchange(body, 200, [&] { client.poll_state(); });
     };
+    {
+        discord::Client admission(ntohs(address.sin_port));
+        exchange(R"({"api_version":5,"state":"login","update":{"state":"idle"}})", 200,
+                 [&] { admission.poll_state(); });
+        assert(!admission.update_checked_ && !admission.ready_);
+        exchange(R"({"api_version":6,"state":"login","update":{"state":"idle"}})", 200,
+                 [&] { admission.poll_state(); });
+        assert(admission.update_checked_);
+    }
+    {
+        discord::Client timed(ntohs(address.sin_port));
+        timed.steady_clock_ = []() -> std::int64_t { return 123456; };
+        exchange("", 304, [&] { timed.poll_chat(); });
+        exchange("", 304, [&] { timed.poll_voice(); });
+        exchange("", 304, [&] { timed.poll_mentions(); });
+        assert(timed.last_chat_ms_ == 123456 && timed.last_voice_ms_ == 123456 && timed.last_mentions_ms_ == 123456);
+        discord::Request restart;
+        restart.kind = discord::Request::Kind::qr_restart;
+        std::string posted;
+        std::thread server([&] {
+            serve_one(R"({"ok":true})", 202, &posted);
+            serve_one(R"({"api_version":6,"state":"login"})", 200);
+        });
+        timed.handle(restart);
+        server.join();
+        assert(posted.find("POST /api/qr-restart ") == 0);
+        assert(timed.snapshot_.connection == discord::Connection::signing_in);
+    }
     poll("ready", ",\"session\":1");
     client.snapshot_.me.id = "same-user";
     client.snapshot_.voice.state = discord::VoiceState::connected;
@@ -401,7 +461,7 @@ int main()
         client.snapshot_.voice = discord::Voice{};
         client.signing_out_ = false;
 
-        const std::string old_state = R"({"api_version":5,"version":"0.6.0","state":"ready","session":3})";
+        const std::string old_state = R"({"api_version":6,"version":"0.6.0","state":"ready","session":3})";
         std::string req1, req2;
 
         // First replacement attempt: /api/quit fails with 503 -> must NOT latch replaced_core_.
@@ -476,6 +536,8 @@ int main()
                 });
                 client.poll_state();
                 server.join();
+                assert(client.replacement_abandoned_ == (status != 503));
+                assert(client.replacing_core_ == (status == 503));
                 const auto began = client.replaced_ms_;
                 if (status == 503)
                 {
@@ -488,6 +550,15 @@ int main()
                     retry.join();
                     assert(client.replaced_ms_ == began);
                     assert(!client.core_connection_.fast(rep_mono));
+                    if (compatible)
+                    {
+                        client.snapshot_.voice.state = discord::VoiceState::connected;
+                        rep_mono = began + 59000;
+                        exchange(state, 200, [&] { client.poll_state(); });
+                        no_connection();
+                        assert(client.replacing_core_ && client.replaced_ms_ == began);
+                        client.snapshot_.voice = {};
+                    }
                     rep_mono = began + 60000;
                 }
                 exchange(state, 200, [&] { client.poll_state(); });

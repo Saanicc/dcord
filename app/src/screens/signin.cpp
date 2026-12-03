@@ -93,7 +93,7 @@ void draw_sign_in(DrawList &list, const Ink &ink, const discord::Snapshot &s, fl
 
     const ui::Hint browser_hints[] = {
         {ui::Button::cross, "Open again"}, {ui::Button::square, "Cancel"}, {ui::Button::circle, "Back"}};
-    const ui::Hint qr_hints[] = {{ui::Button::cross, "Browser login"}, {ui::Button::circle, "Back"}};
+    const ui::Hint qr_hints[] = {{ui::Button::cross, "Browser login"}, {ui::Button::circle, "New QR"}};
     const ui::Hint *hints = s.login_browser ? browser_hints : s.login_scanned ? qr_hints + 1 : qr_hints;
     const int hint_count = s.login_browser ? 3 : s.login_scanned ? 1 : 2;
     ui::HintLayout layout;

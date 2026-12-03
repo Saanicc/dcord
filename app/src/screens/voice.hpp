@@ -52,7 +52,7 @@ class VoiceRoom
     bool audio_open_ = false, audio_list_ = false;
     bool relay_prompt_ = false, relay_input_ = false, relay_wait_ = false, relay_pending_ = false;
     std::uint64_t relay_seen_ = 0, relay_reply_ = 0;
-    float relay_notice_ = 0.0f;
+    float relay_notice_ = 0.0f, relay_wait_left_ = 0.0f;
     struct AudioFocus
     {
         int choice = -1;

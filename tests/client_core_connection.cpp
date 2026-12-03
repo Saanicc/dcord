@@ -40,7 +40,7 @@ static void early_recovery()
         std::int64_t passed_budget = -1;
         const std::vector<Reply> replies = {Reply::quitting, Reply::quitting, Reply::refused};
         discord::ensure_core_started(
-            [&] { return replies[probes++]; },
+            [&] { assert(probes < replies.size()); return replies[probes++]; },
             [&](std::int64_t remaining) { passed_budget = remaining; },
             [&] { return now; },
             [&](std::int64_t ms) { now += ms; });

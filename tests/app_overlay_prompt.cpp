@@ -187,6 +187,22 @@ int main()
                            [&](const std::string &s) { return s == needle; });
     };
 
+    // Back on both QR and phone-approval screens requests a fresh Discord QR.
+    for (bool scanned : {false, true})
+    {
+        snapshot.connection = discord::Connection::signing_in;
+        snapshot.login_scanned = scanned;
+        snapshot.login_browser = false;
+        auto app = make_app();
+        submitted.clear();
+        hui::InputFrame back;
+        back.pressed = hui::action_bit(hui::Action::back);
+        app->update(back, 0.016f, feedback);
+        assert(submitted.size() == 1 && submitted[0].kind == discord::Request::Kind::qr_restart);
+    }
+    snapshot.connection = discord::Connection::ready;
+    snapshot.login_scanned = false;
+
     // R10-12: Update card must stay hidden while overlay prompt owns input; input and drawing agree.
     {
         auto app = make_app();

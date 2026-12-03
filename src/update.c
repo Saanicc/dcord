@@ -255,18 +255,43 @@ static int entries(const char *dir, char ***out)
     if (!d)
         return -1;
     char **list = NULL;
-    int n = 0;
-    for (struct dirent *e; (e = readdir(d));) {
+    int n = 0, failed = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) {
+            failed = errno != 0;
+            break;
+        }
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
             continue;
         char **more = realloc(list, sizeof *list * (size_t)(n + 1));
-        if (!more)
+        if (!more) {
+            failed = 1;
             break;
+        }
         list = more;
-        list[n++] = strdup(e->d_name);
+        if (!(list[n] = strdup(e->d_name))) {
+            failed = 1;
+            break;
+        }
+        n++;
     }
-    closedir(d);
-    qsort(list, (size_t)n, sizeof *list, by_rank);
+    int error = errno;
+    if (closedir(d) != 0) {
+        failed = 1;
+        error = errno;
+    }
+    if (failed) {
+        for (int i = 0; i < n; i++)
+            free(list[i]);
+        free(list);
+        *out = NULL;
+        errno = error;
+        return -1;
+    }
+    if (n > 1)
+        qsort(list, (size_t)n, sizeof *list, by_rank);
     *out = list;
     return n;
 }
@@ -377,7 +402,7 @@ static int swap_in(int finish)
             r = -1;
         }
     }
-    if (add && fclose(add) != 0)
+    if (add && fclose(add) != 0 && r != -2)
         r = -1;
     if (r != 0 && !finish) { // back as it was: each moved entry to staged/, its old one back
         for (int i = moved - 1; i >= 0; i--) {
@@ -386,12 +411,19 @@ static int swap_in(int finish)
             snprintf(to, sizeof to, "%s/%s", app_dir, list[i]);
             snprintf(keep, sizeof keep, "%s/%s", previous, list[i]);
             if (exists(keep) && is_reg(keep) && is_reg(to)) {
-                if (backup_file(to, from) != 0 || rename(keep, to) != 0)
+                if (backup_file(to, from) != 0 || sync_dir(staged) != 0 || rename(keep, to) != 0)
                     r = -2;
-                continue;
+            } else {
+                // Startup replays staged entries forward. Make the new entry durable
+                // there before consuming the old backup, including on an interrupted undo.
+                if (rename(to, from) != 0 || sync_dir(staged) != 0 ||
+                    (exists(keep) && rename(keep, to) != 0))
+                    r = -2;
             }
-            if (rename(to, from) != 0 || (exists(keep) && rename(keep, to) != 0))
+            if (sync_dir(app_dir) != 0 || sync_dir(previous) != 0)
                 r = -2;
+            if (r == -2)
+                break;
         }
         if (sync_dir(app_dir) != 0 || sync_dir(previous) != 0 || sync_dir(staged) != 0)
             r = -2;
@@ -694,8 +726,22 @@ static void unpacked(uint64_t done, uint64_t total)
     pthread_mutex_unlock(&lock);
 }
 
+static int recovery_pending(void)
+{
+    char state[16], version[64], from[64];
+    if (journal_read(state, version, from) == 0)
+        return !strcmp(state, "swapping") || !strcmp(state, "restoring");
+    char path[300];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/journal", work);
+    errno = 0;
+    return lstat(path, &st) == 0 || (errno != ENOENT && errno != EPERM);
+}
+
 static int stage(void)
 {
+    if (recovery_pending())
+        return set_state("failed", "Update recovery required; backup kept"), -1;
     update_manifest m;
     char url[1024], installed[64], path[300], staged[300], why[96] = "";
     pthread_mutex_lock(&lock);
@@ -1129,6 +1175,8 @@ int update_start(char *why, size_t cap)
         snprintf(url, sizeof url, "%s", u.zip_url);
     }
     pthread_mutex_unlock(&lock);
+    if (!no && recovery_pending())
+        no = "Update recovery required; backup kept";
     if (!no) {
         if (size > UINT64_MAX / 3) {
             no = "Not enough free space";

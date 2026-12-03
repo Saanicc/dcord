@@ -311,6 +311,8 @@ std::size_t upload_core_elf(const std::string &elf, std::int64_t deadline_ms)
     if (fd < 0)
         return 0;
     const int flags = fcntl(fd, F_GETFL, 0);
+    // Best effort: O_NONBLOCK from fcntl does not take on the console (2026-12-02, R19-2);
+    // the send timeout below bounds a blocking socket.
     if (flags >= 0)
         fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     timeval tv{static_cast<decltype(timeval::tv_sec)>(initial_remaining / 1000),
@@ -390,7 +392,7 @@ constexpr CoreCandidate kFallbackCoreCandidates[] = {
 
 struct CoreLauncher
 {
-    int sends = 0; // consecutive sends since a core last answered
+    int sends = 0; // consecutive sends since a compatible core last answered
     std::size_t fallback_cursor = 0; // rotates among fallback/legacy/bundled candidates on failure
     bool unconfirmed_candidate = false; // a complete upload has not produced compatible state
     bool has_last_start = false;
@@ -433,8 +435,6 @@ struct CoreLauncher
             return false;
         has_last_start = true;
         last_start_ms = start_now;
-        pending_fallback_path.clear();
-
         const int attempt = ++sends;
         std::string elf;
         std::string path;
@@ -484,9 +484,10 @@ struct CoreLauncher
         const std::size_t sent = upload_deadline > now_fn() ? upload(elf, upload_deadline) : 0;
         const bool complete = !elf.empty() && sent == elf.size();
         if (complete)
+        {
             unconfirmed_candidate = true;
-        if (is_fallback && complete)
-            pending_fallback_path = path;
+            pending_fallback_path = is_fallback ? path : std::string();
+        }
         if (chosen_path)
             *chosen_path = path;
         if (chosen_fallback)
@@ -500,6 +501,45 @@ struct CoreLauncher
 };
 
 CoreLauncher g_core_launcher;
+
+// Own the pre-display probe and ELF reads; the client consumes launcher state only
+// after completion, so a stalled filesystem never holds up display startup.
+class CoreStartup
+{
+  public:
+    ~CoreStartup()
+    {
+        if (started_)
+            pthread_join(thread_, nullptr);
+    }
+    void start(void (*work)())
+    {
+        if (started_)
+            return;
+        work_ = work;
+        // Explicit stack: a payload thread's default can be 64 KiB, and the ELF read
+        // (read_bounded) alone keeps a 64 KiB buffer on it (console crash 2026-12-03).
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 1u << 20);
+        started_ = pthread_create(&thread_, &attr, [](void *arg) -> void * {
+            auto &self = *static_cast<CoreStartup *>(arg);
+            guarded("core startup", [&] { self.work_(); });
+            self.done_.store(true, std::memory_order_release);
+            return nullptr;
+        }, this) == 0;
+        pthread_attr_destroy(&attr);
+    }
+    bool pending() const { return started_ && !done_.load(std::memory_order_acquire); }
+
+  private:
+    pthread_t thread_{};
+    bool started_ = false;
+    std::atomic<bool> done_{false};
+    void (*work_)() = nullptr;
+};
+
+CoreStartup g_core_startup;
 
 // The core ships inside the app: when nothing answers on its port, hand the
 // bundled payload to elfldr on this console. A core that finds the port taken
@@ -1445,7 +1485,7 @@ void Client::run()
     while (!stop_)
     {
         guarded("client", [&] {
-            const std::int64_t now = now_ms();
+            const std::int64_t now = monotonic_ms();
             if (now - last_state >= (core_connection_.fast(steady_ms()) ? 200 : 1000))
             {
                 poll_state();
@@ -1490,6 +1530,8 @@ void Client::run()
 
 void Client::poll_state()
 {
+    if (g_core_startup.pending())
+        return;
     // Client::start runs after main has finished its audio setup. The earlier
     // ensure_core probe must not release the core's deferred TV unmute.
     const Reply reply = http(port_, "GET", "/api/state?audio_ready=1");
@@ -1498,8 +1540,6 @@ void Client::poll_state()
     using CoreReply = CoreConnection::Reply;
     const CoreReply kind = core_reply(reply, state);
     const auto decision = core_connection_.observe(kind, monotonic_ms());
-    if (reply.status > 0)
-        g_core_launcher.note_core_answered();
     if (kind == CoreReply::responding && !core_connection_.quitting())
     {
         hui::sys::log("[CLIENT] /api/state answered %d", reply.status);
@@ -1556,7 +1596,11 @@ void Client::poll_state()
         publish();
     }
     const std::string &mine = expected_version();
-    if (!update.state.empty() && !update_checked_)
+    const int api = clamp_num(num(state, "api_version", 0.0), 0);
+    const bool api_ok = api >= kApiVersionMin && api <= kApiVersionMax;
+    if (api_ok)
+        g_core_launcher.note_core_answered();
+    if (api_ok && !update.state.empty() && !update_checked_)
     {
         update_checked_ = true;
         if (!mine.empty() && mine.find("-dev") == std::string::npos)
@@ -1566,8 +1610,6 @@ void Client::poll_state()
             queue_.push_back(check); // under the lock; the client thread sends it this round
         }
     }
-    const int api = clamp_num(num(state, "api_version", 0.0), 0);
-    const bool api_ok = api >= kApiVersionMin && api <= kApiVersionMax;
     // The core outlives the app, so after an update the old one is still running: stop it,
     // and the bundled one starts once it is gone. Not in the middle of a call unless the old
     // core cannot serve this app at all; latch only once a quit is accepted.
@@ -1592,6 +1634,8 @@ void Client::poll_state()
     // replacement was accepted, including candidates reporting the same version.
     const bool other_core = failed_candidate ||
                             (!replaced_core_ && !keep_fallback && !mine.empty() && theirs != mine);
+    if (replacing_core_ && replacement_candidate_ != theirs)
+        replacing_core_ = false;
     if (replacing_core_ && monotonic_ms() - replaced_ms_ >= 60000)
         replacement_abandoned_ = true;
     if (other_core && !replacement_abandoned_ && api_ok && !voice_known_)
@@ -1610,6 +1654,7 @@ void Client::poll_state()
         if (!replacing_core_)
         {
             replacing_core_ = true;
+            replacement_candidate_ = theirs;
             replaced_ms_ = now;
             replacement_retry_ms_ = now;
             core_connection_.restart(); // enter startup once; retries must not renew fast polling
@@ -1645,7 +1690,9 @@ void Client::poll_state()
             return;
         // A refused or expired replacement falls through to normal API handling.
     }
-    replacing_core_ = false;
+    // A call pauses retries, not the deadline for this candidate.
+    if (!other_core || replacement_abandoned_)
+        replacing_core_ = false;
     if (!api_ok)
     {
         snapshot_.waiting_title.clear();
@@ -1763,7 +1810,7 @@ void Client::poll_chat()
     const long long held = chat_version_;
     const Reply reply = http(port_, "GET", held >= 0 ? "/api/chat?v=" + std::to_string(held) : "/api/chat", {},
                              kChatMax);
-    last_chat_ms_ = now_ms();
+    last_chat_ms_ = monotonic_ms();
     if (reply.status != 200) // 304: what the snapshot holds is current
         return;
     const json tree = json::parse(reply.body, nullptr, false);
@@ -1831,7 +1878,7 @@ void Client::poll_chat()
 void Client::poll_voice()
 {
     const Reply reply = http(port_, "GET", "/api/voice");
-    last_voice_ms_ = now_ms();
+    last_voice_ms_ = monotonic_ms();
     if (reply.status != 200)
         return;
     const json v = json::parse(reply.body, nullptr, false);
@@ -2187,7 +2234,7 @@ void refresh_mentions(Snapshot &s)
 void Client::poll_mentions()
 {
     const Reply reply = http(port_, "GET", "/api/mentions");
-    last_mentions_ms_ = now_ms();
+    last_mentions_ms_ = monotonic_ms();
     if (reply.status != 200)
         return;
     const json r = json::parse(reply.body, nullptr, false);
@@ -2227,14 +2274,18 @@ void Client::handle(const Request &request)
     switch (request.kind)
     {
     case Request::Kind::browser_login:
+    case Request::Kind::qr_restart:
     case Request::Kind::browser_cancel: {
         browser_error_.clear();
         const bool cancel = request.kind == Request::Kind::browser_cancel;
-        const Reply reply = http(port_, "POST", cancel ? "/api/browser-cancel" : "/api/browser-login", "{}");
+        const bool restart = request.kind == Request::Kind::qr_restart;
+        const Reply reply = http(port_, "POST", restart ? "/api/qr-restart" :
+                                 cancel ? "/api/browser-cancel" : "/api/browser-login", "{}");
         if (reply.status == 409)
             browser_error_ = "Browser login is not available right now. Try again in a moment.";
         else if (reply.status != 200 && reply.status != 202)
-            browser_error_ = cancel ? "Could not cancel browser login. Try again."
+            browser_error_ = restart ? "Could not restart QR login. Try again."
+                            : cancel ? "Could not cancel browser login. Try again."
                                     : "Could not start browser login. Check elfldr, then try again.";
         poll_state();
         break;
@@ -2582,13 +2633,15 @@ void Client::handle(const Request &request)
 
 void ensure_core()
 {
-    ensure_core_started(
-        [] {
-            const Reply reply = http(9041, "GET", "/api/state", {}, kReplyMax, 200);
-            return core_reply(reply, json::parse(reply.body, nullptr, false));
-        },
-        [](std::int64_t budget_ms) { start_core(budget_ms); }, [] { return steady_ms(); },
-        [](std::int64_t ms) { usleep(static_cast<useconds_t>(ms * 1000)); });
+    g_core_startup.start([] {
+        ensure_core_started(
+            [] {
+                const Reply reply = http(9041, "GET", "/api/state", {}, kReplyMax, 200);
+                return core_reply(reply, json::parse(reply.body, nullptr, false));
+            },
+            [](std::int64_t budget_ms) { start_core(budget_ms); }, [] { return steady_ms(); },
+            [](std::int64_t ms) { usleep(static_cast<useconds_t>(ms * 1000)); });
+    });
 }
 
 } // namespace discord
