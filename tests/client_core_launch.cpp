@@ -27,6 +27,8 @@ std::string fixture_core_key() { return std::string(64, 'a'); }
 #include <cassert>
 #include <cstdio>
 #include <map>
+#include <thread>
+#include <condition_variable>
 #include <unistd.h>
 
 namespace hui::sys
@@ -118,6 +120,42 @@ struct FakeUploadOps
         return static_cast<ssize_t>(take);
     }
 };
+
+std::mutex startup_mutex;
+std::condition_variable startup_cv;
+bool startup_entered = false, startup_release = false;
+int startup_result = 0;
+
+void test_startup_worker()
+{
+    {
+        discord::CoreStartup worker;
+        worker.start([] {
+            std::unique_lock<std::mutex> lock(startup_mutex);
+            startup_entered = true;
+            startup_cv.notify_one();
+            startup_cv.wait(lock, [] { return startup_release; });
+            startup_result = 42;
+        });
+        {
+            std::unique_lock<std::mutex> lock(startup_mutex);
+            assert(startup_cv.wait_for(lock, std::chrono::seconds(3), [] { return startup_entered; }));
+        }
+        assert(worker.pending()); // caller returned while filesystem work is stalled
+        {
+            std::lock_guard<std::mutex> lock(startup_mutex);
+            startup_release = true;
+        }
+        startup_cv.notify_one();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (worker.pending())
+        {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+        assert(startup_result == 42); // acquire publishes worker-owned result
+    } // owner joins completed worker
+}
 
 void test_elf_size_cap()
 {
@@ -280,16 +318,10 @@ void test_fallback_rotation_and_retention()
     assert(run_launch(chosen, fb));
     assert(chosen == "/app0/assets/dcord.prev.elf" && fb);
     // Suppose dcord.prev.elf answered with an incompatible API version -> not confirmed.
-    launcher.note_core_answered();
     assert(!launcher.observe_state(false, "0.5.0", "0.7.0"));
+    assert(launcher.sends == 4);
 
-    // After 3 more unanswered bundled attempts, send 4 in fallback mode MUST rotate past
-    // failed dcord.prev.elf to ps5-discord.prev.elf (never stuck repeating dcord.prev.elf).
-    for (int i = 0; i < 3; ++i)
-    {
-        assert(run_launch(chosen, fb));
-        assert(chosen == "/app0/assets/dcord.elf" && !fb);
-    }
+    // An incompatible answering core counts toward fallback rotation.
     assert(run_launch(chosen, fb));
     assert(chosen == "/app0/assets/ps5-discord.prev.elf" && fb);
 
@@ -302,11 +334,14 @@ void test_fallback_rotation_and_retention()
     assert(run_launch(chosen, fb));
     assert(chosen == "/app0/assets/dcord.prev.elf" && fb);
 
-    // Stalled fallback upload must NOT confirm fallback even if a state arrives afterwards.
+    // A stalled retry must retain the identity of the prior complete fallback upload.
     stall_upload = true;
     assert(!run_launch(chosen, fb));
     assert(chosen == "/app0/assets/ps5-discord.prev.elf" && fb);
-    assert(!launcher.observe_state(true, "0.6.0-alpha.2", "0.7.0"));
+    assert(launcher.pending_fallback_path == "/app0/assets/dcord.prev.elf");
+    assert(launcher.observe_state(true, "0.6.0-alpha.2", "0.7.0"));
+    assert(launcher.confirmed_fallback_path == "/app0/assets/dcord.prev.elf");
+    assert(!launcher.observe_state(false, "0.6.0-alpha.2", "0.7.0"));
     stall_upload = false;
 
     // Advance cursor back to ps5-discord.prev.elf with an oversized/empty dcord.prev.elf skipped immediately.
@@ -331,6 +366,7 @@ void test_fallback_rotation_and_retention()
 
 int main()
 {
+    test_startup_worker();
     test_elf_size_cap();
     test_upload_deadline();
     test_fallback_rotation_and_retention();

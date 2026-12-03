@@ -19,10 +19,15 @@
 // The snapshot is built privately, then published as a complete real directory.
 // A receipt identifies our published inode if a crash precedes the final marker;
 // an unrelated real legacy directory is never merged or overwritten.
+#define ROLLBACK_MAX_BYTES (16 * 1024 * 1024)
+#define ROLLBACK_MAX_ENTRIES 4096
+typedef struct { size_t bytes; unsigned entries; } rollback_budget;
+
 #define ROLLBACK_STAGE ".rollback-copy-v1-stage"
 #define ROLLBACK_PENDING ".rollback-copy-v1-pending"
 #define ROLLBACK_MARKER ".rollback-copy-v1"
 static int cleanup_tree(int parent, const char *name, const char *where, int guards, unsigned depth);
+static int cleanup_tree_limited(int parent, const char *name, const char *where, int guards, unsigned depth, unsigned *remaining);
 
 // PS5 /data reports EPERM for some absent names as well as ENOENT.
 static int path_absent(void)
@@ -130,12 +135,25 @@ static int cleanup_error(const char *call, const char *path)
 // A missing optional file is normal. On PS5 even unlinkat's missing-file failure
 // can leave errno at zero, so inspect with lstat first and use path-based unlink.
 // An unknown lookup/removal failure is never evidence that the file is absent.
+static int removed_or_absent(const char *path)
+{
+    int error = errno;
+    if (error == ENOENT) return 1;
+    if (error == EPERM) {
+        struct stat st;
+        if (FS_CALL(lstat(path, &st)) != 0 && errno == ENOENT)
+            return 1;
+    }
+    errno = error;
+    return 0;
+}
+
 static int unlink_optional(const char *path, const char *what)
 {
     struct stat st;
     if (FS_CALL(lstat(path, &st)) != 0)
         return path_absent() ? 1 : rollback_error("lstat optional removal", path);
-    if (FS_CALL(unlink(path)) == 0 || path_absent())
+    if (FS_CALL(unlink(path)) == 0 || removed_or_absent(path))
         return 1;
     return rollback_error(what, path);
 }
@@ -167,7 +185,7 @@ static int rollback_selected(const char *name)
             (!strcmp(name + n - 4, ".bin") || !strcmp(name + n - 4, ".txt")));
 }
 
-static int rollback_file(int source, int target, const char *name, mode_t mode, const char *path, const char *stage_path, const char *stage_where)
+static int rollback_file(int source, int target, const char *name, mode_t mode, const char *path, const char *stage_path, const char *stage_where, rollback_budget *budget)
 {
     char temp[64], temp_path[1100];
     int in = FS_CALL(openat(source, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW));
@@ -180,6 +198,10 @@ static int rollback_file(int source, int target, const char *name, mode_t mode, 
     else if (!S_ISREG(st.st_mode)) {
         errno = EINVAL;
         ok = rollback_error("validate regular source", path);
+    }
+    if (ok && (st.st_size < 0 || (uint64_t)st.st_size > budget->bytes)) {
+        errno = EFBIG;
+        ok = rollback_error("copy size limit", path);
     }
     int out = -1;
     if (ok) {
@@ -197,7 +219,8 @@ static int rollback_file(int source, int target, const char *name, mode_t mode, 
     }
     char buffer[16384];
     while (ok) {
-        ssize_t n = FS_CALL(read(in, buffer, sizeof buffer));
+        size_t want = budget->bytes < sizeof buffer ? budget->bytes + 1 : sizeof buffer;
+        ssize_t n = FS_CALL(read(in, buffer, want));
         if (n < 0 && errno == EINTR)
             continue;
         if (n < 0) {
@@ -206,6 +229,12 @@ static int rollback_file(int source, int target, const char *name, mode_t mode, 
         }
         if (!n)
             break;
+        if ((size_t)n > budget->bytes) {
+            errno = EFBIG;
+            ok = rollback_error("copy size limit", path);
+            break;
+        }
+        budget->bytes -= (size_t)n;
         ssize_t at = 0;
         while (at < n) {
             ssize_t w = FS_CALL(write(out, buffer + at, (size_t)(n - at)));
@@ -236,7 +265,7 @@ static int rollback_file(int source, int target, const char *name, mode_t mode, 
     return ok;
 }
 
-static int rollback_entries(int source, int target, int all, unsigned depth, const char *where, const char *stage_where)
+static int rollback_entries(int source, int target, int all, unsigned depth, const char *where, const char *stage_where, rollback_budget *budget)
 {
     if (depth >= 16) {
         errno = ELOOP;
@@ -267,6 +296,12 @@ static int rollback_entries(int source, int target, int all, unsigned depth, con
         }
         const char *name = entry->d_name;
         if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        if (!budget->entries) {
+            errno = EFBIG;
+            ok = rollback_error("copy entry limit", stage_where);
+            break;
+        }
+        budget->entries--;
         char path[1024], stage_path[1024];
         if (snprintf(path, sizeof path, "%s/%s", where, name) >= (int)sizeof path ||
             snprintf(stage_path, sizeof stage_path, "%s/%s", stage_where, name) >= (int)sizeof stage_path) {
@@ -286,7 +321,7 @@ static int rollback_entries(int source, int target, int all, unsigned depth, con
             break;
         }
         if (!found || (from.st_mode & S_IFMT) != (to.st_mode & S_IFMT))
-            ok = cleanup_tree(target, name, stage_where, 0, depth);
+            ok = cleanup_tree_limited(target, name, stage_where, 0, depth, &budget->entries);
     }
     if (existing && FS_CALL(closedir(existing)) != 0)
         ok = rollback_error("closedir stage", stage_where);
@@ -298,7 +333,14 @@ static int rollback_entries(int source, int target, int all, unsigned depth, con
             break;
         }
         const char *name = entry->d_name;
-        if (!strcmp(name, ".") || !strcmp(name, "..") || (!all && !rollback_selected(name))) continue;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        if (!budget->entries) {
+            errno = EFBIG;
+            ok = rollback_error("copy entry limit", where);
+            break;
+        }
+        budget->entries--;
+        if (!all && !rollback_selected(name)) continue;
         char path[1024], stage_path[1024];
         if (snprintf(stage_path, sizeof stage_path, "%s/%s", stage_where, name) >= (int)sizeof stage_path ||
             snprintf(path, sizeof path, "%s/%s", where, name) >= (int)sizeof path) {
@@ -320,14 +362,14 @@ static int rollback_entries(int source, int target, int all, unsigned depth, con
             if (from < 0) ok = rollback_error("openat source directory", path);
             int to = FS_CALL(openat(target, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
             if (to < 0) ok = rollback_error("openat stage directory", stage_path);
-            if (ok) ok = rollback_entries(from, to, 1, depth + 1, path, stage_path);
+            if (ok) ok = rollback_entries(from, to, 1, depth + 1, path, stage_path, budget);
             if (ok && FS_CALL(chmod(stage_path, st.st_mode & 0777)) != 0) ok = rollback_error("chmod stage directory", stage_path);
             if (ok && FS_CALL(fsync(to)) != 0) ok = rollback_error("fsync stage directory", stage_path);
             if (from >= 0 && FS_CALL(close(from)) != 0) ok = rollback_error("close source directory", path);
             if (to >= 0 && FS_CALL(close(to)) != 0) ok = rollback_error("close stage directory", stage_path);
         } else if (S_ISREG(st.st_mode) && (all || strcmp(name, "bt"))) {
             mode_t mode = !all && (!strcmp(name, "token") || !strncmp(name, "token-", 6)) ? 0600 : st.st_mode & 0777;
-            ok = rollback_file(source, target, name, mode, path, stage_path, stage_where);
+            ok = rollback_file(source, target, name, mode, path, stage_path, stage_where, budget);
         } else {
             errno = EINVAL;
             ok = rollback_error("validate source type", path);
@@ -516,7 +558,8 @@ static int rollback_publish(const char *legacy, const char *current, int root, i
         return rollback_error("mkdir stage", stage_path);
     int stage = FS_CALL(openat(root, ROLLBACK_STAGE, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
     if (stage < 0) return rollback_error("openat stage", stage_path);
-    int ok = rollback_entries(root, stage, 0, 0, current, stage_path) && rollback_receipt(root, stage, current);
+    rollback_budget budget = {ROLLBACK_MAX_BYTES, ROLLBACK_MAX_ENTRIES};
+    int ok = rollback_entries(root, stage, 0, 0, current, stage_path, &budget) && rollback_receipt(root, stage, current);
     if (FS_CALL(close(stage)) != 0) ok = rollback_error("close stage", stage_path);
     if (!ok) return 0;
     // Do not remove the dev-build symlink until the complete snapshot is ready.
@@ -630,6 +673,40 @@ int data_prepare(const char *legacy, const char *current)
     return result;
 }
 
+int data_token_migrate(const char *current, const char *name)
+{
+    char legacy[1024], target[1024];
+    if (!data_path(legacy, sizeof legacy, current, "token") ||
+        !data_path(target, sizeof target, current, name)) return -1;
+    struct stat st;
+    if (FS_CALL(lstat(legacy, &st)) != 0 || !S_ISREG(st.st_mode)) return -1;
+    int root = FS_CALL(open(current, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
+    if (root < 0) return -1;
+    // Save ownership before the rename so a restart cannot lose the association.
+    int ok = atomic_record(root, current, ".legacy-token-owner", ".legacy-token-owner.tmp", name, strlen(name));
+    if (ok) ok = FS_CALL(rename(legacy, target)) == 0;
+    if (ok) ok = FS_CALL(fsync(root)) == 0;
+    if (FS_CALL(close(root)) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+void data_token_forget_legacy(const char *current, const char *rollback, const char *name)
+{
+    char path[1024], owner[32];
+    if (!data_path(path, sizeof path, current, ".legacy-token-owner")) return;
+    int fd = FS_CALL(open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW));
+    if (fd < 0) return;
+    ssize_t n = FS_CALL(read(fd, owner, sizeof owner));
+    FS_CALL(close(fd));
+    if (n != (ssize_t)strlen(name) || memcmp(owner, name, (size_t)n)) return;
+    if (!data_path(path, sizeof path, current, "token")) return;
+    struct stat st;
+    // A failed migration can leave a receipt. Never discard a still-unclaimed token.
+    if (FS_CALL(lstat(path, &st)) == 0 || !path_absent()) return;
+    if (data_path(path, sizeof path, rollback, "token"))
+        unlink_optional(path, "unlink legacy token");
+}
+
 // Cleanup is intentionally an allowlist: never sweep private data or follow symlinks.
 static int cleanup_unlink(const char *name, const char *where)
 {
@@ -646,13 +723,24 @@ static int cleanup_unlink(const char *name, const char *where)
         log_info_printf("cleanup: removed %s/%s", where, name);
         return 1;
     }
-    if (path_absent())
+    if (removed_or_absent(path))
         return cleanup_absent(where, name);
     return cleanup_error("unlink", path);
 }
 
 static int cleanup_tree(int parent, const char *name, const char *where, int guards, unsigned depth)
 {
+    unsigned remaining = ROLLBACK_MAX_ENTRIES;
+    return cleanup_tree_limited(parent, name, where, guards, depth, &remaining);
+}
+
+static int cleanup_tree_limited(int parent, const char *name, const char *where, int guards, unsigned depth, unsigned *remaining)
+{
+    if (!*remaining) {
+        errno = EFBIG;
+        return cleanup_error("entry limit", where);
+    }
+    --*remaining;
     char path[1024];
     if (!data_path(path, sizeof path, where, name))
         return 0;
@@ -692,8 +780,10 @@ static int cleanup_tree(int parent, const char *name, const char *where, int gua
         if (!strcmp(n, ".") || !strcmp(n, "..") ||
             (guards && (!strcmp(n, "parent.lock") || !strcmp(n, "worker.lock"))))
             continue;
-        if (!cleanup_tree(child, n, path, 0, depth + 1))
+        if (!cleanup_tree_limited(child, n, path, 0, depth + 1, remaining))
             ok = 0;
+        if (!*remaining)
+            break;
     }
     // Keep the old overlay's locked inodes in place until every other entry is gone.
     if (ok && guards) {
@@ -709,7 +799,7 @@ static int cleanup_tree(int parent, const char *name, const char *where, int gua
         log_info_printf("cleanup: removed directory %s", path);
         return 1;
     }
-    if (path_absent())
+    if (removed_or_absent(path))
         return cleanup_absent(where, name);
     return cleanup_error("rmdir", path);
 }
@@ -756,6 +846,10 @@ static int cleanup_move_log(const char *name, const char *target, const char *cu
     }
     struct stat destination;
     if (FS_CALL(lstat(destination_path, &destination)) == 0) {
+        if (!S_ISREG(destination.st_mode)) {
+            errno = EINVAL;
+            return cleanup_error("validate destination log", destination_path);
+        }
         log_info_printf("cleanup: logs/%s already exists; removing obsolete %s/%s", target, current, name);
         return cleanup_unlink(name, current);
     }

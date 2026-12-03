@@ -210,13 +210,14 @@ $(HOST_BUILD)/%.o: %.c
 	@mkdir -p $(@D)
 	@$(HOST_CC) $(if $(filter .deps/%,$<),-w) $(HOST_CFLAGS) $(if $(filter src/% tests/%,$<),-Werror) -MMD -MP -c $< -o $@
 
-test: $(HOST_BUILD)/bt-radio-test $(HOST_BUILD)/bt-storage-test $(HOST_BUILD)/aacp-decoder-test $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUILD)/app-mic-owner-test $(HOST_BUILD)/sce-module-test $(HOST_BUILD)/mic-owner-test $(HOST_BUILD)/relay-mic-test $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/overlay-account-test $(HOST_BUILD)/controller-holds-test \
-		$(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/gif-frames-test \
+test: $(HOST_BUILD)/tls-resolver-test $(HOST_BUILD)/bt-radio-test $(HOST_BUILD)/bt-storage-test $(HOST_BUILD)/aacp-decoder-test $(HOST_BUILD)/bt-session-test $(HOST_BUILD)/overlay-launch-test $(HOST_BUILD)/app-mic-owner-test $(HOST_BUILD)/sce-module-test $(HOST_BUILD)/mic-owner-test $(HOST_BUILD)/relay-mic-test $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/overlay-account-test $(HOST_BUILD)/controller-holds-test \
+		$(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/remote-auth-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/gif-frames-test \
 		$(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/bt-bounds-test $(HOST_BUILD)/crash-hook-test $(HOST_BUILD)/release-test $(HOST_BUILD)/usb-headset-rescue-test $(HOST_BUILD)/client-core-launch-test $(HOST_BUILD)/app-overlay-prompt-test \
 		$(HOST_BUILD)/uac-review-test $(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test \
 		$(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/usb-headset-driver-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test $(HOST_BUILD)/ds5-usb-test \
 		$(HOST_BUILD)/web-test $(HOST_BUILD)/ws-http-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test \
 		$(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test $(HOST_BUILD)/stream-test $(HOST_BUILD)/client-session-test $(HOST_BUILD)/ime-reset-test $(HOST_BUILD)/chat-actions-test capture-test controller-audio-test
+	./$(HOST_BUILD)/tls-resolver-test
 	./$(HOST_BUILD)/controller-holds-test
 	./$(HOST_BUILD)/app-mic-owner-test
 	./$(HOST_BUILD)/sce-module-test
@@ -261,6 +262,8 @@ test: $(HOST_BUILD)/bt-radio-test $(HOST_BUILD)/bt-storage-test $(HOST_BUILD)/aa
 	./$(HOST_BUILD)/ws-http-test
 	./$(HOST_BUILD)/gateway-test
 	./$(HOST_BUILD)/update-test
+	python3 tests/native_bootstrap.py
+	./$(HOST_BUILD)/remote-auth-test
 	./$(HOST_BUILD)/browser-storage-test
 	./$(HOST_BUILD)/client-read-state-test
 	./$(HOST_BUILD)/client-core-connection-test
@@ -299,6 +302,10 @@ $(HOST_BUILD)/mic-owner-test: tests/mic_owner.c src/mic_owner.h
 $(HOST_BUILD)/relay-mic-test: overlay/tests/relay.cpp overlay/src/core/relay_worker.inc overlay/src/core/relay_audio.hpp overlay/src/core/hook_diagnostics.hpp overlay/src/core/protocol.hpp src/voice_relay.h
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_SAN_FLAGS) -std=c++20 -Wall -Wextra -Werror -Wno-misleading-indentation -g -o $@ $< $(HOST_LDFLAGS)
+
+$(HOST_BUILD)/tls-resolver-test: tests/tls_resolver.c src/tls_resolver.h
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g -pthread -o $@ $< $(HOST_LDFLAGS)
 
 # PNG and SDP parser regressions, isolated from console and networking code.
 $(HOST_BUILD)/png-decode-test: tests/png_decode.c src/png_circle.c src/png_circle.h tests/data/png-r0-4.bin app/assets/overlay/avatar_none.png $(patsubst %.c,$(HOST_BUILD)/%.o,$(ZLIB_SRC))
@@ -490,6 +497,10 @@ $(HOST_BUILD)/dave-test: tests/dave_session.c tests/dave/external_sender.cpp tes
 	$(CXX) $(HOST_CXXFLAGS) -std=c++17 -Wall -I$(DAVE_HOST)/include -I$(DAVE_HOST)/include/mlspp -Itests/dave -c tests/dave/external_sender_wrapper.cpp -o $(HOST_BUILD)/external_sender_wrapper.o
 	$(CXX) $(HOST_CXXFLAGS) -o $@ $(HOST_BUILD)/dave_session.o $(HOST_BUILD)/external_sender.o $(HOST_BUILD)/external_sender_wrapper.o $(DAVE_TEST_LIB) $(HOST_DAVE_LINK) $(HOST_LDFLAGS)
 
+$(HOST_BUILD)/remote-auth-test: tests/remote_auth.c src/remote_auth.c src/remote_auth.h src/json_num.h src/browser_auth.h src/gateway.h src/status.h src/http.h src/ws.h src/tls.h src/log.h $(HOST_BUILD)/$(CJSON)/cJSON.o $(patsubst %.c,$(HOST_BUILD)/%.o,$(wildcard $(MBED)/library/*.c))
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_CFLAGS) -Werror -o $@ $< $(HOST_BUILD)/$(CJSON)/cJSON.o $(patsubst %.c,$(HOST_BUILD)/%.o,$(wildcard $(MBED)/library/*.c)) -lpthread -lm $(HOST_LDFLAGS)
+
 $(HOST_BUILD)/client-read-state-test: tests/client_read_state.cpp app/src/discord/read_state.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) -std=c++17 -Wall -Wextra -Iapp/src -isystem .deps/src -o $@ $< $(HOST_LDFLAGS)
@@ -498,7 +509,7 @@ $(HOST_BUILD)/client-core-connection-test: tests/client_core_connection.cpp app/
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) -std=c++17 -Wall -Wextra -Werror -Iapp/src -o $@ $< $(HOST_LDFLAGS)
 
-$(HOST_BUILD)/client-core-launch-test: tests/client_core_launch.cpp app/src/discord/client.cpp app/src/discord/client.hpp app/src/discord/model.hpp app/src/discord/core_connection.hpp
+$(HOST_BUILD)/client-core-launch-test: tests/client_core_launch.cpp app/src/discord/client.cpp app/src/discord/client.hpp app/src/discord/model.hpp app/src/discord/core_connection.hpp app/src/discord/request.hpp app/src/platform/ps5/sce_module.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -pthread -ffunction-sections -fdata-sections \
 		-Wno-unknown-pragmas -Wno-missing-field-initializers \
@@ -509,7 +520,7 @@ $(HOST_BUILD)/client-num-test: tests/client_num.cpp app/src/discord/client.cpp a
 	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -pthread -ffunction-sections -fdata-sections \
 		-Iapp/src -isystem .deps/src -Wl,--gc-sections -o $@ $<
 
-$(HOST_BUILD)/client-session-test: tests/client_session.cpp app/src/discord/client.cpp app/src/discord/client.hpp app/src/discord/model.hpp app/src/discord/sample.cpp
+$(HOST_BUILD)/client-session-test: tests/client_session.cpp app/src/discord/client.cpp app/src/discord/client.hpp app/src/discord/model.hpp app/src/discord/sample.cpp app/src/discord/sample.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -pthread -ffunction-sections -fdata-sections \
 		-Wno-unknown-pragmas -Wno-missing-field-initializers \

@@ -230,6 +230,18 @@ int main(void)
         assert(prefs_loaded() && prefs_get("call_volume") == 5);
         assert(unlink(fifo) == 0);
     }
+    // Aggregate reads stop before an oversized tail can override a valid prefix.
+    {
+        char large[256];
+        snprintf(large, sizeof large, "%s/prefs-00000004", directory);
+        FILE *f = fopen(large, "w");
+        assert(f && fputs("call_volume 3\n", f) >= 0);
+        for (int i = 0; i < 65536; i++) assert(fputc(' ', f) != EOF);
+        assert(fputs("\ncall_volume 10\n", f) >= 0 && fclose(f) == 0);
+        prefs_load(directory, 4);
+        assert(prefs_get("call_volume") == 3);
+        assert(unlink(large) == 0);
+    }
     // R1-9: prefs_get must not block while prefs_set is doing disk I/O.
     {
         prefs_load(directory, 1);

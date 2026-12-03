@@ -26,8 +26,8 @@ namespace discord
 {
 
 // The core API versions this app understands (ROADMAP.md, "Core API version").
-inline constexpr int kApiVersionMin = 5;
-inline constexpr int kApiVersionMax = 5;
+inline constexpr int kApiVersionMin = 6;
+inline constexpr int kApiVersionMax = 6;
 
 // Banner age uses only app receive time. Snowflakes order messages within a
 // channel; their Discord timestamps never estimate the app's clock.
@@ -173,13 +173,14 @@ class Client
     std::string replaced_version_; // the version it reported (client thread)
     std::int64_t replaced_ms_ = 0;
     std::int64_t replacement_retry_ms_ = 0;
+    std::string replacement_candidate_;
     bool replacement_abandoned_ = false; // stop automatic quit retries for this launch
     bool voice_known_ = false;   // /api/voice answered once: "not in a call" is the core's word
     bool prefetched_ = false; // recent conversations' history asked for once after sign-in
     std::atomic<bool> ready_{false}; // read by the image thread too
 };
 
-// Starts the bundled core if nothing answers on its port. For main(), before the display and
+// Queues an owned worker to start the bundled core if nothing answers. Before the display and
 // fonts open: a half-updated folder whose UI cannot load must still start the core that finishes
 // the swap.
 void ensure_core();

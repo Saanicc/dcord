@@ -125,12 +125,14 @@ static void parse_pref_fd(int fd, int values[COUNT])
     char buf[1024], line[256];
     size_t line_len = 0;
     int overflow = 0;
-    for (;;) {
-        ssize_t n = read(fd, buf, sizeof buf);
+    size_t left = 64 * 1024;
+    while (left) {
+        ssize_t n = read(fd, buf, left < sizeof buf ? left : sizeof buf);
         if (n < 0 && errno == EINTR)
             continue;
         if (n <= 0)
             break;
+        left -= (size_t)n;
         for (ssize_t i = 0; i < n; i++) {
             char ch = buf[i];
             if (ch == '\n') {
@@ -148,7 +150,7 @@ static void parse_pref_fd(int fd, int values[COUNT])
             }
         }
     }
-    if (line_len > 0 && !overflow) {
+    if (left && line_len > 0 && !overflow) {
         line[line_len] = 0;
         parse_pref_line(line, values);
     }

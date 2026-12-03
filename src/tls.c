@@ -133,6 +133,40 @@ static int resolve_all(const char *host, struct in_addr *out, int cap)
 }
 #endif
 
+#include "tls_resolver.h"
+
+static void tls_dns_lookup(tls_dns_job *job)
+{
+    struct sockaddr_storage *addrs = job->addrs;
+    socklen_t *lens = job->lens;
+    int n = 0;
+    const char *host = job->host, *port = job->port;
+#ifdef __PROSPERO__
+    struct in_addr v4[10];
+    int found = resolve_all(host, v4, 10);
+    for (; n < found; n++) {
+        struct sockaddr_in *a = (struct sockaddr_in *)&addrs[n];
+        *a = (struct sockaddr_in){.sin_len = sizeof *a, .sin_family = AF_INET, .sin_port = htons((uint16_t)atoi(port)),
+                                  .sin_addr = v4[n]};
+        lens[n] = sizeof *a;
+    }
+#endif
+    if (dns_abandoned(job)) return;
+    struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_protocol = IPPROTO_TCP}, *list;
+    if (n == 0) {
+        if (getaddrinfo(host, port, &hints, &list) != 0)
+            return;
+        for (struct addrinfo *a = list; a && n < 10; a = a->ai_next) {
+            if (a->ai_addrlen > sizeof addrs[n])
+                continue;
+            memcpy(&addrs[n], a->ai_addr, a->ai_addrlen);
+            lens[n++] = a->ai_addrlen;
+        }
+        freeaddrinfo(list);
+    }
+    job->n = n;
+}
+
 // The last few addresses a connect timed out on: tried last next time, so one dead node
 // costs one timeout, not one per connection.
 static _Atomic uint32_t dead[4];
@@ -325,27 +359,8 @@ static int connect_timed(mbedtls_net_context *net, const char *host, const char 
         return MBEDTLS_ERR_SSL_TIMEOUT;
     struct sockaddr_storage addrs[10];
     socklen_t lens[10];
-    int n = 0;
-#ifdef __PROSPERO__
-    struct in_addr v4[10];
-    int found = resolve_all(host, v4, 10);
-    for (; n < found; n++) {
-        struct sockaddr_in *a = (struct sockaddr_in *)&addrs[n];
-        *a = (struct sockaddr_in){.sin_len = sizeof *a, .sin_family = AF_INET, .sin_port = htons((uint16_t)atoi(port)),
-                                  .sin_addr = v4[n]};
-        lens[n] = sizeof *a;
-    }
-#endif
-    struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_protocol = IPPROTO_TCP}, *list;
-    if (n == 0) {
-        if (getaddrinfo(host, port, &hints, &list) != 0)
-            return MBEDTLS_ERR_NET_UNKNOWN_HOST;
-        for (struct addrinfo *a = list; a && n < 10; a = a->ai_next, n++) {
-            memcpy(&addrs[n], a->ai_addr, a->ai_addrlen);
-            lens[n] = a->ai_addrlen;
-        }
-        freeaddrinfo(list);
-    }
+    int n = resolve_timed(host, port, addrs, lens, deadline_ms, cancel, cancel_ctx);
+    if (n < 0) return n;
     for (int pass = 0; pass < 2; pass++) // the live ones, then the dead ones
         for (int i = 0; i < n; i++) {
             if (cancel && cancel(cancel_ctx))
