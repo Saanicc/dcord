@@ -145,9 +145,9 @@ static void bounded_connect(){
     socket_error=0;cancel_connect=true;assert(!r.connect_socket(nullptr,0,now_ms()+2000));
     cancel_connect=false;r.stop=false;
     assert(!r.connect_socket(nullptr,0,now_ms()));
-    option_error=-1;assert(!r.connect_socket(nullptr,0,now_ms()+2000));option_error=0;
-    const int before_getfl=setfl_calls;
-    socket_flags=-1;assert(!r.connect_socket(nullptr,0,now_ms()+2000)&&setfl_calls==before_getfl);
+    option_error=-1;assert(r.connect_socket(nullptr,0,now_ms()+2000));option_error=0;
+    const int before_getfl=setfl_calls; // fcntl is best effort (O_NONBLOCK does not take on the PS5)
+    socket_flags=-1;assert(r.connect_socket(nullptr,0,now_ms()+2000)&&setfl_calls==before_getfl);
     socket_flags=O_RDWR|O_APPEND;
     r.fd=-1;
 }
@@ -202,12 +202,20 @@ static void mic_ownership(){
     r.wanted=0;assert(r.update_audio()&&r.in<0);
     r.fd=-1;
 }
-static int join_calls,join_result;
+static int join_calls,join_result,create_calls;
+static int create(pthread_t*,const pthread_attr_t*,void*(*)(void*),void*){++create_calls;return 0;}
 static int join(pthread_t,void**){++join_calls;return join_result;}
 static void teardown_result(){
     RelayWorker worker;worker.started=true;worker.done=false;
+    worker.fd=42;worker.in=23;worker.out=18;
     request.functions[RelayThreadJoin]=reinterpret_cast<std::uintptr_t>(join);
     assert(!worker.finish()&&worker.stop.load()&&!join_calls);
+    assert(worker.started&&worker.fd==42&&worker.in==23&&worker.out==18);
+    const auto saved=request;
+    for(unsigned i=AudioOutInit;i<FunctionCount;i++)request.functions[i]=1;
+    request.functions[RelayThreadCreate]=reinterpret_cast<std::uintptr_t>(create);
+    worker.start();assert(!create_calls&&worker.started&&!worker.done.load());
+    request=saved;
     worker.done=true;join_result=-1;
     assert(!worker.finish()&&join_calls==1&&worker.started);
     join_result=0;assert(worker.finish()&&join_calls==2&&!worker.started);
