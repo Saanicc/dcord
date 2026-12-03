@@ -13,7 +13,19 @@ inline void combo_text(std::uint32_t mask,char* out,std::size_t cap){
         {0x40000u,"Touchpad"},{0x400u,"L1"},{0x800u,"R1"},{0x1000u,"L2"},{0x2000u,"R2"},{0x4000u,"L3"},{0x8000u,"R3"}};
     if(!cap)return;
     out[0]=0;
-    auto append=[&](const char* name){const auto used=std::strlen(out);if(used<cap)std::snprintf(out+used,cap-used,"%s%s",used?" + ":"",name);};
+    auto append=[&](const char* name){
+        const std::size_t used=std::strlen(out);
+        if(used>=cap-1)return;
+        std::size_t pos=used;
+        if(pos){
+            const std::size_t sep=std::size_t(3)<cap-1-pos?std::size_t(3):cap-1-pos;
+            std::memcpy(out+pos," + ",sep);pos+=sep;
+        }
+        const std::size_t len=std::strlen(name);
+        const std::size_t copy=len<cap-1-pos?len:cap-1-pos;
+        std::memcpy(out+pos,name,copy);
+        out[pos+copy]=0;
+    };
     for(const auto& button:buttons)if(mask&button.bit){append(button.name);mask&=~button.bit;}
     for(int i=0;i<32;i++)if(mask&(1u<<i)){char unknown[32];std::snprintf(unknown,sizeof unknown,"button 0x%02X",1u<<i);append(unknown);}
     if(!out[0])std::snprintf(out,cap,"Not set");

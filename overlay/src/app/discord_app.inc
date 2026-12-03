@@ -217,7 +217,7 @@ constexpr int kPages=3,kMsgRows=4;
 int scroll=0;     // Chat: how many messages newer than the last row shown
 int men_sel=0,men_top=0; char men_id[24]=""; // Mentions: the selected one (kept by id) and the first row shown
 char last_focus[24]="";
-char pend_chan[24]="",pend_title[72]="",pend_sub[72]=""; // Open chat asked for: the Chat tab waits for it
+char pend_chan[24]="",pend_title[80]="",pend_sub[80]=""; // Open chat asked for: the Chat tab waits for it
 
 // The panel.
 char timer_shown[16]="\x01"; // the timer's text now
@@ -295,7 +295,11 @@ const char* const kCommands[kTiles]={"mute","deafen","golive","leave"};
 void field(const char** p,char* out,std::size_t cap,char stop='|'){
     const char* end=std::strchr(*p,stop);
     std::size_t n=end?std::size_t(end-*p):std::strlen(*p);
-    std::snprintf(out,cap,"%.*s",int(n),*p);
+    if(cap){
+        const std::size_t copy=n<cap-1?n:cap-1;
+        std::memcpy(out,*p,copy);
+        out[copy]=0;
+    }
     *p+=end?n+1:n;
 }
 
@@ -474,7 +478,9 @@ bool parse_chat(const char* feed,Chat& c){
         const char* nl=std::strchr(p,'\n');
         std::size_t len=nl?std::size_t(nl-p):std::strlen(p);
         char one[700];
-        std::snprintf(one,sizeof one,"%.*s",int(len<sizeof one-1?len:sizeof one-1),p);
+        const std::size_t copy=len<sizeof one-1?len:sizeof one-1;
+        std::memcpy(one,p,copy);
+        one[copy]=0;
         p+=nl?len+1:len;
         if(len<2||one[1]!='\t')continue;
         const char* q=one+2;
@@ -621,13 +627,14 @@ int combo_lines(char (&lines)[8][64]){
         std::snprintf(lines[line++],64,"%s",(recorder.combo&~0xfffffu)?"These buttons cannot be saved.":"Holding Circle alone cancels.");
     }else if(combo_status[0])std::snprintf(lines[line++],64,"%s",combo_status);
     const auto mask=recording?recorder.combo:combo_save?std::uint32_t(recorded_combo):std::uint32_t(st.set[kOpenCombo]);
-    char names[256];combo_text(mask,names,sizeof names);
-    if(recording&&mask){char held[256];std::snprintf(held,sizeof held,"Holding: %s",names);std::snprintf(names,sizeof names,"%s",held);}
-    // Wrap at spaces between button names; never shrink the couch-readable type.
+    char names[256],held[272];combo_text(mask,names,sizeof names);
     const char* word=names;
+    if(recording&&mask){std::snprintf(held,sizeof held,"Holding: %s",names);word=held;}
+    // Wrap at spaces between button names; never shrink the couch-readable type.
     while(*word&&line<8){
         std::size_t n=std::strlen(word);if(n>38){n=38;while(n&&word[n]!=' ')--n;if(!n)n=38;}
-        std::snprintf(lines[line++],64,"%.*s",int(n),word);word+=n;while(*word==' ')++word;
+        const std::size_t copy=n<63?n:63;
+        std::memcpy(lines[line],word,copy);lines[line++][copy]=0;word+=n;while(*word==' ')++word;
     }
     return line;
 }
@@ -660,15 +667,26 @@ int wrap_help(const char* text,char (*lines)[512],int limit,float size,float wid
         if(*text=='\n'){++text;++n;if(n<limit)lines[n][0]=0;continue;}
         if(*text==' '){++text;continue;}
         const char* end=text;while(*end&&*end!=' '&&*end!='\n')++end;
-        const int len=int(end-text);
+        const std::size_t len=std::size_t(end-text);
+        const std::size_t used0=std::strlen(lines[n]);
         char candidate[512];
-        std::snprintf(candidate,sizeof candidate,"%s%s%.*s",lines[n],lines[n][0]?" ":"",len,text);
+        std::size_t clen=used0<sizeof candidate-1?used0:sizeof candidate-1;
+        std::memcpy(candidate,lines[n],clen);
+        if(clen&&clen<sizeof candidate-1)candidate[clen++]=' ';
+        const std::size_t cadd=len<sizeof candidate-1-clen?len:sizeof candidate-1-clen;
+        std::memcpy(candidate+clen,text,cadd);
+        candidate[clen+cadd]=0;
         if(lines[n][0]&&help_width(candidate,size)>width){
             if(++n==limit)break;
             lines[n][0]=0;
         }
-        const auto used=std::strlen(lines[n]);
-        std::snprintf(lines[n]+used,512-used,"%s%.*s",used?" ":"",len,text);
+        std::size_t used=std::strlen(lines[n]);
+        if(used<sizeof lines[n]-1){
+            if(used)lines[n][used++]=' ';
+            const std::size_t copy=len<sizeof lines[n]-1-used?len:sizeof lines[n]-1-used;
+            std::memcpy(lines[n]+used,text,copy);
+            lines[n][used+copy]=0;
+        }
         text=end;
     }
     return n<limit?n+(lines[n][0]?1:0):n;
@@ -683,13 +701,21 @@ int help_content(char (&lines)[20][512],int& titles){
 // Every row keeps its full label/value, using two lines when needed.
 void setting_label(Builder& b,void* widget,const char* text,float x,float y,float width,float size,int weight,int align){
     char lines[20][512]={};const int count=wrap_help(text,lines,20,size,width);
-    char wrapped[1024]={};float widest=0;
+    char wrapped[1024]={};std::size_t n=0;float widest=0;
     for(int i=0;i<count;i++){
-        const auto n=std::strlen(wrapped);
-        std::snprintf(wrapped+n,sizeof wrapped-n,"%s%s",i==1?"\n":i?" ":"",lines[i]);
+        if(i&&n<sizeof wrapped-1)wrapped[n++]=i==1?'\n':' ';
+        const std::size_t len=std::strlen(lines[i]);
+        const std::size_t copy=len<sizeof wrapped-1-n?len:sizeof wrapped-1-n;
+        std::memcpy(wrapped+n,lines[i],copy);
+        n+=copy;
+        wrapped[n]=0;
     }
     const char* second=std::strchr(wrapped,'\n');
-    if(second){char first[512];std::snprintf(first,sizeof first,"%.*s",int(second-wrapped),wrapped);
+    if(second){
+        const std::size_t flen=std::size_t(second-wrapped);
+        char first[512];
+        const std::size_t fcopy=flen<sizeof first-1?flen:sizeof first-1;
+        std::memcpy(first,wrapped,fcopy);first[fcopy]=0;
         widest=help_width(first,size);const float rest=help_width(second+1,size);if(rest>widest)widest=rest;
     }else widest=help_width(wrapped,size);
     if(widest>width)size*=width/widest;
@@ -766,7 +792,7 @@ void render_settings(Builder& b){
     // The inline choices.
     const float dy=kItemY+kItemStep*row+kItemH+6;
     if(expanded){
-        char bg[16];std::snprintf(bg,sizeof bg,"dropdown_%d",count<2?2:count);
+        char bg[24];std::snprintf(bg,sizeof bg,"dropdown_%d",count<2?2:count);
         art(b,drop_bg,bg);
         b.set_rect(drop_bg,{kRowX+20,dy,kRowW-20,12+kOptionH*count});
         b.set_rect(drop_on,{kRowX+28,dy+6+kOptionH*option,kRowW-36,44});
@@ -990,9 +1016,18 @@ const char* const kPageNames[kPages]={"Call","Chat","Mentions"};
 // separator.
 void split_place(const char* place,char* server,std::size_t scap,char* chan,std::size_t ccap){
     const char* dot=std::strstr(place," \xc2\xb7 ");
-    if(!dot){server[0]=chan[0]=0;return;}
-    std::snprintf(server,scap,"%.*s",int(dot-place),place);
-    std::snprintf(chan,ccap,"%s",dot+4);
+    if(!dot){if(scap)server[0]=0;if(ccap)chan[0]=0;return;}
+    if(scap){
+        const std::size_t n=std::size_t(dot-place);
+        const std::size_t copy=n<scap-1?n:scap-1;
+        std::memcpy(server,place,copy);server[copy]=0;
+    }
+    if(ccap){
+        const char* rest=dot+4;
+        const std::size_t n=std::strlen(rest);
+        const std::size_t copy=n<ccap-1?n:ccap-1;
+        std::memcpy(chan,rest,copy);chan[copy]=0;
+    }
 }
 
 bool loading(){return pend_chan[0]&&std::strcmp(chat.chan,pend_chan)!=0;}
@@ -1023,7 +1058,9 @@ void render_tabs(Builder& b,bool on){
         for(int i=0;i<kPages;i++)b.set_text_style(page_word[i],24,3,i==page?kWhite:kDim,1);}
     if(badge){
         const Rect r{kRowX+474,kStripY+17,30,30};
-        char n[8];std::snprintf(n,sizeof n,chat.unseen>9?"9+":"%d",chat.unseen);
+        char n[16];
+        if(chat.unseen>9)std::memcpy(n,"9+",3);
+        else std::snprintf(n,sizeof n,"%d",chat.unseen);
         b.set_rect(tab_badge,r);b.set_rect(tab_count,r);b.set_text(tab_count,n);}
 }
 
@@ -1314,7 +1351,7 @@ void render(Builder& b){
     const float cx=corner%2?kCardX:31;
     const float inset=live_on&&corner==st.set[kPillCorner]?pill::get(pill::Height)+14:kCardY;
     const float cy=corner<2?inset:1080-inset-ch;
-    if(talking){char bg[16];std::snprintf(bg,sizeof bg,"glance_%d",talking);art(b,card,bg);}
+    if(talking){char bg[24];std::snprintf(bg,sizeof bg,"glance_%d",talking);art(b,card,bg);}
     b.set_rect(card,{cx,cy,kCardW,ch});
     for(int i=0;i<kTalkRows;i++){
         const float c=cy+44+60.0f*i;
@@ -1482,7 +1519,7 @@ bool build(Builder& b){
     // The mini settings, back to front (placed in render_settings).
     chip_l1=image(b,at,"chip_l1");chip_r1=image(b,at,"chip_r1");
     for(int i=0;i<kTabCount;i++){
-        char name[16];std::snprintf(name,sizeof name,"pill_%d",i==2?76:int(kTabs[i].w));
+        char name[24];std::snprintf(name,sizeof name,"pill_%d",i==2?76:int(kTabs[i].w));
         tab_pill[i]=image(b,at,name);
         tab_word[i]=label(b,at,18,3,kWhite,1,kTabs[i].name);}
     for(int i=0;i<kSettingRows;i++){
@@ -1821,7 +1858,7 @@ void men_pad(std::uint32_t down,Builder& b){
         if(std::snprintf(command,sizeof command,"chat %s %s",m.chan,m.id)>=48)return; // cmd.bin holds 47
         if(!b.send(command))return;
         std::snprintf(pend_chan,sizeof pend_chan,"%s",m.chan);
-        char server[72],chan[72];split_place(m.place,server,sizeof server,chan,sizeof chan);
+        char server[80],chan[80];split_place(m.place,server,sizeof server,chan,sizeof chan);
         std::snprintf(pend_title,sizeof pend_title,"%s",chan[0]?chan:m.name);
         std::snprintf(pend_sub,sizeof pend_sub,"%s",server[0]?server:"Direct message");
         scroll=0;last_focus[0]=0;
