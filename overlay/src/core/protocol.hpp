@@ -84,7 +84,7 @@ constexpr std::uint64_t keepalive_stale_ms=5000;
 // An app action for the core (worker_dir/cmd.bin): a short word, a fresh seq each time.
 struct Command {std::uint64_t signature=magic,seq=0;char text[48]{};};
 // A typed message for the core (worker_dir/send.bin): up to 2000 characters, UTF-8, len bytes, for
-// the text chat channel (digits; empty: the call's own chat).
+// the exact displayed chat channel (nonempty digits; core never re-resolves it).
 struct Outbox {std::uint64_t signature=magic,seq=0;std::uint32_t len=0,reserved=0;char channel[24]{};char text[8192]{};};
 struct Attempt {std::uint64_t signature=magic,epoch=0,token=0;std::int32_t pid=0;std::uint32_t reserved=0;};
 inline std::uint64_t now_ms(){timespec t{};if(clock_gettime(CLOCK_MONOTONIC,&t))return 0;

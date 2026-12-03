@@ -621,7 +621,8 @@ bool engine_send_text(void*,const char* text,const char* channel){
     hook_diag::Scope diagnostic(hook_diag::send_text);
     static Outbox box; // UI thread only; 8 KB stays off the stack
     const std::size_t n=text?std::strlen(text):0,c=channel?std::strlen(channel):0;
-    if(!n||n>=sizeof box.text||c>=sizeof box.channel)return false;
+    if(!n||n>=sizeof box.text||!c||c>=sizeof box.channel)return false;
+    for(std::size_t i=0;i<c;++i)if(channel[i]<'0'||channel[i]>'9')return false;
     box.seq=now_ms()*64+(++command_seq%64);box.len=std::uint32_t(n);
     std::memset(box.channel,0,sizeof box.channel);if(c)std::memcpy(box.channel,channel,c);
     std::memset(box.text,0,sizeof box.text);std::memcpy(box.text,text,n);

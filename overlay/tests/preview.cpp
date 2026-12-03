@@ -204,9 +204,9 @@ int main(int argc,char** argv){
     fake_held=0x40;fake_now=100200;on_tick(frame_now+1,b);
     fake_now=102200;on_tick(frame_now+1,b);dump(dir,"settings-record-cancelled");
     fake_held=0;on_tick(frame_now+1,b);
-    // The keyboard, from the call page.
+    // The keyboard, bound to a destination (it only opens for a known chat).
     feed(four);on_gesture(oui::Gesture::Chord,b);on_gesture(oui::Gesture::Chord,b);
-    on_pad(0x20,0,0,b);dump(dir,"kb-empty");
+    open_kb("555","#raid-night",b);dump(dir,"kb-empty");
     for(const char* c="hey, are you coming to the raid? 8pm";*c;c++){char one[2]={*c,0};kb_type(one);}
     kb_row=2;kb_col=3;kb_x=key_center(2,3);render_kb(b);dump(dir,"kb-lower");
     on_pad(0x1000,0,0,b);dump(dir,"kb-upper");
@@ -252,7 +252,7 @@ int main(int argc,char** argv){
     chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t\n","");dump(dir,"mentions-empty");
     chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t\n",mentions);
     on_pad(0x80,0,0,b);dump(dir,"chat-loading");
-    pend_until=0;chat_feed("H\tc\t556\t#gta-online\tRockstar Games\t\t0\t2\t1\n",convo);dump(dir,"chat-other"); // from a mention: Square goes back
+    chat_feed("H\tc\t556\t#gta-online\tRockstar Games\t\t0\t2\t1\n",convo);dump(dir,"chat-other"); // from a mention: Square goes back
 #endif
     std::printf("preview: %d widgets\n",used);
     return 0;
