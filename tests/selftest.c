@@ -145,6 +145,26 @@ static void test_chat(void)
         "{\"id\":\"14\",\"mention_count\":3}]}"));
     chat_dispatch("READY", ready);
     cJSON_Delete(ready);
+    // R20-17: current server text targets, permission/category filtering, DM fallback, pages.
+    chat_target destinations[4];int target_total = 0;
+    int nt = chat_target_page("12", "", 0, destinations, 4, &target_total);
+    assert(nt == 4 && target_total == 4);
+    assert(!strcmp(destinations[0].chan, "11") && !strcmp(destinations[0].title, "#general"));
+    assert(destinations[1].readonly && !strcmp(destinations[1].chan, "14"));
+    assert(!strcmp(destinations[2].chan, "15") && !strcmp(destinations[3].title, "Bob"));
+    nt = chat_target_page("20", "12", 3, destinations, 1, &target_total);
+    assert(nt == 1 && target_total == 4 && !strcmp(destinations[0].chan, "20"));
+    assert(chat_target_page("12", "", 4, destinations, 4, &target_total) == 0);
+    assert(chat_target_page("12", "", -1, destinations, 4, &target_total) == 0);
+    const char *bad_ids[] = {"", "bad/id", "123456789012345678901234"};
+    for (size_t i = 0; i < sizeof bad_ids / sizeof *bad_ids; i++) {
+        cJSON *channel = cJSON_CreateObject();
+        cJSON_AddStringToObject(channel, "id", bad_ids[i]);cJSON_AddStringToObject(channel, "guild_id", "10");
+        cJSON_AddStringToObject(channel, "name", "Malformed");cJSON_AddNumberToObject(channel, "type", 0);
+        chat_dispatch("CHANNEL_CREATE", channel);cJSON_Delete(channel);
+    }
+    nt = chat_target_page("12", "", 0, destinations, 4, &target_total);
+    assert(nt == 4 && target_total == 4);
     // Someone passes through voice: remembered, then nobody refers to them any more.
     const long v0 = chat_tree_version();
     cJSON *vs = cJSON_Parse("{\"user_id\":\"7\",\"channel_id\":\"12\",\"guild_id\":\"10\","
@@ -221,6 +241,29 @@ static void test_chat(void)
     t = chat_tree_json();
     assert(!strstr(t, "lobby"));
     free(t);
+    // Review P2: read-only announcements cannot consume the bounded recent slots.
+    cJSON *other = cJSON_Parse(
+        "{\"id\":\"50\",\"name\":\"Other\",\"owner_id\":\"9\",\"roles\":[{\"id\":\"50\",\"permissions\":\"3072\"}],\"chann"
+        "els\":[{\"id\":\"51\",\"name\":\"news\",\"type\":5,\"last_message_id\":\"999999\",\"permission_overwrites\""
+        ":[{\"id\":\"50\",\"type\":0,\"allow\":\"0\",\"deny\":\"2048\"}]},{\"id\":\"52\",\"name\":\"chat\",\"type\":0,\"last"
+        "_message_id\":\"88888\"}]}");
+    assert(other);chat_dispatch("GUILD_CREATE", other);
+    nt = chat_target_page("12", "", 3, destinations, 4, &target_total);
+    assert(nt == 2 && target_total == 5 && !strcmp(destinations[0].chan, "52"));
+    assert(!strcmp(destinations[1].chan, "20"));
+    chat_dispatch("GUILD_DELETE", other);cJSON_Delete(other);
+    // R20-17: recents use newest snowflake order, bounded to eight; pages cover them all.
+    for (int i = 0; i < 12; i++) {
+        char row[200];
+        snprintf(row, sizeof row, "{\"id\":\"%d\",\"type\":3,\"name\":\"Group %d\","
+                 "\"recipient_ids\":[\"2\"],\"last_message_id\":\"%d\"}", 100+i, i, 10000+i);
+        cJSON *dm = cJSON_Parse(row);assert(dm);chat_dispatch("CHANNEL_CREATE", dm);cJSON_Delete(dm);
+    }
+    nt = chat_target_page("12", "", 3, destinations, 4, &target_total);
+    assert(nt == 4 && target_total == 11 && !strcmp(destinations[0].chan, "111"));
+    assert(!strcmp(destinations[3].chan, "108"));
+    nt = chat_target_page("12", "", 7, destinations, 4, &target_total);
+    assert(nt == 4 && !strcmp(destinations[3].chan, "104"));
 
 }
 
@@ -1431,6 +1474,17 @@ static void test_overlay_feed(void)
     snprintf(c.men[0].id, sizeof c.men[0].id, "903");
     c.reader_id[0] = 0;
     snprintf(c.men[0].text, sizeof c.men[0].text, "you coming?");
+    // R20-17: at most four destination records, sanitized fields, empty metadata.
+    c.targets_loaded = 1;c.target_rev = 1;c.ntargets = OVERLAY_TARGETS;c.target_total = 9;
+    for (int i = 0; i < OVERLAY_TARGETS; i++) {
+        snprintf(c.targets[i].chan, sizeof c.targets[i].chan, "%d", 500+i);
+        snprintf(c.targets[i].title, sizeof c.targets[i].title, "#chat\t%d", i);
+    }
+    n = overlay_chat_feed(feed, sizeof feed, &c, 1000);
+    assert(lines_of(feed, 'T') == 4 && strstr(feed, "\nP\t0\t9\t1\n") && strstr(feed, "#chat 0"));
+    c.ntargets = c.target_total = 0;
+    n = overlay_chat_feed(feed, sizeof feed, &c, 1000);
+    assert(strstr(feed, "\nP\t0\t0\t1\n"));c.targets_loaded = 0;
     // Text is cut between characters, never inside one.
     snprintf(om.text, sizeof om.text, "abc"); // then two-byte characters: the 120th byte is inside one
     for (int i = 0; i < 70; i++)
@@ -1477,6 +1531,9 @@ static void test_overlay_feed(void)
     n = overlay_chat_feed(feed, sizeof feed, &c, 1000);
     assert(n > 0 && lines_of(feed, 'M') == OVERLAY_MSGS && lines_of(feed, 'N') == OVERLAY_MENTIONS);
     assert(!lines_of(feed, 'B'));
+    c.account_epoch = 7;snprintf(c.target, sizeof c.target, "700");
+    n = overlay_chat_feed(feed, sizeof feed, &c, 1000);
+    assert(strstr(feed, "\nA\t7\n") && strstr(feed, "\t\t700\n"));
     memset(&c, 0, sizeof c);
     n = overlay_chat_feed(feed, sizeof feed, &c, 1000); // nothing: just the header
     assert(!strcmp(feed, "H\t-\t\t\t\t\t0\t\t0\n"));

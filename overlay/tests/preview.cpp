@@ -293,12 +293,78 @@ int main(int argc,char** argv){
     on_pad(kCross,0,0,b);snap("r20-16-reader-loading");
     on_pad(kTriangle,0,0,b);settle();snap("chat-loading");
     chat_feed("H\tc\t556\t#gta-online\tRockstar Games\t\t0\t2\t1\n",convo);snap("chat-other");
+    // R20-17: source-backed picker loading, server/DM rows, later page, empty, pinned target.
+    on_pad(kSquare,0,0,b);snap("r20-17-picker-loading");
+    chat_feed("H\tc\t556\t#gta-online\tRockstar Games\t\t0\t\n",
+        "P\t0\t7\t1\nT\t555\t#raid-night\tNight Shift\t0\nT\t556\t#general\tNight Shift\t0\nT\t557\t#announcements\tRead only - Night Shift\t1\nT\t777\tTheo\tDirect message\t0\n");
+    snap("r20-17-picker-channels");
+    on_pad(kDown,0,0,b);on_pad(kDown,0,0,b);snap("r20-17-picker-read-only");
+    on_pad(kDown,0,0,b);snap("r20-17-picker-dm-selected");
+    on_pad(kRight,0,0,b);snap("r20-17-picker-page-loading");
+    chat_feed("H\tc\t556\t#gta-online\tRockstar Games\t\t0\t\n",
+        "P\t4\t7\t2\nT\t778\tRaid group\tDirect message\t0\nT\t779\t#general\tCo-op Club\t0\nT\t780\tMira\tDirect message\t0\n");
+    snap("r20-17-picker-page-two");
+    on_pad(kCross,0,0,b);snap("r20-17-target-loading");
+    chat_feed("H\td\t778\tRaid group\tDirect message\t\t0\t\n",convo);snap("r20-17-target-pinned");
+    on_pad(kSquare,0,0,b);
+    chat_feed("H\td\t778\tRaid group\tDirect message\t\t0\t\n","P\t0\t0\t3\n");snap("r20-17-picker-empty");
+    on_pad(kCircle,0,0,b);snap("r20-17-picker-cancelled");
+    // Review: Automatic is reachable even from an empty or failed picker.
+    on_pad(kSquare,0,0,b);snap("review-picker-auto-loading");
+    on_pad(kTriangle,0,0,b);snap("review-auto-command-pending");
+    chat_feed("H\td\t778\tRaid group\tDirect message\t\t0\t\t1\t\t700\n",convo);
+    snap("review-auto-history-loading");
+    chat_feed("H\tc\t700\tVoice chat\tNight Shift\t\t0\t\t1\t\t700\n",convo);
+    snap("review-auto-voice-chat");
+    feed(four);on_pad(kSquare,0,0,b);on_tick(picker_retry_at,b);snap("review-picker-retrying");
+    on_tick(picker_deadline,b);snap("review-picker-timeout");
+    on_pad(kCross,0,0,b);snap("review-picker-manual-retry");
+    chat_feed("H\tc\t700\tVoice chat\tNight Shift\t\t0\t\t1\n",
+        "A\t1\nP\t0\t7\t4\nT\t555\t#raid-night\tNight Shift\t0\n");
+    snap("review-picker-recovered");
+    on_pad(kRight,0,0,b);snap("review-picker-account-pending");
+    chat_feed("H\t-\t\t\t\t\t0\t\n","A\t2\n");snap("review-account-reset");
+    feed(four);on_pad(kSquare,0,0,b);on_pad(kTriangle,0,0,b);on_tick(picker_deadline,b);
+    snap("review-auto-command-timeout");
     // An optional B omitted for budget must show a clean fallback, not endless loading.
     feed(four);chat_feed("H\tc\t700\tVoice chat\tNight Shift\t\t0\t\t1\n",mentions);
     set_page(2,b);settle();on_pad(kCross,0,0,b);on_tick(reader_deadline,b);
     snap("review-reader-unavailable");
     on_pad(kL1,0,0,b);settle();snap("review-reader-tab-exit");
     on_text("3|x|o|0||0||||||",b);snap("review-core-stopped");
+    // R2 review: neutral automatic loading header, request title, and account isolation.
+    feed(four);if(!open)on_gesture(oui::Gesture::Chord,b);set_page(1,b);settle();
+    chat_feed("H\t-\t\t\t\t\t0\t\t10\t\t700\n","A\t10\n");snap("r2-loading-neutral");
+    on_pad(kSquare,0,0,b);
+    chat_feed("H\tc\t555\t#general\tServer\t\t0\t\t10\n",
+        "A\t10\nP\t0\t1\t40\nT\t20\tAlice\tDirect message\t0\n");
+    on_pad(kCross,0,0,b);snap("r2-loading-explicit-dm");
+    chat_feed("H\t-\t\t\t\t\t0\t\t11\t\t800\n","A\t11\n");snap("r2-loading-new-account");
+    // Retry state survives an unrelated live message and remains actionable.
+    feed(four);on_pad(kSquare,0,0,b);on_tick(picker_deadline,b);snap("r2-picker-first-timeout");
+    chat_feed("H\tc\t800\t#general\tServer\t\t0\t\t11\n",
+        "A\t11\nM\t1\t\tMira\tNow\t0\tNew message\n");snap("r2-picker-error-after-message");
+    on_pad(kCross,0,0,b);
+    chat_feed("H\tc\t800\t#general\tServer\t\t0\t\t11\n",
+        "A\t11\nP\t0\t1\t41\nT\t800\t#general\tServer\t0\n");snap("r2-picker-retry-recovered");
+    on_pad(kCircle,0,0,b);
+    // Returning to the same channel follows latest even when old focus is still in flight.
+    static char older[3000],newer[3000];older[0]=newer[0]=0;
+    for(int i=1;i<=20;i++){
+        char one[120];std::snprintf(one,sizeof one,"M\t%d\t\tMira\t6:14 PM\t0\tEarlier message %d\n",i,i);std::strcat(older,one);
+        std::snprintf(one,sizeof one,"M\t%d\t\tMira\t6:20 PM\t0\tLatest message %d\n",100+i,i);std::strcat(newer,one);
+    }
+    chat_feed("H\tc\t800\t#general\tServer\t\t0\t10\t20\n",older);snap("r2-same-channel-history");
+    on_pad(kSquare,0,0,b);
+    static char picker_body[3400];
+    std::snprintf(picker_body,sizeof picker_body,"%sA\t11\nP\t0\t1\t42\nT\t800\t#general\tServer\t0\n",older);
+    chat_feed("H\tc\t800\t#general\tServer\t\t0\t10\t20\n",picker_body);
+    on_pad(kCross,0,0,b);snap("r2-repick-immediate-latest");
+    chat_feed("H\tc\t800\t#general\tServer\t\t0\t10\t20\n",older);snap("r2-repick-stale-focus");
+    chat_feed("H\tc\t800\t#general\tServer\t\t0\t\t21\n",newer);snap("r2-repick-refetched-latest");
+    chat_feed("H\tc\t800\t#general\tServer\t\t0\t10\t22\n",older);
+    on_pad(kSquare,0,0,b);on_pad(kTriangle,0,0,b);snap("r2-auto-same-channel-pending");
+    chat_feed("H\tc\t800\t#general\tServer\t\t0\t\t23\n",newer);snap("r2-auto-same-channel-latest");
     if(!dump_ok)return 1;
 #endif
     std::printf("preview: %d widgets\n",used);

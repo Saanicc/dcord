@@ -510,13 +510,13 @@ int main(){
     assert(shows("qw"));pad(0x40);
     // Another chat than the call's (a mention's Open chat): Square goes back, its hint at the header's right.
     on_chat("H\tc\t556\t#other\tSomewhere\t\t0\t901\t1\n",b);page=1;render(b);
-    assert(w(hint_icon[3])->visible&&!std::strcmp(w(hint_text[3])->text,"Call chat")&&ends(w(hint_icon[3])->path,"glyph_square.png"));
+    assert(w(hint_icon[3])->visible&&!std::strcmp(w(hint_text[3])->text,"Chats")&&ends(w(hint_icon[3])->path,"glyph_square.png"));
     assert(w(hint_icon[3])->r.y==w(hint_icon[0])->r.y&&w(hint_icon[3])->r.x>w(hint_text[0])->r.x); // in the hint row, after Type
     for(int i=0;i<4;i++)for(int j=0;j<4;j++)if(i!=j) // the four hints do not overlap
         assert(w(hint_text[i])->r.x+w(hint_text[i])->r.w<=w(hint_icon[j])->r.x||w(hint_icon[j])->r.x+w(hint_icon[j])->r.w<=w(hint_icon[i])->r.x||w(hint_icon[j])->r.x<w(hint_icon[i])->r.x);
     assert(w(hint_text[1])->r.x+w(hint_text[1])->r.w<=kDockX+kDockW-37+1); // Close still inside the panel
-    sent[0]=0;pad(0x10);assert(!std::strcmp(sent,"chat back")&&!w(hint_icon[3])->visible);
-    on_chat("H\tc\t555\t#raid-night\tNight Shift\t\t0\t\t2\n",b);assert(!w(hint_icon[3])->visible);
+    sent[0]=0;pad(0x10);assert(!std::strcmp(sent,"targets 0")&&picker&&w(hint_icon[3])->visible);pad(kCircle);assert(!picker&&open);
+    on_chat("H\tc\t555\t#raid-night\tNight Shift\t\t0\t\t2\n",b);assert(w(hint_icon[3])->visible);
     on_gesture(oui::Gesture::Chord,b);assert(!kb&&!capturing);
     on_text("3|-|o|1||0||||0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|",b);
 
@@ -607,7 +607,7 @@ int main(){
     assert(w(men_focus)->visible&&!w(empty_text)->visible);
     assert(w(in_field)->visible&&!std::strcmp(w(in_text)->text,"Message #raid-night")&&w(in_kb)->visible);
     assert(!std::strcmp(w(hint_text[0])->text,"Type")&&!std::strcmp(w(hint_text[2])->text,"Tabs")&&!std::strcmp(w(hint_text[1])->text,"Close"));
-    assert(ends(w(hint_icon[0])->path,"glyph_triangle.png")&&ends(w(hint_icon[2])->path,"chip_l1r1.png")&&!w(hint_icon[3])->visible);
+    assert(ends(w(hint_icon[0])->path,"glyph_triangle.png")&&ends(w(hint_icon[2])->path,"chip_l1r1.png")&&w(hint_icon[3])->visible);
     assert(w(dock_end)->r.y+40==kInputY+30+kInputH+32+28+70&&w(rule)->r.y==kInputY+30+kInputH+32);
     // Scrolling: up shows older, down newer, never past the fetched ones.
     padx(0x2);padx(0x2);padx(0x2); // R20-18: select within newest page first
@@ -727,7 +727,7 @@ int main(){
     assert(!std::strcmp(w(empty_text)->text,"Loading\xe2\x80\xa6")&&!std::strcmp(w(head_title)->text,"#raid-night"));
     step(60*4+1);assert(pend_chan[0]&&loading()&&!w(in_field)->visible);
     padx(0x20);assert(!kb); // timeout cannot send to #other
-    padx(0x10);assert(!pend_chan[0]&&!std::strcmp(sent,"chat back"));
+    padx(0x10);assert(picker&&!std::strcmp(sent,"targets 0"));padx(kCircle);pend_chan[0]=0;render(b);
     // An oversized command is not sent (cmd.bin holds 47 bytes).
     padx(0x400);step(40);padx(0x400);
     chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t\n","N\t12345678901234567890123\t12345678901234567890123\tX\t\tA\t1m\tt\n");
@@ -1046,6 +1046,42 @@ int main(){
         on_pad(kCross,0,0,b);assert(men_reader);
         on_chat("H\t-\t\t\t\t\t0\t\n",b);assert(!men_reader);
     }
+    // R20-17: bounded parser, loading, paging, empty result, failed send and exact target.
+    {
+        reset();used=0;assert(build(b));on_text("3|c|o|1||0|Call||||||",b);
+        on_gesture(oui::Gesture::Chord,b);set_page(1,b);
+        for(int i=0;i<kSlide;i++)on_tick(frame_now+1,b);
+        on_pad(kSquare,0,0,b);assert(picker&&picker_wait&&!std::strcmp(sent,"targets 0"));
+        on_chat("H\t-\t\t\t\t\t0\t\nP\t0\t6\t1\nT\t11\t#general\tServer\t0\nT\t20\tTheo\tDirect message\t0\nT\t30\t#news\tRead only - Server\t1\n",b);
+        assert(picker&&!picker_wait&&chat.ntargets==3&&w(men_focus)->visible);
+        on_pad(kDown,0,0,b);on_pad(kDown,0,0,b);
+        sent[0]=0;on_pad(kCross,0,0,b);assert(picker&&!sent[0]&&!w(hint_icon[0])->visible);
+        on_pad(kUp,0,0,b);assert(target_sel==1);
+        fail_send=true;on_pad(kCross,0,0,b);assert(picker&&!pend_chan[0]);fail_send=false;
+        on_pad(kCross,0,0,b);assert(!picker&&!std::strcmp(sent,"target 20")&&!std::strcmp(pend_chan,"20")&&loading());
+        on_chat("H\td\t20\tTheo\tDirect message\t\t0\t\n",b);assert(!loading()&&chat_ready());
+        on_pad(kSquare,0,0,b);
+        on_chat("H\td\t20\tTheo\tDirect message\t\t0\t\nP\t0\t6\t2\nT\t11\t#general\tServer\t0\n",b);
+        on_pad(kCircle,0,0,b);on_pad(kSquare,0,0,b);assert(picker_wait);
+        sent[0]=0;on_pad(kCross,0,0,b);assert(picker_wait&&!sent[0]);
+        on_chat("H\td\t20\tTheo\tDirect message\t\t0\t\nP\t0\t6\t2\nT\t11\t#general\tServer\t0\n",b);
+        assert(picker_wait); // unchanged page cannot acknowledge refresh
+        on_chat("H\td\t20\tTheo\tDirect message\t\t0\t\nP\t0\t6\t3\nT\t11\t#general\tServer\t0\n",b);
+        on_pad(kRight,0,0,b);assert(picker_wait&&!std::strcmp(sent,"targets 4"));
+        on_chat("H\td\t20\tTheo\tDirect message\t\t0\t\nP\t4\t6\t4\nT\t21\tCrew\tDirect message\t0\n",b);
+        assert(!picker_wait&&chat.target_offset==4);
+        on_pad(kLeft,0,0,b);assert(picker_wait&&!std::strcmp(sent,"targets 0"));
+        on_chat("H\t-\t\t\t\t\t0\t\nP\t0\t0\t5\n",b);
+        assert(!picker_wait&&shows("No chats available"));
+        on_pad(kCircle,0,0,b);assert(!picker&&open);
+        Chat bounded{};std::string wire="H\t-\t\t\t\t\t0\t\nP\t0\t99\t1\n";
+        for(int i=0;i<9;i++)wire+="T\t11\t#general\tServer\t0\n";
+        assert(parse_chat(wire.c_str(),bounded)&&bounded.ntargets==4);
+        assert(parse_chat("H\t-\t\t\t\t\t0\t\nT\tbad/id\tNo\tNo\t0\n",bounded)&&bounded.ntargets==0);
+        assert(parse_chat("H\t-\t\t\t\t\t0\t\nT\t123456789012345678901234\tNo\tNo\t0\n",bounded)&&bounded.ntargets==0);
+        assert(parse_chat("H\t-\t\t\t\t\t0\t\nP\t99999999999999999999\t4\t1\n",bounded)&&!bounded.targets_loaded);
+
+    }
     // R20-18: highlight moves before viewport scroll; R2 restores newest and tracks live updates.
     {
         reset();used=0;assert(build(b));on_text("3|c|o|1||0|Call||||||",b);
@@ -1064,6 +1100,9 @@ int main(){
         assert(msg_sel==9&&scroll==0);
         for(int i=0;i<20;i++)on_pad(kUp,0,0,b);
         assert(msg_sel==0&&shows("1-4 / 10  Oldest  R2 latest"));
+        on_chat((std::string("H\tc\t555\t#chat\tServer\t\t0\t\t1\t\t777\n")+body).c_str(),b);
+        const int loading_selection=msg_sel,loading_scroll=scroll;
+        on_pad(kDown|kR2,0,0,b);assert(loading()&&msg_sel==loading_selection&&scroll==loading_scroll);
     }
 
     // Review P0: five real single-line labels (PUI MaxLineCount stays 1).
@@ -1108,15 +1147,148 @@ int main(){
         for(int index:required){reset();used=0;fail_widget_at=index;assert(!build(b));}
         fail_widget_at=-1;
     }
+    // Review P1: strict extension records; no truncation, orphan targets or unaligned pages.
     {
         Chat result{};const std::string head="H\t-\t\t\t\t\t0\t\n";
         const char* invalid[]={"B\t\tWrong\n", "B\tbad/id\tWrong\n",
-            "B\t123456789012345678901234\tWrong\n"};
-        for(const char* wire:invalid){assert(parse_chat((head+wire).c_str(),result));assert(!result.reader_id[0]);}
+            "B\t123456789012345678901234\tWrong\n", "P\t1\t9\t1\n", "P\t0\t9\n",
+            "P\t0\t9\t0\n", "P\t4\t4\t1\n", "P\t0\t9\t1\textra\n"};
+        for(const char* wire:invalid){assert(parse_chat((head+wire).c_str(),result));assert(!result.reader_id[0]&&!result.targets_loaded);}
         assert(parse_chat((head+"B\t901\tFirst\nB\t902\tSecond\n").c_str(),result));
         assert(!std::strcmp(result.reader_id,"901")&&!std::strcmp(result.reader_text,"First"));
         assert(parse_chat((head+"B\t901\t"+std::string(8192,'x')+"\n").c_str(),result)&&!result.reader_id[0]);
+        assert(parse_chat((head+"T\t11\t#chat\tServer\t0\n").c_str(),result)&&!result.ntargets);
+        const std::string page=head+"P\t0\t4\t1\n";
+        assert(parse_chat((page+"T\t11\t"+std::string(72,'x')+"\tServer\t0\n").c_str(),result)&&!result.ntargets);
+        assert(parse_chat((page+"T\t11\t#chat\tServer\t00\n").c_str(),result)&&!result.ntargets);
+        assert(parse_chat((page+"T\t11\t#chat\tServer\n").c_str(),result)&&!result.ntargets);
+        sent[0]=0;request_targets(-1,b);request_targets(1,b);assert(!sent[0]);
     }
+    // Review P1/P2: Automatic remains reachable during loading/failure; fetch target gates compose.
+    {
+        reset();used=0;assert(build(b));on_text("3|c|o|1||0|Call||||||",b);
+        on_gesture(oui::Gesture::Chord,b);set_page(1,b);
+        on_chat("H\tc\t555\t#pinned\tServer\t\t0\t901\t1\nA\t1\n",b);
+        on_pad(kSquare,0,0,b);assert(picker_wait&&shows("Auto"));
+        on_pad(kTriangle,0,0,b);assert(!picker&&pend_auto&&loading()&&!std::strcmp(sent,"chat back"));
+        on_chat("H\tc\t555\t#pinned\tServer\t\t0\t901\t1\nA\t1\n",b);assert(loading());
+        on_chat("H\tc\t555\t#pinned\tServer\t\t0\t\t2\t\t700\nA\t1\n",b);
+        assert(!pend_auto&&loading()&&!chat_ready()); // latest call history not fetched yet
+        on_chat("H\tc\t700\tVoice chat\tServer\t\t0\t\t2\t\t700\nA\t1\n",b);
+        assert(!loading()&&chat_ready());
+        on_pad(kSquare,0,0,b);sent[0]=0;on_tick(picker_retry_at,b);
+        assert(picker_wait&&!std::strcmp(sent,"targets 0"));
+        on_tick(picker_deadline,b);assert(picker_failed&&!picker_wait&&shows("Chats unavailable")&&shows("Retry"));
+        on_pad(kCross,0,0,b);assert(picker_wait&&!picker_failed);
+        // Core may clamp to a different valid page even when total has grown again.
+        on_chat("H\tc\t700\tVoice chat\tServer\t\t0\t\t2\nA\t1\nP\t4\t10\t7\nT\t20\tTheo\tDM\t0\n",b);
+        assert(!picker_wait&&chat.target_offset==4);
+        target_sel=3;settings=true;
+        on_chat("H\tc\t700\tVoice chat\tServer\t\t0\t\t2\nA\t1\nP\t4\t10\t8\nT\t20\tTheo\tDM\t0\n",b);
+        assert(target_sel==0);settings=false;
+        // A reset feed closes both waiting and already-loaded pickers.
+        on_chat("H\t-\t\t\t\t\t0\t\nA\t2\n",b);assert(!picker&&!picker_wait);
+        on_pad(kSquare,0,0,b);assert(picker_wait);
+        on_chat("H\t-\t\t\t\t\t0\t\nA\t3\n",b);assert(!picker&&!picker_wait);
+        picker=picker_wait=men_reader=true;open=false;
+        go_inert(b);assert(!picker&&!picker_wait&&!men_reader);
+    }
+
+    // Automatic's single-slot command is also retried and never leaves an endless wait.
+    {
+        reset();used=0;assert(build(b));on_text("3|c|o|1||0|Call||||||",b);
+        on_gesture(oui::Gesture::Chord,b);set_page(1,b);on_chat("H\tc\t555\t#chat\tServer\t\t0\t\t1\n",b);
+        on_pad(kSquare,0,0,b);on_pad(kTriangle,0,0,b);sent[0]=0;
+        on_tick(picker_retry_at,b);assert(pend_auto&&!std::strcmp(sent,"chat back"));
+        on_tick(picker_deadline,b);assert(!pend_auto&&shows("Auto not confirmed. Open Chats."));
+    }
+
+    // R2 review P1: pending names never outlive the request or cross an account boundary.
+    {
+        reset();used=0;assert(build(b));on_text("3|c|o|1||0|Call||||||",b);
+        on_gesture(oui::Gesture::Chord,b);set_page(1,b);
+        for(int i=0;i<kSlide;i++)on_tick(frame_now+1,b);
+        const std::string current="H\tc\t555\t#general\tServer\t\t0\t\t1\nA\t1\n";
+        on_chat(current.c_str(),b);on_pad(kSquare,0,0,b);
+        on_chat((current+"P\t0\t1\t1\nT\t20\tAlice\tDirect message\t0\n").c_str(),b);
+        on_pad(kCross,0,0,b);
+        assert(loading()&&!std::strcmp(w(head_title)->text,"Alice"));
+        on_chat(current.c_str(),b);assert(!std::strcmp(w(head_title)->text,"Alice"));
+        // Successful arrival retires metadata while preserving the actual chat title.
+        on_chat("H\td\t20\tAlice\tDirect message\t\t0\t\t2\nA\t1\n",b);
+        assert(!pend_chan[0]&&!pend_title[0]&&!pend_sub[0]&&!loading());
+        // Automatic transitions and fetch backoff have no local request title.
+        on_chat("H\td\t20\tAlice\tDirect message\t\t0\t\t2\t\t700\nA\t1\n",b);
+        assert(loading()&&!std::strcmp(w(head_title)->text,"Loading chat"));
+        assert(!std::strcmp(w(head_sub)->text,"Switching destination"));
+        // A new pending request from A cannot label B's first destination fetch.
+        on_pad(kSquare,0,0,b);
+        on_chat((current+"P\t0\t1\t2\nT\t20\tAlice\tDirect message\t0\n").c_str(),b);
+        on_pad(kCross,0,0,b);assert(pend_title[0]);
+        on_chat("H\t-\t\t\t\t\t0\t\t3\t\t800\nA\t2\n",b);
+        assert(loading()&&!pend_chan[0]&&!pend_title[0]&&!pend_sub[0]);
+        assert(!std::strcmp(w(head_title)->text,"Loading chat")&&!shows("Alice"));
+        // Inert/reset paths clear names even if no later chat feed arrives.
+        std::snprintf(pend_title,sizeof pend_title,"Old account");
+        std::snprintf(pend_sub,sizeof pend_sub,"Old server");go_inert(b);
+        assert(!pend_title[0]&&!pend_sub[0]);
+        std::snprintf(pend_title,sizeof pend_title,"Old account");
+        std::snprintf(pend_sub,sizeof pend_sub,"Old server");reset();
+        assert(!pend_title[0]&&!pend_sub[0]);
+    }
+    // R2 review P2: unrelated chat/mention updates must preserve first-load retry UI.
+    {
+        reset();used=0;assert(build(b));on_text("3|c|o|1||0|Call||||||",b);
+        on_gesture(oui::Gesture::Chord,b);set_page(1,b);
+        for(int i=0;i<kSlide;i++)on_tick(frame_now+1,b);
+        const std::string head="H\tc\t555\t#general\tServer\t\t0\t\t1\nA\t1\n";
+        on_chat(head.c_str(),b);on_pad(kSquare,0,0,b);on_tick(picker_deadline,b);
+        assert(picker&&picker_failed&&shows("Cross to retry"));
+        on_chat((head+"M\t1\t\tName\tNow\t0\tNew message\n").c_str(),b);
+        assert(picker&&picker_failed&&!picker_wait&&shows("Chats unavailable")&&shows("Cross to retry"));
+        on_chat((head+"N\t901\t555\tServer\t\tName\t1m\tMention\n").c_str(),b);
+        assert(picker&&picker_failed&&shows("Cross to retry"));
+        on_pad(kCross,0,0,b);assert(picker_wait&&!picker_failed&&!std::strcmp(sent,"targets 0"));
+        on_chat((head+"P\t0\t1\t1\nT\t555\t#general\tServer\t0\n").c_str(),b);
+        assert(picker&&!picker_wait&&!picker_failed);
+        on_pad(kCircle,0,0,b);on_text("3|c|o|1||0|Call||||||",b);
+        on_pad(kSquare,0,0,b);on_tick(picker_deadline,b);
+        assert(picker_failed);
+        on_chat("H\t-\t\t\t\t\t0\t\nA\t2\n",b);assert(!picker&&!picker_failed);
+    }
+    // R2 review P2: Auto/re-pick retain latest intent across stale focus and same-channel refetch.
+    for(int automatic=0;automatic<2;automatic++){
+        reset();used=0;assert(build(b));on_text("3|c|o|1||0|Call||||||",b);
+        on_gesture(oui::Gesture::Chord,b);set_page(1,b);
+        for(int i=0;i<kSlide;i++)on_tick(frame_now+1,b);
+        std::string old_messages,new_messages;
+        for(int i=1;i<=20;i++){
+            old_messages+="M\t"+std::to_string(i)+"\t\tName\tNow\t0\tOld\n";
+            new_messages+="M\t"+std::to_string(100+i)+"\t\tName\tNow\t0\tLatest\n";
+        }
+        const std::string old_head="H\tc\t555\t#general\tServer\t\t0\t10\t1\n";
+        on_chat((old_head+old_messages).c_str(),b);assert(msg_sel==9&&scroll==9);
+        on_pad(kSquare,0,0,b);
+        on_chat((old_head+old_messages+"P\t0\t1\t1\nT\t555\t#general\tServer\t0\n").c_str(),b);
+        on_pad(automatic?kTriangle:kCross,0,0,b);
+        assert(scroll==0&&latest_pending&&(msg_sel<0||msg_sel==19));
+        on_chat((old_head+old_messages).c_str(),b);
+        assert(scroll==0&&msg_sel==19&&latest_pending);
+        // Command acknowledged, but core still holds the old around-message history.
+        on_chat((std::string("H\tc\t555\t#general\tServer\t\t0\t10\t2\n")+old_messages).c_str(),b);
+        assert(scroll==0&&msg_sel==19&&latest_pending);
+        on_chat((std::string("H\tc\t555\t#general\tServer\t\t0\t\t2\n")+new_messages).c_str(),b);
+        assert(scroll==0&&msg_sel==19&&!latest_pending&&w(men_focus)->visible);
+        assert(w(men_focus)->r.y==kChatY+3*kChatStep&&!std::strcmp(chat.msgs[msg_sel].id,"120"));
+        // Explicit mention navigation still focuses the requested older message.
+        on_chat((std::string("H\tc\t555\t#general\tServer\t\t0\t\t2\n")+new_messages+
+            "N\t110\t555\tServer #general\t\tName\t1m\tMention\n").c_str(),b);
+        set_page(2,b);on_pad(kCross,0,0,b);on_pad(kTriangle,0,0,b);
+        assert(!latest_pending);
+        on_chat((std::string("H\tc\t555\t#general\tServer\t\t0\t110\t3\n")+new_messages).c_str(),b);
+        assert(msg_sel==9&&scroll==9);
+    }
+
     // R9-11: settings from text.bin are clamped; mentions shrink clamps men_top cleanly.
     {
         State clamped;

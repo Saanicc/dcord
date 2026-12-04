@@ -378,9 +378,14 @@ static int chat_build(char *out, int cap, const overlay_chat *c, int skip, int n
     n += snprintf(one + n, sizeof one - (size_t)n, "\t%d\t", c->unseen < 0 ? 0 : c->unseen);
     n = put_text(one, sizeof one, n, c->focus, 23);
     n += snprintf(one + n, sizeof one - (size_t)n, "\t%d", c->rev < 0 ? 0 : c->rev);
-    if (c->send_error[0]) // optional appended text field; legacy headers remain valid
+    if (c->send_error[0] || c->target[0]) // optional destination follows the send error
         n = tab_put(one, sizeof one, n, c->send_error, 95);
+    if (c->target[0]) n = tab_put(one, sizeof one, n, c->target, 23);
     APPEND_LINE();
+    if (c->account_epoch > 0) {
+        n = snprintf(one, sizeof one, "A\t%d", c->account_epoch);
+        APPEND_LINE();
+    }
     for (int i = skip; i < c->nmsg; i++) {
         const overlay_msg *m = c->msgs + i;
         n = snprintf(one, sizeof one, "M\t");
@@ -405,6 +410,19 @@ static int chat_build(char *out, int cap, const overlay_chat *c, int skip, int n
         n = tab_put(one, sizeof one, n, age, 7);
         n = tab_put(one, sizeof one, n, m->text, 120);
         APPEND_LINE();
+    }
+    // R20-17: page metadata plus at most four complete destination records.
+    if (c->targets_loaded) {
+        n = snprintf(one, sizeof one, "P\t%d\t%d\t%d", c->target_offset, c->target_total, c->target_rev);
+        APPEND_LINE();
+        for (int i = 0; i < c->ntargets && i < OVERLAY_TARGETS; i++) {
+            n = snprintf(one, sizeof one, "T\t");
+            n = put_text(one, sizeof one, n, c->targets[i].chan, 23);
+            n = tab_put(one, sizeof one, n, c->targets[i].title, 71);
+            n = tab_put(one, sizeof one, n, c->targets[i].sub, 71);
+            n += snprintf(one + n, sizeof one - (size_t)n, "\t%d", c->targets[i].readonly ? 1 : 0);
+            APPEND_LINE();
+        }
     }
     // R20-16: list rows remain short; only the requested reader carries full text.
     for (int i = 0; with_reader && c->reader_id[0] && i < nmen; i++) {
@@ -1094,7 +1112,10 @@ void overlay_account_reset(void)
     chat_set_token("");
     pthread_mutex_lock(&chat_mu);
     const uint64_t next_gen = ++account_gen;
+    const int target_revision = chat_state.target_rev == 2147483647 ? 1 : chat_state.target_rev + 1;
     memset(&chat_state, 0, sizeof chat_state);
+    chat_state.target_rev = target_revision;
+    chat_state.account_epoch = (int)(next_gen % 2147483646) + 1;
     chat_chan[0] = loaded_focus[0] = 0;
     app_chan[0] = 0;
     open_chan[0] = open_focus[0] = 0;
@@ -1423,6 +1444,59 @@ static void open_chat(const char *what)
     open_rev++;
     chat_state.unseen = 0; // Open chat is pressed on the Mentions tab: they were seen (a "seen" sent just before is overwritten in cmd.bin)
     fail_chan[0] = 0;
+    pthread_mutex_unlock(&chat_mu);
+}
+
+// R20-17: fetch a bounded page outside chat_mu, reject stale account results.
+static void targets_page(int offset)
+{
+    if (offset < 0 || offset > 100000 || offset % OVERLAY_TARGETS) return;
+    char context[24], fallback[24], app_context[24];
+    pthread_mutex_lock(&chat_mu);
+    const uint64_t gen = account_gen;
+    const char *target, *around;
+    current_chat_target_locked(&target, &around);
+    snprintf(context, sizeof context, "%s", target);
+    snprintf(fallback, sizeof fallback, "%s", call_chan[0] ? call_chan : app_chan);
+    snprintf(app_context, sizeof app_context, "%s", app_chan);
+    pthread_mutex_unlock(&chat_mu);
+    chat_place place;
+    if (!chat_place_of(fallback, &place) || place.dm)
+        snprintf(fallback, sizeof fallback, "%s", app_context);
+    chat_target page[OVERLAY_TARGETS]; int total = 0;
+    int n = chat_target_page(context, fallback, offset, page, OVERLAY_TARGETS, &total);
+    if (offset >= total && offset) { // a deletion can invalidate the requested page
+        offset = total ? ((total - 1) / OVERLAY_TARGETS) * OVERLAY_TARGETS : 0;
+        n = chat_target_page(context, fallback, offset, page, OVERLAY_TARGETS, &total);
+    }
+    pthread_mutex_lock(&chat_mu);
+    if (gen == account_gen) {
+        chat_state.target_rev = chat_state.target_rev == 2147483647 ? 1 : chat_state.target_rev + 1;
+        chat_state.targets_loaded = 1;
+        chat_state.ntargets = n;
+        chat_state.target_offset = offset;
+        chat_state.target_total = total;
+        for (int i = 0; i < n; i++) {
+            chat_state.targets[i].readonly = page[i].readonly;
+            snprintf(chat_state.targets[i].chan, sizeof chat_state.targets[i].chan, "%s", page[i].chan);
+            snprintf(chat_state.targets[i].title, sizeof chat_state.targets[i].title, "%s", page[i].title);
+            snprintf(chat_state.targets[i].sub, sizeof chat_state.targets[i].sub, "%s", page[i].sub);
+        }
+    }
+    pthread_mutex_unlock(&chat_mu);
+}
+static void pick_target(const char *id)
+{
+    const size_t len = strlen(id);
+    if (!len || len >= sizeof open_chan || strspn(id, "0123456789") != len) return;
+    pthread_mutex_lock(&chat_mu);
+    for (int i = 0; i < chat_state.ntargets; i++) {
+        if (chat_state.targets[i].readonly || strcmp(id, chat_state.targets[i].chan)) continue;
+        snprintf(open_chan, sizeof open_chan, "%s", id);
+        open_focus[0] = fail_chan[0] = chat_state.reader_id[0] = 0;
+        open_rev++;
+        break;
+    }
     pthread_mutex_unlock(&chat_mu);
 }
 
@@ -1870,6 +1944,8 @@ static void chat_tick(void)
     snprintf(snap.chan, sizeof snap.chan, "%s", chat_chan);
     snprintf(snap.focus, sizeof snap.focus, "%s", focused ? loaded_focus : "");
     snap.rev = open_rev;
+    snprintf(snap.target, sizeof snap.target, "%s", target[0] ? target : "-");
+    snap.account_epoch = (int)(account_gen % 2147483646) + 1;
     pthread_mutex_unlock(&chat_mu);
     if (job) {
         pthread_attr_t attr;
@@ -1973,6 +2049,13 @@ static void run_command(const char *what)
     }
     else if (strcmp(what, "seen") == 0)
         mentions_seen(); // the Mentions tab was opened
+    else if (strncmp(what, "targets ", 8) == 0) { // R20-17
+        const char *number = what + 8;
+        if (*number && strlen(number) <= 6 && strspn(number, "0123456789") == strlen(number))
+            targets_page(atoi(number));
+    }
+    else if (strncmp(what, "target ", 7) == 0)
+        pick_target(what + 7);
     else if (strncmp(what, "read ", 5) == 0)
         read_mention(what + 5); // R20-16
     else if (strcmp(what, "chat back") == 0)

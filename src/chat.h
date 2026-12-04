@@ -62,3 +62,9 @@ typedef struct {
     int mine;
 } chat_msg;
 int chat_msg_read(cJSON *m, chat_msg *out);
+
+// R20-17: bounded destination page. Current server's visible text channels,
+// followed by eight most recent chats/DMs outside it. Returns rows copied.
+typedef struct { char chan[24], title[72], sub[72]; int readonly; } chat_target;
+int chat_target_page(const char *context, const char *fallback, int offset,
+                     chat_target *out, int cap, int *total);

@@ -76,20 +76,28 @@ typedef struct {
     time_t at;
     int dm; // a DM message: one entry per DM
 } overlay_mention;
+// R20-17: four destinations per protocol page.
+#define OVERLAY_TARGETS 4
+typedef struct { char chan[24], title[72], sub[72]; int readonly; } overlay_target;
 typedef struct {
     char kind; // c a channel, d a DM, - none
     char chan[24], title[72], sub[72], icon[64], focus[24];
     char send_error[96]; // appended chat feed header field; latest core send failure
     int unseen;
+    char target[24]; // desired destination, "-" when Automatic has no fallback
+    int account_epoch; // account reset marker for transient worker state
     int rev; // Open chat commands so far: the feed changes with each, so the overlay hears of a repeat
     overlay_msg msgs[OVERLAY_MSGS];
     int nmsg; // oldest first
     overlay_mention men[OVERLAY_MENTIONS];
     int nmen; // newest first
+    overlay_target targets[OVERLAY_TARGETS]; // R20-17
+    int ntargets, target_offset, target_total, targets_loaded, target_rev;
     char reader_id[24]; // R20-16: full text for this mention, in one bounded B record
 } overlay_chat;
 // The feed text, at most cap-1 (and OVERLAY_FEED_MAX) bytes: whole messages and mentions only, the oldest
 // messages go first when it is too long. List text is cut at 120 bytes; B reader text at 8191.
+// Control characters become spaces. P/T records carry a bounded destination page.
 // Returns its length.
 int overlay_chat_feed(char *out, int cap, const overlay_chat *c, time_t now);
 // "now", "2m", "1h", "3d": how long ago, for the mentions.
