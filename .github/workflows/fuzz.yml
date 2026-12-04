@@ -18,7 +18,7 @@ jobs:
       matrix:
         target: [uac_desc, l2cap_reassembler, sdp_server, avdtp, h264_timing, voice_relay, voice_proto, update_manifest, update_signature, update_zip, png_decode, core_json]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Install host Clang
@@ -26,7 +26,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y clang-18 libclang-rt-18-dev
       - name: Cache the pinned host sources
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           # Only the downloads; fetch-deps.sh re-verifies them and unpacks fresh trees.
           path: |
@@ -47,7 +47,7 @@ jobs:
           build/fuzz/${{ matrix.target }} build/fuzz/corpus/${{ matrix.target }}/ fuzz/corpus/${{ matrix.target }}/ \
             -max_total_time=600 -max_len=65536 -timeout=10 -rss_limit_mb=2048 \
             -artifact_prefix=build/fuzz/artifacts/${{ matrix.target }}/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: fuzz-${{ matrix.target }}-${{ github.run_attempt }}
