@@ -116,6 +116,7 @@ static struct {
     uint8_t ymm[256];
     int ymm_active;
     int stop_pending, stopped_by_kill;
+    int64_t return_after_us; // RETURNS: the trap reports only from this fake time on
     struct reg regs_at_detach;
     struct fpreg fp_at_detach;
 } t;
@@ -174,7 +175,7 @@ int fake_waitpid(pid_t pid, int *status, int options)
     }
     // The trap reports only while our int3 byte is actually armed: a target with no call in
     // flight cannot stop at the trap slot, so its next stop is our posted SIGSTOP instead.
-    if (t.behavior == RETURNS && scratch_mem[0x4000 + 0xf00] == 0xcc) {
+    if (t.behavior == RETURNS && fake_now >= t.return_after_us && scratch_mem[0x4000 + 0xf00] == 0xcc) {
         t.reporting_tid = 100007;
         t.running = 0; t.waited = 1;
         t.regs.r_rip = (int64_t)(scratch_mem + 0x4000 + 0xf00) + 1; // the trap, hit
@@ -755,6 +756,23 @@ int main(void)
     assert(!sl_inject_begin("SceRemotePlay", &c) && c.attached && t.code_reads == 1 && !t.continue_calls);
     assert(CALL(c) == result_value && CALL(c) == result_value);
     assert(!sl_inject_end(&c)); assert_original_state(); t.fail_code_read = 0; cases++;
+
+    // A call slower than 1 s (console: Initialize/RequestKeyFrame in a 120 Hz switch) is
+    // waited for while the target runs, not stopped in unreadable code and quarantined.
+    setup(&c); t.fail_code_read = 1;
+    assert(!sl_inject_begin("SceRemotePlay", &c));
+    t.return_after_us = fake_now + 2500000;
+    assert(CALL(c) == result_value && c.slow_call && !c.quarantined);
+    assert(CALL(c) == result_value && !c.slow_call);
+    assert(!sl_inject_end(&c)); assert_original_state(); t.fail_code_read = 0; t.return_after_us = 0; cases++;
+
+    // Past the grace it still ends quarantined; restoration waits for a readable stop.
+    setup(&c); t.fail_code_read = 1;
+    assert(!sl_inject_begin("SceRemotePlay", &c));
+    t.return_after_us = fake_now + 60000000;
+    assert(CALL(c) == SL_CALL_ERROR && c.slow_call && c.quarantined);
+    t.fail_code_read = 0; t.return_after_us = 0;
+    assert(!sl_inject_end(&c)); assert_original_state(); cases++;
 
     // Dirty state still requires the boundary and readback; clean-detach bypass cannot release it.
     setup(&c); t.behavior = HANGS; t.stop_works = 0;
