@@ -25,6 +25,12 @@ int pt_detach(pid_t pid, int sig);
 int pt_step(pid_t pid);
 int pt_step_timeout(pid_t pid, unsigned timeout_ms);
 int pt_cleanup_step_timeout(pid_t pid, unsigned timeout_ms);
+typedef struct pt_call_result {
+  int completed; /* non-zero when the remote call returned before abort or restore error */
+  long value;    /* r_rax from the completed call */
+} pt_call_result;
+
+int pt_call_ex(pid_t pid, intptr_t addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, pt_call_result* out);
 long pt_call(pid_t pid, intptr_t addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 int pt_continue(pid_t pid, int sig);
 
@@ -51,11 +57,14 @@ short pt_getshort(pid_t pid, intptr_t addr);
 int   pt_getint(pid_t pid, intptr_t addr);
 long  pt_getlong(pid_t pid, intptr_t addr);
 
+int pt_syscall_ex(pid_t pid, int sysno, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, pt_call_result* out);
 long pt_syscall(pid_t pid, int sysno, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 long pt_cleanup_syscall(pid_t pid, int sysno, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 intptr_t pt_resolve(pid_t pid, const char* nid);
 int pt_backtrace(pid_t pid, char* addr2line, size_t size);
 
+int pt_mmap_ex(pid_t pid, intptr_t addr, size_t len, int prot, int flags,
+	       int fd, off_t off, pt_call_result* out);
 intptr_t pt_mmap(pid_t pid, intptr_t addr, size_t len, int prot, int flags,
 		 int fd, off_t off);
 int pt_msync(pid_t, intptr_t addr, size_t len, int flags);
@@ -63,6 +72,7 @@ int pt_munmap(pid_t pid, intptr_t addr, size_t len);
 int pt_munmap_cleanup(pid_t pid, intptr_t addr, size_t len);
 int pt_mprotect(pid_t pid, intptr_t addr, size_t len, int prot);
 
+int pt_socket_ex(pid_t pid, int domain, int type, int protocol, pt_call_result* out);
 int pt_socket(pid_t pid, int domain, int type, int protocol);
 int pt_setsockopt(pid_t pid, int fd, int level, int optname, intptr_t optval,
 		  uint32_t optlen);
@@ -75,6 +85,7 @@ int pt_close_cleanup(pid_t pid, int fd);
 
 int pt_dup2(pid_t pid, int oldfd, int newfd);
 int pt_rdup(pid_t pid, pid_t other_pid, int fd);
+int pt_pipe_ex(pid_t pid, intptr_t pipefd, pt_call_result* out);
 int pt_pipe(pid_t pid, intptr_t pipefd);
 int pt_signal(pid_t pid, int signum, intptr_t handler);
 void pt_perror(pid_t pid, const char *s);

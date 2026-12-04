@@ -33,6 +33,7 @@ using namespace bluev;
 static int sends, commands, records, logs, closes, disconnects;
 static std::uint16_t disconnectedHandle;
 static std::function<void()> waitHook;
+static FrameHandler sdpHandler;
 static int testMsbcInit(sbc_t* codec, unsigned long flags)
 {
     if (++initCalls == failInit) return -1;
@@ -108,7 +109,7 @@ void BtStack::signaling(const std::uint8_t*, int) { ++records; }
 void BtStack::dispatch(std::uint32_t, const std::uint8_t*, int) { ++records; }
 bool BtStack::wait(const std::function<bool()>& done, std::uint32_t, bool)
 { if (waitHook) waitHook(); return done(); }
-bool BtStack::openChannel(L2Channel& ch, std::uint16_t, FrameHandler) { ch.accept(0x44); return true; }
+bool BtStack::openChannel(L2Channel& ch, std::uint16_t psm, FrameHandler handler, std::uint64_t) { if (psm == 1) sdpHandler = std::move(handler); ch.accept(0x44); return true; }
 void BtStack::closeChannel(L2Channel& ch) { ++closes; ch.closed = true; }
 void BtStack::sendDisconnect(std::uint16_t h) { ++disconnects; disconnectedHandle = h; }
 IsoPort g_iso;
@@ -244,6 +245,13 @@ static void rfcommBounds(BtStack& bt)
     assert(!ag.m_slc && sends == 0 && !ag.m_lineOverflow);
     line("AT+CMER=1\r");
     assert(ag.m_slc && sends == 1);
+    ag.m_slc = false;
+    for (int i = 0; i < 11; ++i) line(std::string(100, 'x'));
+    assert(ag.m_lineOverflow);
+    line("at+cmer = 1\n");
+    assert(!ag.m_slc && !ag.m_lineOverflow);
+    line("at+cmer = 1\n");
+    assert(ag.m_slc);
     ag.m_lineOverflow = true;
     ag.reset();
     assert(!ag.m_lineOverflow && ag.m_line.empty());
@@ -420,25 +428,37 @@ static void mediaBounds(BtStack& bt, Clock& clock)
 
 static void codecAndDlci(BtStack& bt)
 {
+    HfpAg unsolicited(bt);
+    unsolicited.onAt("at+bcs = 2");
+    assert(unsolicited.m_haveBac && unsolicited.m_codec == 2 && unsolicited.m_offeredCodec == 2);
     HfpAg ag(bt);
     ag.onAt("AT+BAC=12,20");
     assert(!ag.m_wideAvailable);
+    ag.onAt("AT+BAC=1,2,127,255,128,129,130,256"); // AirPods Pro, console 2026-12-03
+    assert(ag.m_wideAvailable && std::string(lastSend.begin(), lastSend.end()).find("ERROR") == std::string::npos);
     ag.onAt("AT+BAC=1,02");
     assert(ag.m_wideAvailable && ag.m_codec == 0);
     ag.m_offeredCodec = 1;
-    ag.onAt("AT+BCS=2");
-    assert(ag.m_codec == 0);
+    ag.onAt("at+bCs = 2 "); // late wideband response after a fallback offer
+    assert(ag.m_codec == 2 && ag.m_offeredCodec == 2);
+    ag.onAt("AT+BCS= 2 "); // harmless duplicate
+    assert(ag.m_codec == 2);
     ag.onAt("AT+BCS=1junk");
-    assert(ag.m_codec == 0);
+    assert(ag.m_codec == 2);
     ag.onAt("AT+BCS=1");
     assert(ag.m_codec == 1);
-    const auto agreed_codecs = ag.m_codecs;
-    const auto agreed_offer = ag.m_offeredCodec;
-    for (const char* invalid : {"", "1,", "1,junk", "0", "1,,2"}) {
-        ag.onAt(std::string("AT+BAC=") + invalid);
-        assert(ag.m_codec == 1 && ag.m_offeredCodec == agreed_offer);
-        assert(ag.m_codecs == agreed_codecs && ag.m_wideAvailable);
-        assert(std::string(lastSend.begin(), lastSend.end()).find("ERROR") != std::string::npos);
+    ag.onAt("AT+BAC=256, 2, 1,2");
+    assert(ag.m_codec == 1 && ag.m_offeredCodec == 1); // same supported set
+    ag.onAt("AT+BAC=1");
+    assert(ag.m_codec == 0 && ag.m_offeredCodec == 1); // changed set renegotiates
+    ag.m_codec = ag.m_offeredCodec = 0;
+    // Unusual lists are accepted (never ERROR): CVSD always, mSBC only when listed.
+    for (const char* odd : {"", "1,", "1,junk", "0", "1,,2", "1, 2", " 2 ", "99999,2"}) {
+        ag.onAt(std::string("AT+BAC=") + odd);
+        assert(std::string(lastSend.begin(), lastSend.end()).find("ERROR") == std::string::npos);
+        assert(ag.m_codec == 0 && ag.m_offeredCodec == 0);
+        const std::string list = odd;
+        assert(ag.m_wideAvailable == (list.find('2') != std::string::npos && list != "1,junk"));
     }
     ag.onAt("AT+BAC=1");
     assert(ag.m_codec == 0 && ag.m_offeredCodec == 0);
@@ -449,6 +469,18 @@ static void codecAndDlci(BtStack& bt)
     ag.onFrame(disc, sizeof disc);
     assert(ag.m_line.empty() && !ag.m_lineOverflow && !ag.m_slc && !ag.m_dlciOpen);
     assert(ag.m_codecs.empty() && !ag.m_creditFlow);
+    ag.m_dlci = 1; ag.m_dlciOpen = true;
+    const std::string command = " aT+cMeR = 3 , 0 , 0 , 1\n";
+    std::vector<std::uint8_t> frame{7, kUih, static_cast<std::uint8_t>((command.size() << 1) | 1)};
+    frame.insert(frame.end(), command.begin(), command.end()); frame.push_back(0);
+    ag.onFrame(frame.data(), static_cast<int>(frame.size()));
+    assert(ag.m_slc && ag.m_line.empty());
+    ag.onAt("at+bac = 1 , 2 , 256");
+    assert(ag.m_wideAvailable && ag.m_codecs == " 1 , 2 , 256");
+    ag.onAt("AT+BAC=1"); ag.onAt("AT+BCS=1");
+    ag.onAt("AT+BAC=");
+    assert(ag.m_haveBac && ag.m_codec == 1); // empty equivalent set keeps the agreement
+    ag.onAt("AT+XAPL=MiXeD text , \"Case\" ");
 }
 
 static void voiceSafety()
@@ -497,12 +529,41 @@ static void repeatedSdpBound(BtStack& bt)
     int transactions = 0;
     waitHook = [&] {
         ++transactions;
-        assert(transactions <= 8);
+        assert(transactions <= 128);
         assert(lastSend.size() >= 3 && lastSend[0] == 6);
-        // A progressing peer can reuse its continuation token indefinitely.
+        // A progressing peer can reuse its continuation token within the work budget.
         ag.m_sdpReply = {7, 0, lastSend[2], 0, 5, 0, 1, 0, 1, 0xaa};
     };
-    assert(ag.findHandsFreeChannel() == 0 && transactions == 8);
+    assert(ag.findHandsFreeChannel() == 0 && transactions == 128);
+    waitHook = {};
+}
+static void sdpProgress(BtStack& bt)
+{
+    HfpAg ag(bt);
+    auto payload = sdpPdu();
+    std::vector<std::uint8_t> attributes(payload.begin() + 7, payload.end() - 1);
+    int pages = 0;
+    waitHook = [&] {
+        ++pages;
+        const auto transaction = lastSend[2];
+        const std::uint8_t stale[] = {7, 0, 0, 0, 3, 0, 0, 0};
+        sdpHandler(0, stale, sizeof stale);
+        assert(ag.m_sdpReply.empty());
+        const std::uint8_t unrelated[] = {5, 0, transaction, 0, 3, 0, 0, 0};
+        sdpHandler(0, unrelated, sizeof unrelated);
+        assert(ag.m_sdpReply.empty());
+        std::vector<std::uint8_t> response{7, 0, transaction, 0, 4, 0, 0, 1, 0xaa};
+        if (pages % 2 == 0)
+        {
+            response = {7, 0, transaction, 0, 5, 0, 1, attributes[(pages / 2) - 1], 1, 0xaa};
+            if (pages == 14) { response[4] = 4; response[8] = 0; response.pop_back(); }
+        }
+        sdpHandler(0, response.data(), static_cast<int>(response.size()));
+    };
+    assert(ag.findHandsFreeChannel() == 7 && pages == 14); // more than eight, empty pages allowed
+    pages = 0;
+    waitHook = [&] { ++pages; ag.m_sdpReply = {7, 0, lastSend[2], 0, 4, 0, 0, 1, 0xaa}; };
+    assert(ag.findHandsFreeChannel() == 0 && pages == 5); // bounded no-progress budget
     waitHook = {};
 }
 static void outgoingCleanup(BtStack& bt)
@@ -540,27 +601,60 @@ static void codecFallback(BtStack& bt)
     assert(ag.m_offeredCodec == 1);
     ag.onAt("AT+BAC=1,2");
     sco = 0;
-    assert(ag.openAudio(true, [&] { ag.onAt("AT+BAC=1"); return true; }) == 0);
-    assert(sco == 0); // beforeSco polling invalidated the codec snapshot
-    // AT+BAC= during mSBC setupSco that still succeeds must drop SCO and return 0.
+    int agreements = 0;
+    // This case tests negotiation before SCO, not the preceding case's
+    // two failed wideband transport attempts. Give it its own peer behavior.
+    waitHook = [&] {
+        if (ag.m_codec == 0)
+        {
+            assert(!ag.m_codecLocked && sco == 0);
+            ++agreements;
+            assert(ag.m_offeredCodec == (agreements == 1 ? 2 : 1));
+            ag.onAt(ag.m_offeredCodec == 2 ? "AT+BCS=2" : "AT+BCS=1");
+        }
+        else
+        {
+            assert(ag.m_codecLocked && ag.m_codec == 1 && agreements == 2);
+            ++sco;
+            bt.m_scoDone = true; bt.m_scoStatus = 0;
+        }
+    };
+    assert(ag.openAudio(true, [&] {
+        assert(agreements == 1 && sco == 0 && ag.m_codec == 2);
+        ag.onAt("AT+BAC=1");
+        assert(ag.m_codec == 0 && ag.m_offeredCodec == 1);
+        return true;
+    }) == 1);
+    assert(agreements == 2 && sco == 1); // CVSD agreed before the first SCO attempt
     ag.onAt("AT+BAC=1,2");
-    bt.m_scoHandle = 0; disconnects = 0; disconnectedHandle = 0; sco = 0;
+    bt.m_scoHandle = 0; disconnects = 0; sco = 0;
     waitHook = [&] {
         if (ag.m_codec == 0) ag.onAt("AT+BCS=2");
         else { ++sco; ag.onAt("AT+BAC=1"); bt.m_scoDone = true; bt.m_scoStatus = 0; bt.m_scoHandle = 0x2a; }
     };
-    assert(ag.openAudio(true, [] { return true; }) == 0);
-    assert(sco == 1 && bt.scoHandle() == 0 && disconnects == 1 && disconnectedHandle == 0x2a);
-    // AT+BAC= during CVSD fallback setupSco that still succeeds must also drop SCO and return 0.
+    assert(ag.openAudio(true, [] { return true; }) == 2);
+    assert(sco == 1 && bt.scoHandle() == 0x2a && disconnects == 0 && ag.m_codecDirty);
+    // Equivalent BAC preserves both the live agreement and the renegotiation
+    // already deferred by the preceding real change. Do not clear that state.
+    ag.onAt("AT+BAC=1,256");
+    assert(ag.m_codec == 2 && ag.m_codecDirty && disconnects == 0);
+    ag.onAt("AT+BCS=1"); // supported but cannot change live decoder
+    assert(ag.m_codec == 2 && ag.m_offeredCodec == 2);
+    ag.closeAudio();
+    assert(bt.scoHandle() == 0 && disconnects == 1 && disconnectedHandle == 0x2a);
+    assert(!ag.m_codecDirty && ag.m_codec == 0 && ag.m_offeredCodec == 1);
     ag.onAt("AT+BAC=1,2");
-    bt.m_scoHandle = 0; disconnects = 0; disconnectedHandle = 0; sco = 0;
+    bt.m_scoHandle = 0; sco = 0;
     waitHook = [&] {
-        if (ag.m_codec == 0) ag.onAt(ag.m_offeredCodec == 2 ? "AT+BCS=2" : "AT+BCS=1");
-        else if (++sco <= 2) { bt.m_scoDone = true; bt.m_scoStatus = 1; }
-        else { ag.onAt("AT+BAC=1,2"); bt.m_scoDone = true; bt.m_scoStatus = 0; bt.m_scoHandle = 0x2b; }
+        if (!ag.m_codec) ag.onAt(ag.m_offeredCodec == 2 ? "AT+BCS=2" : "AT+BCS=1");
+        else
+        {
+            ++sco;
+            if (sco == 1) ag.onAt("AT+BAC=1");
+            bt.m_scoDone = true; bt.m_scoStatus = sco == 1 ? 1 : 0;
+        }
     };
-    assert(ag.openAudio(true, [] { return true; }) == 0);
-    assert(sco == 3 && bt.scoHandle() == 0 && disconnects == 1 && disconnectedHandle == 0x2b);
+    assert(ag.openAudio(true, [] { return true; }) == 1 && sco == 2);
     // RFCOMM disconnect during setupSco that succeeds must drop SCO and return 0.
     ag.onAt("AT+BAC=1,2");
     bt.m_scoHandle = 0; disconnects = 0; disconnectedHandle = 0; sco = 0;
@@ -570,14 +664,86 @@ static void codecFallback(BtStack& bt)
     };
     assert(ag.openAudio(true, [] { return true; }) == 0);
     assert(sco == 1 && bt.scoHandle() == 0 && disconnects == 1 && disconnectedHandle == 0x2c);
-    // Legacy headset without AT+BAC= still opens CVSD.
+    // Legacy setup stays on CVSD when its first BAC arrives during setupSco.
     ag.m_ch.up = ag.m_dlciOpen = ag.m_slc = true;
     bt.m_scoHandle = 0; disconnects = 0; disconnectedHandle = 0; sco = 0;
-    waitHook = [&] { ++sco; bt.m_scoDone = true; bt.m_scoStatus = 0; bt.m_scoHandle = 0x2d; };
+    waitHook = [&] { ++sco; ag.onAt("AT+BAC=1"); bt.m_scoDone = true; bt.m_scoStatus = 0; bt.m_scoHandle = 0x2d; };
     assert(ag.openAudio(true, [] { return true; }) == 1);
     assert(sco == 1 && bt.scoHandle() == 0x2d && disconnects == 0);
     bt.m_scoHandle = 0;
     waitHook = {};
+}
+
+static void reviewedCodecRecovery(BtStack& bt)
+{
+    bt.m_connDone = true; bt.m_connStatus = 0; bt.m_disconnected = false; bt.m_scoHandle = 0;
+    {
+        // P1-4: codec negotiation begins during a failed legacy CVSD attempt.
+        HfpAg ag(bt); ag.m_ch.up = ag.m_dlciOpen = ag.m_slc = true;
+        unsigned sco = 0, agreements = 0;
+        waitHook = [&] {
+            if (!ag.m_codecLocked)
+            {
+                assert(ag.m_haveBac && ag.m_offeredCodec == 2 && ag.m_codec == 0);
+                ++agreements; ag.onAt("AT+BCS=2");
+            }
+            else
+            {
+                ++sco;
+                if (sco == 1) { assert(ag.m_codec == 0); ag.onAt("AT+BAC=1,2"); }
+                else assert(ag.m_codec == 2);
+                bt.m_scoDone = true; bt.m_scoStatus = sco == 1 ? 1 : 0;
+            }
+        };
+        assert(ag.openAudio(true, [] { return true; }) == 2 && sco == 2 && agreements == 1);
+    }
+    {
+        // P2-1: a changed BAC during failing CVSD fallback must restart its chain.
+        HfpAg ag(bt); ag.m_ch.up = ag.m_dlciOpen = ag.m_slc = true;
+        ag.onAt("AT+BAC=1,2");
+        unsigned sco = 0, agreements = 0;
+        waitHook = [&] {
+            if (!ag.m_codecLocked)
+            {
+                ++agreements;
+                ag.onAt(ag.m_offeredCodec == 2 ? "AT+BCS=2" : "AT+BCS=1");
+            }
+            else
+            {
+                ++sco;
+                if (sco == 3) { assert(ag.m_codec == 1); ag.onAt("AT+BAC=1"); }
+                bt.m_scoDone = true; bt.m_scoStatus = sco < 4 ? 1 : 0;
+            }
+        };
+        assert(ag.openAudio(true, [] { return true; }) == 1 && sco == 4 && agreements == 3);
+    }
+    for (bool answerBeforeSco : {false, true})
+    {
+        // P2-2: an unknown unsolicited BCS must not add a wait after routing changes.
+        HfpAg ag(bt); ag.m_ch.up = ag.m_dlciOpen = ag.m_slc = true;
+        ag.onAt("AT+BCS=3");
+        unsigned sco = 0;
+        waitHook = [&] {
+            assert(ag.m_codecLocked); // no codec wait in legacy mode
+            ++sco; bt.m_scoDone = true; bt.m_scoStatus = 0;
+        };
+        assert(ag.openAudio(true, [&] {
+            if (answerBeforeSco) ag.onAt("AT+BCS=1");
+            return true;
+        }) == 1 && sco == 1);
+    }
+    // P3-2: a closed SDP channel terminates the wait even while ACL stays up.
+    HfpAg ag(bt);
+    unsigned waits = 0;
+    waitHook = [&] { ++waits; ag.m_sdpOut.closed = true; };
+    assert(ag.findHandsFreeChannel() == 0 && waits == 1 && bt.linkUp());
+    waits = 0;
+    waitHook = [&] {
+        ++waits; ag.m_sdpReply = sdpPdu(); ag.m_sdpOut.closed = true;
+    };
+    assert(ag.findHandsFreeChannel() == 7 && waits == 1); // final reply wins over same-batch close
+    waitHook = {};
+    bt.m_scoHandle = 0;
 }
 
 int main()
@@ -591,8 +757,10 @@ int main()
     codecAndDlci(bt);
     voiceSafety();
     repeatedSdpBound(bt);
+    sdpProgress(bt);
     outgoingCleanup(bt);
     codecFallback(bt);
+    reviewedCodecRecovery(bt);
     bt.m_connDone = bt.m_scoDone = false;
     bt.m_handle = 0;
     mccBounds(bt);

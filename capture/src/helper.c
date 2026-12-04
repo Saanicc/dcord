@@ -22,9 +22,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -115,6 +117,44 @@ static void beat(void)
     if (progress) atomic_store(&progress->heartbeat_ms, now_ms());
 }
 
+#define LOG_LIMIT (1024u * 1024u)
+#ifndef LOG_PREV_PATH
+#define LOG_PREV_PATH CAP_DIR "/logs/capture.prev.log"
+#endif
+
+static FILE *log_open(void)
+{
+    int fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    if (fd < 0) return NULL;
+    FILE *file = fdopen(fd, "a");
+    if (!file) close(fd);
+    return file;
+}
+
+static void log_write(const char *line)
+{
+    // Independent open descriptions are required: flock on a fork-inherited fd does not serialize.
+    int lock_fd = open(LOG_PATH ".lock", O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+    if (lock_fd < 0) return;
+    if (flock(lock_fd, LOCK_EX)) { close(lock_fd); return; }
+    if (log_file) fclose(log_file);
+    log_file = log_open();
+    if (log_file) {
+        struct stat st;
+        if (!fstat(fileno(log_file), &st) && st.st_size + (off_t)strlen(line) > LOG_LIMIT) {
+            if (!rename(LOG_PATH, LOG_PREV_PATH)) {
+                fclose(log_file);
+                log_file = log_open();
+            } else {
+                fclose(log_file);
+                log_file = NULL;
+            }
+        }
+        if (log_file) { fputs(line, log_file); fflush(log_file); }
+    }
+    close(lock_fd);
+}
+
 static void log_line(const char *fmt, ...)
 {
     char line[512];
@@ -122,16 +162,12 @@ static void log_line(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
-#ifdef CAPTURE_QUIET
-    FILE *files[] = {log_file};
-#else
-    FILE *files[] = {stderr, log_file};
+    char entry[600];
+    snprintf(entry, sizeof entry, "[capture pid=%d ms=%llu] %s\n", getpid(), (unsigned long long)now_ms(), line);
+#ifndef CAPTURE_QUIET
+    fputs(entry, stderr);
 #endif
-    for (unsigned i = 0; i < sizeof files / sizeof *files; i++)
-        if (files[i]) {
-            fprintf(files[i], "[capture pid=%d ms=%llu] %s\n", getpid(), (unsigned long long)now_ms(), line);
-            fflush(files[i]);
-        }
+    log_write(entry);
 }
 
 // ---- the socket to the core ---------------------------------------------------------------
@@ -226,11 +262,11 @@ static void net_poll(struct start_req *start, int *got_start, int wait_ms)
         for (;;) {
             cap_header h;
             if (inbox_len < CAP_HEADER_BYTES) break;
-            if (cap_parse_header(inbox, &h) || h.len > sizeof inbox - CAP_HEADER_BYTES) { net_dead = 1; return; }
+            if (cap_parse_header(inbox, &h) || h.flags || h.len > sizeof inbox - CAP_HEADER_BYTES) { net_dead = 1; return; }
             if (inbox_len < CAP_HEADER_BYTES + h.len) break;
             const uint8_t *p = inbox + CAP_HEADER_BYTES;
-            if (h.type == CAP_STOP) stop_requested = 1;
-            else if (h.type == CAP_KEYFRAME) key_requested = 1;
+            if (h.type == CAP_STOP && !h.len) stop_requested = 1;
+            else if (h.type == CAP_KEYFRAME && !h.len) key_requested = 1;
             else if (h.type == CAP_START && h.len == 24 && start && !*got_start) {
                 start->selector = cap_get32(p), start->fps_flag = cap_get32(p + 4);
                 start->bitrate = cap_get32(p + 8), start->width = cap_get32(p + 12);
@@ -243,9 +279,49 @@ static void net_poll(struct start_req *start, int *got_start, int wait_ms)
     }
 }
 
+static int connect_core(int fd, const struct sockaddr *address, socklen_t len, uint64_t deadline)
+{
+    // PS5 fcntl(O_NONBLOCK) is ineffective; use FIONBIO, with a bounded connect fallback.
+    uint64_t now = now_ms();
+    if (quit || now >= deadline) { errno = quit ? ECANCELED : ETIMEDOUT; return -1; }
+    int one = 1;
+    if (ioctl(fd, FIONBIO, &one)) {
+        uint64_t wait = deadline - now < 100 ? deadline - now : 100;
+        struct timeval timeout = {.tv_sec = 0, .tv_usec = (suseconds_t)(wait * 1000)};
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout)) return -1;
+    }
+    if (quit || now_ms() >= deadline) { errno = quit ? ECANCELED : ETIMEDOUT; return -1; }
+    int rc = connect(fd, address, len);
+    if (!rc) {
+        if (quit || now_ms() >= deadline) { errno = quit ? ECANCELED : ETIMEDOUT; return -1; }
+        return 0;
+    }
+    if (errno != EINPROGRESS && errno != EALREADY && errno != EINTR) return -1;
+    while (!quit) {
+        uint64_t now = now_ms();
+        if (now >= deadline) break;
+        uint64_t left = deadline - now;
+        struct pollfd p = {.fd = fd, .events = POLLOUT};
+        rc = poll(&p, 1, left > 100 ? 100 : (int)left);
+        beat();
+        if (rc < 0 && errno != EINTR) return -1;
+        if (rc > 0) {
+            int error = 0;
+            socklen_t size = sizeof error;
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size)) return -1;
+            if (error) { errno = error; return -1; }
+            if (quit || now_ms() >= deadline) { errno = quit ? ECANCELED : ETIMEDOUT; return -1; }
+            return 0;
+        }
+    }
+    errno = quit ? ECANCELED : ETIMEDOUT;
+    return -1;
+}
+
 // "<port> <token hex>\n", written by the core before it launched us.
 static int net_connect(void)
 {
+    uint64_t deadline = now_ms() + START_WAIT_MS;
     char text[80] = {0};
     int cfd = open(CONN_FILE, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     if (cfd < 0) { log_line("no %s", CONN_FILE); return -1; }
@@ -280,7 +356,7 @@ static int net_connect(void)
     net_fd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (net_fd < 0 || connect(net_fd, (struct sockaddr *)&a, sizeof a) != 0) {
+    if (net_fd < 0 || connect_core(net_fd, (struct sockaddr *)&a, sizeof a, deadline) != 0) {
         log_line("connect to the core failed (errno %d)", errno);
         net_close();
         return -1;
@@ -362,6 +438,7 @@ static int64_t remote(struct capture *c, enum function id, const uint64_t args[6
                             inj_call_fast(&c->ctx, c->fn[id], args, 1);
     if (progress) progress->function = 0;
     beat();
+    if (c->ctx.slow_call) log_line("%s took over 1 s; waited for its return (rc 0x%llx)", symbols[id], (unsigned long long)rc);
     if (id != READ_VIDEO && (id != MODE || (!c->startup_done && !c->pausing))) log_line("%s returned 0x%llx", symbols[id], (unsigned long long)rc);
     if (rc == SL_CALL_ERROR) {
         log_line("transport failure in %s; stage=%s quarantined=%d", symbols[id],
@@ -453,7 +530,7 @@ static int wait_mode_resume(struct capture *c, uint32_t *mode)
 {
     uint32_t previous = 0, last_logged = UINT32_MAX;
     unsigned equal = 0;
-    uint64_t last_beat = 0;
+    uint64_t last_beat = 0, begin = now_ms(), next_log = begin + 5000;
     c->pausing = 1;
     log_line("HDMI output unavailable or blocked; pausing capture until a usable mode stabilizes");
     while (!quit && !net_dead && !stop_requested && !c->ctx.quarantined) {
@@ -465,6 +542,10 @@ static int wait_mode_resume(struct capture *c, uint32_t *mode)
         }
         uint32_t sample = 0;
         if (read_mode(c, &sample)) { c->pausing = 0; return -1; }
+        if (now_ms() >= next_log) { // a silent pause hid the 2026-12-04 freeze
+            log_line("paused, mode=0x%x, %u s", sample, (unsigned)((now_ms() - begin) / 1000));
+            next_log = now_ms() + 5000;
+        }
         if (sample != last_logged) {
             log_line("paused output mode sample=0x%x", sample);
             last_logged = sample;
@@ -494,6 +575,7 @@ static int wait_mode_resume(struct capture *c, uint32_t *mode)
 static void cleanup(struct capture *c)
 {
     c->cleanup = 1;
+    sl_broker_set_cancel(NULL);
     if (!c->ctx.quarantined || c->ctx.aborted_restored) {
         if (c->video_open) {
             if (c->video_start_attempted && !good(REMOTE(c, STOP, c->video))) c->failed = c->cleanup_failed = 1;
@@ -578,6 +660,8 @@ static unsigned recovery_record(struct recovery_window *w, uint64_t now)
     return recovery_recent(w, now);
 }
 
+static int rpc_cancelled(void);
+
 // One capture session: attach, open the encoder, stream until the core stops it or something
 // fails, then tear everything down. `reopens` bounds encoder retries in a stable mode at each
 // qualifying fault (RECOVERY.md); `paused` carries an active display pause across session
@@ -585,6 +669,7 @@ static unsigned recovery_record(struct recovery_window *w, uint64_t now)
 static enum session_end capture_session(const struct start_req *req,
                                         const struct recovery_window *reopens, int paused)
 {
+    sl_broker_set_cancel(rpc_cancelled);
     memset(&segment, 0, sizeof segment);
     struct capture c = {.startup_deadline = now_ms() + START_WAIT_MS};
     uint8_t *frame = NULL;
@@ -640,8 +725,18 @@ static enum session_end capture_session(const struct start_req *req,
     if (!good(REMOTE(&c, ENABLE_SCAN))) goto done;
     uint8_t video[0x2e8];
     video_params(video, mode, req);
-    if (sl_inject_write_at(&c.ctx, base, video, sizeof video) ||
-        !good(REMOTE(&c, OPEN_VIDEO, base, base + 8, 0))) { why("The console's encoder would not open."); goto done; }
+    if (sl_inject_write_at(&c.ctx, base, video, sizeof video)) {
+        log_line("OpenVideo parameters could not be written: stage=%s errno=%d",
+                 c.ctx.stage ? c.ctx.stage : "unknown", c.ctx.last_errno);
+        why("The console's encoder would not open."); goto done;
+    }
+    int64_t opened = REMOTE(&c, OPEN_VIDEO, base, base + 8, 0);
+    if (!good(opened)) {
+        log_line("OpenVideo failed: result=0x%llx mode=0x%x profile=%ux%u@%u bitrate=%u stage=%s errno=%d quarantined=%d",
+                 (unsigned long long)opened, mode, req->width, req->height, req->fps, req->bitrate,
+                 c.ctx.stage ? c.ctx.stage : "unknown", c.ctx.last_errno, c.ctx.quarantined);
+        why("The console's encoder would not open."); goto done;
+    }
     // Read failures after a successful open still need cleanup; use the returned handle only
     // after a complete eight-byte transfer.
     c.video_unknown = 1;
@@ -743,9 +838,9 @@ static enum session_end capture_session(const struct start_req *req,
             if (!good(REMOTE(&c, KEYFRAME, c.video))) goto done;
         }
         if (now_ms() - last_picture >= NO_PICTURE_MS) {
-            if (read_nothing && segment.frames && !c.ctx.quarantined) {
+            if (read_nothing && !c.ctx.quarantined) {
                 segment.api_error = 0x81950002u;
-                may_recover = recovery_allowed(reopens, now_ms());
+                may_recover = segment.frames && recovery_allowed(reopens, now_ms());
                 if (may_recover) net_state(CAP_RECOVERING, "");
                 if (!wait_stable_mode(&c, &segment.stable_mode, MODE_WAIT_MS) && mode_paused(segment.stable_mode))
                     segment.paused_display = 1;
@@ -763,8 +858,8 @@ static enum session_end capture_session(const struct start_req *req,
             if (n != SL_CALL_ERROR && (int32_t)n < 0) segment.api_error = (uint32_t)n;
             // Only the observed API error is a recovery candidate. Oversize frames, unknown
             // errors and quarantined transport never are.
-            if (segment.frames && recoverable_read_error(segment.api_error) && !c.ctx.quarantined) {
-                may_recover = recovery_allowed(reopens, now_ms());
+            if (recoverable_read_error(segment.api_error) && !c.ctx.quarantined) {
+                may_recover = segment.frames && recovery_allowed(reopens, now_ms());
                 if (may_recover) net_state(CAP_RECOVERING, "");
                 if (!wait_stable_mode(&c, &segment.stable_mode, MODE_WAIT_MS) && mode_paused(segment.stable_mode))
                     segment.paused_display = 1;
@@ -834,6 +929,12 @@ done:
         segment.stable_mode && segment.frames)
         return mode_paused(segment.stable_mode) ? SESS_PAUSED : SESS_RECOVERABLE;
     return SESS_FAILED;
+}
+
+static int rpc_cancelled(void)
+{
+    net_poll(NULL, &(int){1}, 0);
+    return quit || net_dead || stop_requested;
 }
 
 // The worker: connect, wait for the core's start, run the session, recover at most once.
@@ -991,8 +1092,8 @@ int main(void)
     if (mkdir(CAP_DIR "/logs", 0700) && errno != EEXIST) return 1;
     int lock_fd = open(LOCK_PATH, O_CREAT | O_RDWR, 0600);
     if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB)) return 1; // one helper at a time
-    (void)rename(LOG_PATH, CAP_DIR "/logs/capture.prev.log"); // the previous session
-    log_file = fopen(LOG_PATH, "w");
+    (void)rename(LOG_PATH, LOG_PREV_PATH); // the previous session
+    log_file = log_open();
     progress = mmap(NULL, sizeof *progress, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (progress == MAP_FAILED) return 1;
     memset(progress, 0, sizeof *progress);

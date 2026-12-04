@@ -16,7 +16,7 @@ namespace
 {
 // Inquiry: GIAC LAP 0x9E8B33, ~10.24 s, unlimited responses
 const std::uint8_t kInquiryParams[5] = {0x33, 0x8b, 0x9e, 0x18, 0x00};
-constexpr std::size_t kMaxFound = 16;
+constexpr std::size_t kMaxFound = 64;
 } // namespace
 
 void BtStack::onInquiryRecord(const std::uint8_t* rec, std::int32_t rssi, const std::uint8_t* eir, int eirLength)
@@ -24,20 +24,7 @@ void BtStack::onInquiryRecord(const std::uint8_t* rec, std::int32_t rssi, const 
     const std::uint8_t* cod = rec + 8;
     const BdAddr address = addressFrom(rec);
 
-    // class of device: only care about Audio/Video major class
-    if ((cod[1] & 0x1f) != 4)
-    {
-        if (m_skippedLogged < 40)
-        {
-            m_skippedLogged++;
-            const unsigned cls = getLe24(cod);
-
-            logLine("inquiry: skipped %s (%s, class %06x), not audio/video", addressText(address).c_str(),
-                    deviceClassName(cls), cls);
-        }
-        return;
-    }
-
+    // Class is a discovery hint, never an admission rule.
     const std::string name = eirName(eir, eirLength);
 
     BtDevice* dev = nullptr;
@@ -79,7 +66,7 @@ void BtStack::onInquiryRecord(const std::uint8_t* rec, std::int32_t rssi, const 
 
     if (nameChanged || isNew)
     {
-        const char* tag = isJunkDevice(dev->classOfDevice, dev->name) ? " [ignored]" : "";
+        const char* tag = isJunkDevice(dev->classOfDevice, dev->name) ? " [TV/speaker hint]" : "";
 
         logLine("found %s '%s' (%s, class %06x, rssi %d)%s", addressText(dev->address).c_str(), dev->name.c_str(),
                 deviceClassName(dev->classOfDevice), dev->classOfDevice, dev->rssi, tag);

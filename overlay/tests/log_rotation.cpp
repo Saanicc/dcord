@@ -61,5 +61,24 @@ int main(){
         assert(size_of(active)==log_limit+2);
         assert(!rmdir(previous.c_str()));assert(!std::remove(active.c_str()));
     }
+    // R9-32: when reopening the active path fails (EISDIR obstacle works even as root),
+    // rotate_log keeps the old stream usable and reopens the active path once cleared.
+    {
+        const std::string active=std::string(directory)+"/retry.log";
+        const std::string previous=std::string(directory)+"/retry.prev.log";
+        FILE* file=std::fopen(active.c_str(),"a");assert(file);
+        assert(!ftruncate(fileno(file),log_limit+1));
+        assert(!std::rename(active.c_str(),previous.c_str()));
+        assert(!mkdir(active.c_str(),0700));
+        assert(rotate_log(file,active.c_str())==file);
+        assert(std::fputs("kept\n",file)>=0&&!std::fflush(file));
+        assert(!rmdir(active.c_str()));
+        // Active path is now missing after failed reopen: rotate_log must reopen it.
+        FILE* reopened=rotate_log(file,active.c_str());assert(reopened);
+        assert(std::fputs("fresh\n",reopened)>=0&&!std::fclose(reopened));
+        assert(contents(active)=="fresh\n");
+        assert(size_of(previous)==log_limit+6);
+        assert(!std::remove(previous.c_str()));assert(!std::remove(active.c_str()));
+    }
     assert(!rmdir(directory));
 }
