@@ -182,7 +182,7 @@ int main(){
         FILE* f=std::fopen(path,"wb");assert(f);std::fputs("sentinel",f);assert(std::fclose(f)==0);};
     reset();
     assert(build(b));
-    assert(used==216&&used<=224);
+    assert(used==217&&used<=224);
     for(int i=0;i<used;i++)assert(!widgets[i].visible); // nothing before the core says anything
 
     // In a call, only talkers appear: no call title, self row, header or hints.
@@ -604,12 +604,13 @@ int main(){
     assert(!std::strcmp(w(mrow[2].name)->text,"Kenji")&&!std::strcmp(w(mrow[2].time)->text,"6:18 PM")&&!std::strcmp(w(mrow[2].text)->text,"where are you"));
     for(int i=0;i<kMsgRows;i++)assert(w(mrow[i].bg)->visible&&w(mrow[i].avatar)->visible&&w(mrow[i].name)->visible&&!w(mrow[i].loc)->visible&&w(mrow[i].chip)->visible==(i==1));
     assert(ends(w(mrow[0].avatar)->path,"/av/13_cd.png")&&ends(w(mrow[1].avatar)->path,"/av/14_ef.png")&&ends(w(mrow[3].avatar)->path,"avatar_none.png"));
-    assert(!w(men_focus)->visible&&!w(empty_text)->visible);
+    assert(w(men_focus)->visible&&!w(empty_text)->visible);
     assert(w(in_field)->visible&&!std::strcmp(w(in_text)->text,"Message #raid-night")&&w(in_kb)->visible);
     assert(!std::strcmp(w(hint_text[0])->text,"Type")&&!std::strcmp(w(hint_text[2])->text,"Tabs")&&!std::strcmp(w(hint_text[1])->text,"Close"));
     assert(ends(w(hint_icon[0])->path,"glyph_triangle.png")&&ends(w(hint_icon[2])->path,"chip_l1r1.png")&&!w(hint_icon[3])->visible);
-    assert(w(dock_end)->r.y+40==kInputY+kInputH+32+28+70&&w(rule)->r.y==kInputY+kInputH+32);
+    assert(w(dock_end)->r.y+40==kInputY+30+kInputH+32+28+70&&w(rule)->r.y==kInputY+30+kInputH+32);
     // Scrolling: up shows older, down newer, never past the fetched ones.
+    padx(0x2);padx(0x2);padx(0x2); // R20-18: select within newest page first
     padx(0x2);assert(scroll==1&&!std::strcmp(w(mrow[3].name)->text,"Kenji")&&!std::strcmp(w(mrow[0].name)->text,"Theo"));
     padx(0x2);assert(scroll==2&&!std::strcmp(w(mrow[0].name)->text,"Mira")&&!std::strcmp(w(mrow[0].text)->text,"boss at 9, bring fire res"));
     padx(0x2);assert(scroll==2);
@@ -618,7 +619,7 @@ int main(){
     // A new message arriving while scrolled keeps the view where it was; at the end it follows.
     chat_feed(kHead,(std::string(kConvo)+"M\t7\t\tTheo\t6:20 PM\t0\tnew one\n").c_str());
     assert(scroll==3&&!std::strcmp(w(mrow[0].name)->text,"Mira")&&chat.n==7);
-    padx(0x8);padx(0x8);padx(0x8);assert(scroll==0&&!std::strcmp(w(mrow[3].text)->text,"new one"));
+    padx(kR2);assert(scroll==0&&!std::strcmp(w(mrow[3].text)->text,"new one"));
     padx(0x8);assert(scroll==0);
     // Only the Chat page reacts to the D-pad that way: the call page's tiles did not move.
     assert(focus==0);
@@ -718,8 +719,8 @@ int main(){
      chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t110\n",(many+men2).c_str());
      // the focus message (110, index 9) with one after it below: the last row is index 10
      assert(scroll==9&&!std::strcmp(w(mrow[3].text)->text,"message 11")&&!std::strcmp(w(mrow[2].text)->text,"message 10"));
-     padx(0x2);assert(scroll==10);
-     chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t110\n",(many+men2).c_str());assert(scroll==10);} // the same focus does not pull it back
+     padx(0x2);assert(scroll==9&&msg_sel==8);
+     chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t110\n",(many+men2).c_str());assert(scroll==9&&msg_sel==8);} // the same focus does not pull it back
     // A slow Open chat must never enable compose against the previous channel.
     step(40);padx(0x400);step(40);padx(0x400);assert(page==2);padx(0x80);padx(kTriangle);assert(pend_chan[0]&&page==1);
     chat_feed("H\tc\t556\t#other\tSomewhere\t\t0\t\n",men2.c_str()); // the core still has another chat
@@ -1045,6 +1046,26 @@ int main(){
         on_pad(kCross,0,0,b);assert(men_reader);
         on_chat("H\t-\t\t\t\t\t0\t\n",b);assert(!men_reader);
     }
+    // R20-18: highlight moves before viewport scroll; R2 restores newest and tracks live updates.
+    {
+        reset();used=0;assert(build(b));on_text("3|c|o|1||0|Call||||||",b);
+        on_gesture(oui::Gesture::Chord,b);set_page(1,b);
+        std::string body;for(int i=1;i<=8;i++)body+="M\t"+std::to_string(i)+"\t\tName\tNow\t0\tMessage\n";
+        const std::string head="H\tc\t555\t#chat\tServer\t\t0\t\n";
+        on_chat((head+body).c_str(),b);for(int i=0;i<kSlide;i++)on_tick(frame_now+1,b);
+        assert(msg_sel==7&&scroll==0&&w(men_focus)->visible&&shows("5-8 / 8  Latest"));
+        on_pad(kUp,0,0,b);assert(msg_sel==6&&scroll==0&&w(men_focus)->r.y==kChatY+2*kChatStep);
+        for(int i=0;i<3;i++)on_pad(kUp,0,0,b);
+        assert(msg_sel==3&&scroll==1&&shows("4-7 / 8  Older  R2 latest"));
+        on_chat((head+body+"M\t9\t\tName\tNow\t0\tNew\n").c_str(),b);
+        assert(msg_sel==3&&scroll==2);
+        on_pad(kR2,0,0,b);assert(msg_sel==8&&scroll==0&&shows("6-9 / 9  Latest"));
+        on_chat((head+body+"M\t9\t\tName\tNow\t0\tNew\nM\t10\t\tName\tNow\t0\tNewest\n").c_str(),b);
+        assert(msg_sel==9&&scroll==0);
+        for(int i=0;i<20;i++)on_pad(kUp,0,0,b);
+        assert(msg_sel==0&&shows("1-4 / 10  Oldest  R2 latest"));
+    }
+
     // Review P0: five real single-line labels (PUI MaxLineCount stays 1).
     // Review P1: retire reader on every exit; a chat command must not be overwritten.
     {
@@ -1079,10 +1100,11 @@ int main(){
         on_tick(reader_deadline,b);assert(reader_failed&&shows("Text unavailable  Triangle chat"));
         on_pad(kCircle,0,0,b);assert(!men_reader&&!reader_failed);
     }
+    // Review P3: mandatory reader/position allocation failure refuses the UI cleanly.
     {
         reset();used=0;assert(build(b));
         const int required[]={int(w(reader_line[0])-widgets),int(w(reader_line[4])-widgets),
-                              int(w(reader_hint)-widgets)};
+                              int(w(reader_hint)-widgets),int(w(chat_position)-widgets)};
         for(int index:required){reset();used=0;fail_widget_at=index;assert(!build(b));}
         fail_widget_at=-1;
     }

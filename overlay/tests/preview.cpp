@@ -266,7 +266,11 @@ int main(int argc,char** argv){
     {static char many[4000];many[0]=0;
      for(int i=1;i<=9;i++){char one[200];std::snprintf(one,sizeof one,"M\t%d\t1%d_ab\tPerson %d\t6:%02d PM\t%d\tmessage number %d\n",i,i,i,10+i,i==3,i);std::strcat(many,one);}
      chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t\n",many);}
-    on_pad(0x2,0,0,b);on_pad(0x2,0,0,b);snap("chat-scrolled");
+    for(int i=0;i<5;i++)on_pad(kUp,0,0,b);snap("chat-scrolled");
+    snap("r20-18-history-selected");
+    for(int i=0;i<30;i++)on_pad(kUp,0,0,b);snap("r20-18-oldest-selected");
+    on_pad(kR2,0,0,b);snap("r20-18-latest-selected");
+    on_pad(kUp,0,0,b);snap("r20-18-selection-within-page");
     chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t\n","");
     chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t3\t\n",mentions);
     on_pad(kL1,0,0,b);settle();on_pad(kL1,0,0,b);settle();snap("mentions");
