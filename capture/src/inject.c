@@ -762,6 +762,7 @@ static int stop_target(sl_inject *ctx)
 int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int save_fp)
 {
     if (sl_broker_client()) return sl_broker_request(ctx, SL_RPC_CALL, fn, NULL, 0, args, save_fp, NULL);
+    if (ctx) ctx->slow_call = 0;
     if (!ctx || ctx->quarantined || ctx->detach_signal || ctx->unclassified_signal || !fn) return SL_CALL_ERROR;
     ctx->aborted_restored = 0;
 
@@ -851,7 +852,6 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
     int kicked = 0;
     int restarts = 0;
     struct reg cur;
-    ctx->slow_call = 0;
 
     for (;;) {
         if (now_ms() >= deadline) {
