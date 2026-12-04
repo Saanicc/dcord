@@ -39,6 +39,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,6 +49,7 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include "usb_mirror_log.h"
 #if PROBE_USB_SERVICE
 #include <sys/mman.h>
 #endif
@@ -135,7 +137,8 @@ int32_t kernel_set_ucred_caps(pid_t pid, const uint8_t caps[16]) __attribute__((
 typedef int32_t (*mbus_bind_fn)(uint64_t device_id, int32_t user);
 
 static FILE *g_log, *g_usb_log;
-static int g_hid = -1, g_lock = -1, g_added, g_failed, g_cleaned;
+static int g_hid = -1, g_lock = -1, g_added, g_cleaned;
+static atomic_int g_failed;
 static int32_t g_handle = -1;
 static int g_bound;
 static uint64_t g_start;
@@ -171,6 +174,42 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
+#define USB_LOG_LIMIT (1024u * 1024u)
+static uint64_t g_usb_log_bytes;
+
+static FILE *open_usb_log(void)
+{
+    return usb_mirror_open(USB_LOG_PATH, USB_LOG_LIMIT, &g_usb_log_bytes);
+}
+
+static void mirror_usb_line(const char *line)
+{
+    if (!g_usb_log)
+        return;
+    size_t length = strlen(line);
+    if (g_usb_log_bytes + length > USB_LOG_LIMIT) {
+        FILE *file = g_usb_log;
+        g_usb_log = NULL;
+        if (fclose(file) || rename(USB_LOG_PATH, USB_LOG_PATH ".1"))
+            goto failed;
+        g_usb_log_bytes = 0;
+        g_usb_log = open_usb_log();
+        if (!g_usb_log)
+            goto failed;
+    }
+    if (fputs(line, g_usb_log) == EOF || fflush(g_usb_log)) {
+        FILE *file = g_usb_log;
+        g_usb_log = NULL;
+        (void)fclose(file);
+        goto failed;
+    }
+    g_usb_log_bytes += length;
+    return;
+failed:
+    // Optional mirror disables itself on failure; never grow an unrotated file.
+    klog_printf("[vpad-probe] USB mirror disabled after write/rotation failure errno=%d\n", errno);
+}
+
 /* Every line carries PID and monotonic elapsed time, including each ioctl. */
 static void log_line(const char *fmt, ...)
 {
@@ -190,12 +229,7 @@ static void log_line(const char *fmt, ...)
         klog_printf("[vpad-probe pid=%d t=%llums] log write failed errno=%d\n",
                     (int)getpid(), (unsigned long long)(now_ms() - g_start), error);
     }
-    if (g_usb_log && (fputs(line, g_usb_log) == EOF || fflush(g_usb_log) != 0)) {
-        int error = errno;
-        g_failed = 1;
-        klog_printf("[vpad-probe pid=%d t=%llums] USB log write failed errno=%d\n",
-                    (int)getpid(), (unsigned long long)(now_ms() - g_start), error);
-    }
+    mirror_usb_line(line);
     errno = saved;
 }
 
@@ -375,9 +409,26 @@ static void cleanup(void)
                 break;
             }
         }
-        if (g_added)
-            log_line("DELETE FAILED: virtual pad may remain; handle=0x%08x",
-                     (unsigned)g_handle);
+        if (g_added) {
+            // Recover held virtual controls before physical handback. Keep the
+            // handle/added state and locks until exit if final deletion fails.
+            uint8_t neutral[160] = {0};
+            memset(neutral + 0x10, 128, 4);
+            neutral[0x17] = 1;
+            float identity = 1.0f;
+            memcpy(neutral + 0x84, &identity, sizeof identity);
+            struct hid_request input = {.command = (uint32_t)g_handle, .data = neutral};
+            int neutralized = checked_ioctl("InsertData cleanup neutral", HID_INSERT_DATA, &input) == 0;
+            struct timespec delay = {.tv_nsec = 20000000L};
+            (void)nanosleep(&delay, NULL);
+            if (checked_ioctl("DeleteDevice after neutral recovery", HID_DEL_DEVICE, &request) == 0)
+                g_added = 0;
+            if (g_added) {
+                g_failed = 1;
+                log_line("DELETE FAILED: virtual pad unresolved before physical handback; handle=0x%08x neutralized=%d; restart console before reuse",
+                         (unsigned)g_handle, neutralized);
+            }
+        }
     }
 #if PROBE_USB_FORWARD
     usb_forward_stop();
@@ -385,14 +436,12 @@ static void cleanup(void)
     close_logged(&g_hid, "/dev/hid");
     /* Keep the inode: unlinking a flock file permits competing lock owners. */
     close_logged(&g_lock, LOCK_PATH);
-    log_line("finish failed=%d signal=%d pad_remaining=%d", g_failed, (int)g_stop, g_added);
+    log_line("finish failed=%d signal=%d pad_remaining=%d", atomic_load(&g_failed), (int)g_stop, g_added);
     if (g_usb_log) {
         FILE *file = g_usb_log;
         g_usb_log = NULL;
-        if (fclose(file) != 0) {
-            g_failed = 1;
-            log_line("close USB log failed errno=%d", errno);
-        }
+        if (fclose(file) != 0)
+            klog_printf("[vpad-probe] close optional USB log failed errno=%d\n", errno);
     }
     if (g_log) {
         FILE *file = g_log;
@@ -581,24 +630,32 @@ static int research_mode(void)
 static int delete_orphan_handle(void)
 {
     FILE *file = fopen(ORPHAN_HANDLE_PATH, "r");
-    unsigned handle;
     if (!file)
         return -1;
-    int valid = fscanf(file, "%x", &handle) == 1;
-    fclose(file);
-    if (!valid)
+    char text[64];
+    size_t n = fread(text, 1, sizeof text - 1, file);
+    int valid = !ferror(file) && !memchr(text, 0, n);
+    if (fgetc(file) != EOF || ferror(file))
+        valid = 0;
+    if (fclose(file))
+        valid = 0;
+    text[n] = 0;
+    char *start = text, *end;
+    while (isspace((unsigned char)*start))
+        ++start;
+    errno = 0;
+    unsigned long parsed = strtoul(start, &end, 16);
+    if (!isxdigit((unsigned char)*start) || end == start || errno == ERANGE || parsed > UINT32_MAX)
+        valid = 0;
+    while (isspace((unsigned char)*end))
+        ++end;
+    if (!valid || *end)
         return -1;
-    g_hid = open("/dev/hid", O_RDWR);
-    log_line("delete-handle: fresh /dev/hid fd=%d handle=0x%08x errno=%d",
-             g_hid, handle, g_hid < 0 ? errno : 0);
-    if (g_hid < 0)
-        return -1;
-    struct hid_delete request = {.command = 5, .handle = handle};
-    int rc = checked_ioctl("DeleteDevice saved orphan handle", HID_DEL_DEVICE, &request);
-    log_line("delete-handle: handle=0x%08x result=%d", handle, rc);
-    if (!rc)
-        (void)unlink(ORPHAN_HANDLE_PATH);
-    return rc;
+    unsigned handle = (unsigned)parsed;
+    // The ABI exposes no query proving that this handle still names our pad.
+    // Numeric handles can be reused across runs. Never delete an unverified one.
+    log_line("delete-handle refused: saved handle=0x%08x has no verifiable current ownership; restart console to clear orphan", handle);
+    return -1;
 }
 
 static int save_orphan_handle(void)
@@ -685,7 +742,7 @@ int main(void)
         goto done;
     }
     errno = 0;
-    g_usb_log = fopen(USB_LOG_PATH, "a");
+    g_usb_log = open_usb_log();
     log_line("open optional USB append log %s present=%d errno=%d",
              USB_LOG_PATH, g_usb_log != NULL, errno);
     log_line("start: direct /dev/hid; watchdog=%ums; service=%d; no Remote Play; USB takeover=%d",
