@@ -26,10 +26,11 @@
 // - the tabs (mockups d-chat, e-mentions): Call, Chat and Mentions on the panel's top; L1/R1 switch
 //   them (not in the settings). Chat is ONE chat the core picks (the call's text chat, the channel
 //   last opened in the app, or a mention's); Triangle types in it, D-pad up/down scrolls. Mentions
-//   lists the recent ones (up/down, Cross opens that chat). Both come from chat.bin:
+//   lists recent ones (up/down, Cross reads, Triangle opens its chat). Both come from chat.bin:
 //   H<TAB>kind<TAB>channel<TAB>title<TAB>sub<TAB>icon<TAB>unseen<TAB>focus<TAB>rev  (one per feed)
 //   M<TAB>id<TAB>avatar<TAB>name<TAB>time<TAB>mine<TAB>text                       (the chat, oldest first)
 //   N<TAB>id<TAB>channel<TAB>place<TAB>avatar<TAB>name<TAB>age<TAB>text          (mentions, newest first)
+//   B<TAB>id<TAB>text  (R20-16: requested full mention, at most 8191 UTF-8 bytes)
 //   kind c a channel, d a DM, - no chat; records end in a newline, at most 16 KB.
 // Art: app/assets/overlay (overlay/tools/overlay_art.py, sizes shared with this file).
 // Avatars: round PNGs the core keeps in the overlay's av/ folder.
@@ -163,6 +164,7 @@ struct Men { char id[24],chan[24],place[80],avatar[64],name[40],age[8],text[140]
 struct Chat {
     char kind='-',chan[24]="",title[72]="",sub[72]="",icon[64]="",focus[24]="";
     char send_error[96]="";
+    char reader_id[24]="",reader_text[8192]=""; // R20-16: one requested full mention
     int unseen=0;
     Msg msgs[kMsgMax]; int n=0;
     Men men[kMenMax]; int nmen=0;
@@ -216,6 +218,11 @@ int page=0;       // the tab: 0 Call, 1 Chat, 2 Mentions
 constexpr int kPages=3,kMsgRows=4;
 int scroll=0;     // Chat: how many messages newer than the last row shown
 int men_sel=0,men_top=0; char men_id[24]=""; // Mentions: the selected one (kept by id) and the first row shown
+// R20-16: reader state is separate from list selection.
+bool men_reader=false,reader_failed=false;
+std::uint64_t reader_deadline=0,reader_retry_at=0;
+int reader_scroll=0,reader_lines=0;
+int reader_starts[1024]{};
 char last_focus[24]="";
 char pend_chan[24]="",pend_title[80]="",pend_sub[80]=""; // Open chat asked for: the Chat tab waits for it
 
@@ -237,6 +244,7 @@ void* head_icon=nullptr; void* head_title=nullptr; void* head_sub=nullptr;
 struct MsgRow { void *bg,*avatar,*name,*time,*text,*chip,*loc; } mrow[kMsgRows]={};
 void* men_focus=nullptr; void* in_field=nullptr; void* in_text=nullptr; void* in_kb=nullptr;
 void* empty_text=nullptr;
+void* reader_line[5]={};void* reader_hint=nullptr; // R20-16
 int rows_layout=0; bool row_mine[kMsgRows]={}; int strip_page=-1,title_mode=1;
 // A tab switch: the page's content is set at once but shown a frame later (PUI trims and lays
 // text out lazily: a fast switch drew the new text in the old layout, past the panel), and the
@@ -466,23 +474,40 @@ bool parse(const char* line,State& s){
     return true;
 }
 
+bool decimal_id(const char* id){
+    if(!*id)return false;
+    for(;*id;++id)if(*id<'0'||*id>'9')return false;
+    return true;
+}
+
+// Extension fields must fit completely; never turn a truncated ID into another target.
+bool wire_field(const char*& p,char* out,std::size_t cap,bool last=false){
+    const char* end=std::strchr(p,'\t');
+    if(last&&end)return false;
+    const std::size_t n=end?std::size_t(end-p):std::strlen(p);
+    if(n>=cap||(!last&&!end))return false;
+    std::memcpy(out,p,n);out[n]=0;p+=n+(end?1:0);return true;
+}
+
 // Reads a chat feed into c; false (c untouched) when it is not one. Too-long fields are cut,
 // records past the limits and unknown ones are skipped.
 bool parse_chat(const char* feed,Chat& c){
     if(!feed||std::strncmp(feed,"H\t",2))return false;
-    static Chat next; // 10 KB: off the stack
+    static Chat next; // bounded feed state, off callback stack
+    next.reader_id[0]=next.reader_text[0]=0;
     next.n=next.nmen=0;next.kind='-';next.chan[0]=next.title[0]=next.sub[0]=next.icon[0]=next.focus[0]=0;next.unseen=0;next.send_error[0]=0;
     bool header=false;
     const char* p=feed;
     while(*p){
         const char* nl=std::strchr(p,'\n');
         std::size_t len=nl?std::size_t(nl-p):std::strlen(p);
-        char one[700];
+        static char one[8448]; // R20-16: bounded full-text record, off callback stack
         const std::size_t copy=len<sizeof one-1?len:sizeof one-1;
         std::memcpy(one,p,copy);
         one[copy]=0;
         p+=nl?len+1:len;
         if(len<2||one[1]!='\t')continue;
+        if(one[0]=='B'&&len>=sizeof one)continue;
         const char* q=one+2;
         char f[32];
         if(one[0]=='H'&&!header){
@@ -496,6 +521,13 @@ bool parse_chat(const char* feed,Chat& c){
             field(&q,next.focus,sizeof next.focus,'\t');
             field(&q,f,sizeof f,'\t'); // revision (older headers may omit it)
             field(&q,next.send_error,sizeof next.send_error,'\t');
+        }else if(one[0]=='B'&&!next.reader_id[0]){
+            char id[24];
+            if(wire_field(q,id,sizeof id)&&decimal_id(id)&&std::strlen(q)<sizeof next.reader_text&&
+               !std::strchr(q,'\t')){
+                std::snprintf(next.reader_id,sizeof next.reader_id,"%s",id);
+                std::memcpy(next.reader_text,q,std::strlen(q)+1);
+            }
         }else if(one[0]=='M'&&next.n<kMsgMax){
             Msg& m=next.msgs[next.n++];
             field(&q,m.id,sizeof m.id,'\t');field(&q,m.avatar,sizeof m.avatar,'\t');
@@ -1035,6 +1067,72 @@ bool chat_ready(){return chat.kind!='-'&&!loading();}
 int max_scroll(){return chat.n>kMsgRows?chat.n-kMsgRows:0;}
 int men_shown(){return chat.nmen<kMsgRows?chat.nmen:kMsgRows;}
 
+// Retire the core's optional full-text record on every reader exit. A successful
+// chat command supersedes read 0 in the single-slot mailbox and retires it in core.
+void close_reader(Builder& b,bool superseded=false){
+    if(!men_reader)return;
+    men_reader=reader_failed=false;reader_scroll=0;reader_deadline=reader_retry_at=0;rows_layout=0;
+    if(!superseded)b.send("read 0");
+}
+// R20-16: use proportional advances rather than a fixed width per ASCII character.
+// Nominal regular sans metrics in 1/1024 em, matching the PC preview font. Keep
+// non-ASCII characters at one em; wrapping never needs delayed PUI measurement.
+constexpr float kReaderSize=22,kReaderWidth=kRowW-48;
+float reader_glyph_width(unsigned char c){
+    static constexpr unsigned short advances[]={
+        326,410,471,858,652,973,798,282,400,400,512,858,326,370,326,345,
+        652,652,652,652,652,652,652,652,652,652,345,345,858,858,858,544,
+        1024,700,702,715,788,647,589,794,770,302,302,672,570,884,766,806,
+        618,806,712,650,626,750,700,1012,702,626,702,400,345,400,858,512,
+        512,628,650,563,650,630,360,650,649,284,284,593,284,998,649,626,
+        650,650,421,534,402,649,606,838,606,606,538,652,345,652,858
+    };
+    return c>=32&&c<=126?kReaderSize*advances[c-32]/1024.f:kReaderSize;
+}
+
+// Wrap complete UTF-8 characters to the same inner width as collapsed row text.
+void wrap_reader(const char* text){
+    reader_lines=0;int start=0;
+    while(text[start]&&reader_lines<1023){
+        reader_starts[reader_lines++]=start;
+        int at=start,space=-1;float width=0;
+        while(text[at]){
+            unsigned char c=static_cast<unsigned char>(text[at]);
+            int bytes=c<0x80?1:c<0xe0?2:c<0xf0?3:4;
+            int end=at+1;while(end<at+bytes&&text[end]&&(static_cast<unsigned char>(text[end])&0xc0)==0x80)++end;
+            const float glyph=reader_glyph_width(c);
+            if(width+glyph>kReaderWidth&&at>start)break;
+            if(c==' ')space=at;
+            width+=glyph;at=end;
+        }
+        start=text[at]&&space>start?space+1:at;
+    }
+    reader_starts[reader_lines]=start;
+    const int limit=reader_lines>5?reader_lines-5:0;
+    if(reader_scroll>limit)reader_scroll=limit;
+    if(reader_scroll<0)reader_scroll=0;
+}
+void render_reader(Builder& b,float y,const Men& m){
+    const bool ready=!std::strcmp(chat.reader_id,m.id);
+    const char* text=ready?chat.reader_text:m.text;
+    wrap_reader(text);
+    for(int i=0;i<5;i++){
+        char body[512]="";const int line=reader_scroll+i;
+        if(line<reader_lines){
+            int end=reader_starts[line+1];while(end>reader_starts[line]&&text[end-1]==' ')--end;
+            const int n=end-reader_starts[line];
+            if(n<int(sizeof body)){std::memcpy(body,text+reader_starts[line],n);body[n]=0;}
+        }
+        b.set_text(reader_line[i],body);
+        b.set_rect(reader_line[i],{kRowX+24,y+122+i*30,kReaderWidth,30});
+    }
+    char hint[96];
+    if(ready)std::snprintf(hint,sizeof hint,"%d-%d / %d  D-pad scroll  Triangle chat",reader_lines?reader_scroll+1:0,
+        reader_scroll+5<reader_lines?reader_scroll+5:reader_lines,reader_lines);
+    else std::snprintf(hint,sizeof hint,"%s  Triangle chat",reader_failed?"Text unavailable":"Loading text");
+    b.set_text(reader_hint,hint);b.set_rect(reader_hint,{kRowX+24,y+282,kRowW-48,30});
+}
+
 void set_key_avatar(Builder& b,void* w,const char* key){
     char p[160];
     if(key[0])path(p,sizeof p,kAvatars,key);
@@ -1142,28 +1240,41 @@ float render_pages(Builder& b){
         if(men_sel>=chat.nmen)men_sel=chat.nmen-1;
         if(men_sel<0)men_sel=0;
         shown_rows=men_shown();
+        if(men_reader&&shown_rows>3)shown_rows=3;
         const int max_top=chat.nmen-shown_rows;
         if(men_top>max_top)men_top=max_top;
         if(men_top<0)men_top=0;
         if(men_sel<men_top)men_top=men_sel;
-        if(men_sel>=men_top+kMsgRows)men_top=men_sel-kMsgRows+1;
+        if(men_sel>=men_top+shown_rows)men_top=men_sel-shown_rows+1;
+        float y=kMenY;
         for(int i=0;i<shown_rows;i++){
             const Men& m=chat.men[men_top+i];MsgRow& r=mrow[i];
+            const bool reading=men_reader&&men_top+i==men_sel;
+            const float height=reading?326:kMenH;
+            b.set_rect(r.bg,{kRowX,y,kRowW,height});
+            b.set_rect(r.loc,{kRowX+24,y+14,kRowW-154,30});
+            b.set_rect(r.time,{kRowX+kRowW-110,y+14,90,30});
+            b.set_rect(r.avatar,{kRowX+24,y+58,56,56});
+            b.set_rect(r.name,{kRowX+96,y+58,250,56});
+            b.set_rect(r.text,{kRowX+24,y+122,kRowW-48,38});
+            if(men_top+i==men_sel)b.set_rect(men_focus,{kRowX,y,kRowW,height});
+            if(reading)render_reader(b,y,m);
+            y+=height+10;
             art(b,r.bg,"men_row");
             set_key_avatar(b,r.avatar,m.avatar);
             b.set_text(r.loc,m.place);b.set_text(r.time,m.age);b.set_text(r.name,m.name);b.set_text(r.text,m.text);
         }
-        const int at=men_sel-men_top;
-        b.set_rect(men_focus,{kRowX,kMenY+kMenStep*at,kRowW,kMenH});
-        end=kMenY+kMenStep*(shown_rows-1)+kMenH;
+        end=y-10;
     }
     for(int i=0;i<kMsgRows;i++){
         MsgRow& r=mrow[i];
         const bool on=i<shown_rows&&(rows_chat||rows_men);
-        show(b,r.bg,on);show(b,r.avatar,on);show(b,r.name,on);show(b,r.time,on);show(b,r.text,on);
+        show(b,r.bg,on);show(b,r.avatar,on);show(b,r.name,on);show(b,r.time,on);show(b,r.text,on&&!(rows_men&&men_reader&&men_top+i==men_sel));
         show(b,r.chip,on&&rows_chat&&row_mine[i]);show(b,r.loc,on&&rows_men);
     }
     show(b,men_focus,rows_men);
+    for(void* line:reader_line)show(b,line,rows_men&&men_reader&&!reveal);
+    show(b,reader_hint,rows_men&&men_reader&&!reveal);
     // The empty states.
     const char* none=wait?"Loading\xe2\x80\xa6":(chat_on&&chat.kind!='-'&&!chat.n)?"No messages yet":(men_on&&!chat.nmen)?"No mentions":nullptr;
     show(b,empty_text,none!=nullptr);
@@ -1418,9 +1529,9 @@ void render(Builder& b){
 
     // Hints: Cross, Circle and Options (Chat and Mentions: the action, L1/R1, Close); their words follow the page.
     const bool lists=!settings&&page>0;
-    b.set_text(hint_text[0],settings?"Select":page==2?"Open":page==1?"Type":"Select");
-    art(b,hint_icon[0],!settings&&page==1?"glyph_triangle":"glyph_cross");
-    b.set_text(hint_text[1],settings&&!expanded?"Back":"Close");
+    b.set_text(hint_text[0],settings?"Select":page==2?(men_reader?"Chat":"Read"):page==1?"Type":"Select");
+    art(b,hint_icon[0],!settings&&(page==1||(page==2&&men_reader))?"glyph_triangle":"glyph_cross");
+    b.set_text(hint_text[1],(settings&&!expanded)||(!settings&&men_reader)?"Back":"Close");
     const bool help_hint=settings&&!settings_help&&!expanded&&!recording&&selected_help();
     b.set_text(hint_text[2],help_hint?"Help":lists?"Tabs":"Settings");
     art(b,hint_icon[2],help_hint?"glyph_triangle":lists?"chip_l1r1":"chip_options");
@@ -1438,6 +1549,8 @@ void render(Builder& b){
 
 void reset(){
     st=State{};chat.n=chat.nmen=chat.unseen=0;chat.kind='-';chat.chan[0]=chat.title[0]=chat.sub[0]=chat.icon[0]=chat.focus[0]=0;chat.send_error[0]=0;
+    men_reader=reader_failed=false;reader_deadline=reader_retry_at=0;reader_scroll=reader_lines=0;reader_hint=nullptr;for(void*& line:reader_line)line=nullptr;
+    chat.reader_id[0]=chat.reader_text[0]=0;
     page=scroll=men_sel=men_top=0;men_id[0]=last_focus[0]=pend_chan[0]=0;reveal=0;pill_x=-1;slide_t=99;
     tabs_bg=tab_on=tab_badge=tab_count=head_icon=head_title=head_sub=men_focus=in_field=in_text=in_kb=empty_text=nullptr;
     for(void*& w:page_word)w=nullptr;
@@ -1585,6 +1698,7 @@ bool build(Builder& b){
         r.chip=image(b,at,"chip_you");
         r.loc=label(b,at,19,0,kDim);}
     men_focus=image(b,at,"men_focus");
+    for(void*& line:reader_line)line=label(b,at,kReaderSize,0,kText);reader_hint=label(b,at,18,0,kDim);
     in_field=image(b,at,"chat_field");
     in_text=label(b,at,24,0,kDim);
     in_kb=image(b,at,"kb_glyph");
@@ -1605,7 +1719,8 @@ bool build(Builder& b){
     for(void* w:row_name)if(!w)return false;
     for(void* w:tile_label)if(!w)return false;
     for(void* w:talk_name)if(!w)return false;
-    if(!kb_input||!head_title||!in_text||!empty_text||!tab_count)return false;
+    if(!kb_input||!head_title||!in_text||!empty_text||!tab_count||!reader_hint)return false;
+    for(void* line:reader_line)if(!line)return false;
     for(const MsgRow& r:mrow)if(!r.name||!r.time||!r.text||!r.loc)return false;
     for(void* w:page_word)if(!w)return false;
     for(void* w:combo_note)if(!w)return false;
@@ -1810,6 +1925,7 @@ void on_gesture(Gesture gesture,Builder& b){
         if(!open&&st.state=='x')return; // the core is gone: nothing to show or do
         open=!open;
     }
+    close_reader(b);
     focus=0;stick=0;settings=false;settings_help=false;expanded=false;kb=false;page=0; // the draft stays
     b.set_capture(open);
     render(b);
@@ -1818,6 +1934,7 @@ void on_gesture(Gesture gesture,Builder& b){
 // Switches the tab. Mentions seen: the badge goes and the core is told.
 void set_page(int to,Builder& b){
     if(to!=page){reveal=2;pill_from=pill_x<0?pill_target():pill_x;slide_t=0;}
+    close_reader(b);
     page=to;
     mark_mentions_seen(b);
     render(b);
@@ -1846,17 +1963,28 @@ void chat_pad(std::uint32_t down,Builder& b){
     if((down&kSquare)&&(chat.focus[0]||pend_chan[0])&&b.send("chat back")){chat.focus[0]=pend_chan[0]=0;render(b);} // back to the call's chat (or the app's)
 }
 
-// Mentions: up/down select; Cross opens that chat (the core fetches it; the Chat tab waits for it).
+// Mentions: D-pad selects; Cross expands reader; Circle collapses; Triangle opens its chat.
 void men_pad(std::uint32_t down,Builder& b){
     const int move=((down&kDown)?1:0)-((down&kUp)?1:0);
-    if(move&&chat.nmen){
+    if(men_reader){
+        if(down&kCircle){close_reader(b);render(b);return;}
+        if(move){reader_scroll+=move;render(b);return;}
+    }
+    if(move&&chat.nmen&&!men_reader){
         const int to=men_sel+move<0?0:men_sel+move>=chat.nmen?chat.nmen-1:men_sel+move;
         if(to!=men_sel){men_sel=to;std::snprintf(men_id,sizeof men_id,"%s",chat.men[to].id);render(b);}}
-    if((down&kCross)&&chat.nmen&&men_sel<chat.nmen){
+    if((down&kCross)&&!men_reader&&men_sel>=0&&men_sel<chat.nmen){
+        const Men& m=chat.men[men_sel];char command[48];
+        std::snprintf(command,sizeof command,"read %s",m.id);
+        if(b.send(command)){men_reader=true;reader_failed=false;reader_deadline=frame_now+180;reader_retry_at=frame_now+60;reader_scroll=0;std::snprintf(men_id,sizeof men_id,"%s",m.id);render(b);}
+        return;
+    }
+    if((down&kTriangle)&&men_reader&&men_sel>=0&&men_sel<chat.nmen){
         const Men& m=chat.men[men_sel];
         char command[64];
         if(std::snprintf(command,sizeof command,"chat %s %s",m.chan,m.id)>=48)return; // cmd.bin holds 47
         if(!b.send(command))return;
+        close_reader(b,true);
         std::snprintf(pend_chan,sizeof pend_chan,"%s",m.chan);
         char server[80],chan[80];split_place(m.place,server,sizeof server,chan,sizeof chan);
         std::snprintf(pend_title,sizeof pend_title,"%s",chan[0]?chan:m.name);
@@ -1869,8 +1997,9 @@ void on_pad(std::uint32_t down,float lx,float ly,Builder& b){
     if(!open||recording||record_release||combo_save)return;
     const bool repeated=down&kPadRepeat;down&=~kPadRepeat; // the engine's repeat of a held button
     if(kb){kb_pad(down,lx,ly,b);return;}
-    if(down&kOptionsButton){settings=!settings;settings_help=false;tab=row=0;expanded=false;mark_mentions_seen(b);render(b);return;}
+    if(down&kOptionsButton){close_reader(b);settings=!settings;settings_help=false;tab=row=0;expanded=false;mark_mentions_seen(b);render(b);return;}
     if(settings){settings_pad(down,b);return;}
+    if(page==2&&men_reader&&(down&kCircle)){men_pad(down,b);return;}
     if(down&kCircle){on_gesture(Gesture::Chord,b);return;}
     if(down&(kL1|kR1)){ // a held L1/R1 does not cycle the tabs: only new presses switch
         const int by=((down&kR1)?1:0)-((down&kL1)?1:0);
@@ -1887,6 +2016,7 @@ void on_pad(std::uint32_t down,float lx,float ly,Builder& b){
 
 // The core is gone (state x): close an open panel so the game gets its pad back.
 void go_inert(Builder& b){
+    close_reader(b);
     recording=record_release=false;combo_save=0;b.set_recording(false);
     if(!open)return;
     open=settings=settings_help=expanded=kb=false;
@@ -1959,8 +2089,10 @@ void on_chat(const char* feed,Builder& b){
     std::snprintf(last_focus,sizeof last_focus,"%s",chat.focus);
     if(scroll>max_scroll())scroll=max_scroll();
     if(pend_chan[0]&&!std::strcmp(chat.chan,pend_chan))pend_chan[0]=0; // it arrived
-    men_sel=0;
-    for(int i=0;i<chat.nmen;i++)if(!std::strcmp(chat.men[i].id,sel)){men_sel=i;break;}
+    men_sel=0;bool found_mention=false;
+    for(int i=0;i<chat.nmen;i++)if(!std::strcmp(chat.men[i].id,sel)){men_sel=i;found_mention=true;break;}
+    if(!found_mention&&men_reader)close_reader(b);
+    if(men_reader&&!std::strcmp(chat.reader_id,men_id))reader_failed=false;
     if(chat.nmen)std::snprintf(men_id,sizeof men_id,"%s",chat.men[men_sel].id);else{men_id[0]=0;men_top=0;}
     mark_mentions_seen(b); // read as they come in while Mentions is visible
     overlay::hook_diag::stage(overlay::hook_diag::chat_feed,5); // widget updates
@@ -1981,6 +2113,13 @@ void on_tick(std::uint64_t frame,Builder& b){
         if(result||previous!=recorder.combo)render(b);
     }
     if(record_release&&!b.held_buttons()){record_release=false;b.set_recording(false);render(b);}
+    if(men_reader&&std::strcmp(chat.reader_id,men_id)&&!settings){
+        if(!reader_failed&&frame_now>=reader_deadline){reader_failed=true;render(b);}
+        else if(!reader_failed&&frame_now>=reader_retry_at&&!combo_save&&!audio_pick.active){
+            char command[48];std::snprintf(command,sizeof command,"read %s",men_id);
+            b.send(command);reader_retry_at=frame_now+60;
+        }
+    }
     if(combo_save){
         if(frame_now>=combo_deadline){combo_save=0;combo_status="Save failed. Set buttons again.";render(b);}
         else if(frame_now>=combo_next){

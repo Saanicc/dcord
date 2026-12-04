@@ -767,6 +767,14 @@ static void plain_text(const char *in, cJSON *guild, char *out, size_t cap)
         } else
             out[n++] = *in++;
     }
+    // R20-16: truncation at the bounded reader limit must keep complete UTF-8.
+    if (n) {
+        size_t start = n - 1;
+        while (start && ((unsigned char)out[start] & 0xc0) == 0x80) start--;
+        const unsigned char c = (unsigned char)out[start];
+        const size_t bytes = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+        if (n - start < bytes) n = start;
+    }
     out[n] = 0;
 }
 

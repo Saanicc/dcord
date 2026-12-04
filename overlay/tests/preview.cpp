@@ -274,8 +274,27 @@ int main(int argc,char** argv){
     on_pad(0x8,0,0,b);on_pad(0x8,0,0,b);on_pad(0x8,0,0,b);snap("mentions-scrolled");
     chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t\n","");snap("mentions-empty");
     chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t\n",mentions);
-    on_pad(kCross,0,0,b);settle();snap("chat-loading");
-    chat_feed("H\tc\t556\t#gta-online\tRockstar Games\t\t0\t2\t1\n",convo);snap("chat-other"); // from a mention: Square goes back
+    // R20-16: full mention reader states, including wrapping and final scroll position.
+    static char reader_feed[10000];
+    std::snprintf(reader_feed,sizeof reader_feed,"H\tc\t555\t#raid-night\tNight Shift\t\t0\t\n%sB\t901\t",mentions);
+    for(int i=0;i<30;i++)std::strcat(reader_feed,"Bring fire resistance for the second phase. Wait for everyone near the gate before starting. ");
+    on_chat(reader_feed,b);men_sel=men_top=0;
+    on_pad(kCross,0,0,b);settle();snap("r20-16-reader-start");
+    on_pad(kDown,0,0,b);on_pad(kDown,0,0,b);snap("r20-16-reader-scrolled");
+    for(int i=0;i<200;i++)on_pad(kDown,0,0,b);snap("r20-16-reader-end");
+    on_pad(kCircle,0,0,b);snap("r20-16-reader-collapsed");
+    std::snprintf(reader_feed,sizeof reader_feed,"H\tc\t555\t#raid-night\tNight Shift\t\t0\t\n%sB\t901\tMeet by the gate.\n",mentions);
+    on_chat(reader_feed,b);on_pad(kCross,0,0,b);snap("r20-16-reader-short");on_pad(kCircle,0,0,b);
+    chat_feed("H\tc\t999\t#previous\tNight Shift\t\t0\t\n",mentions);
+    on_pad(kCross,0,0,b);snap("r20-16-reader-loading");
+    on_pad(kTriangle,0,0,b);settle();snap("chat-loading");
+    chat_feed("H\tc\t556\t#gta-online\tRockstar Games\t\t0\t2\t1\n",convo);snap("chat-other");
+    // An optional B omitted for budget must show a clean fallback, not endless loading.
+    feed(four);chat_feed("H\tc\t700\tVoice chat\tNight Shift\t\t0\t\t1\n",mentions);
+    set_page(2,b);settle();on_pad(kCross,0,0,b);on_tick(reader_deadline,b);
+    snap("review-reader-unavailable");
+    on_pad(kL1,0,0,b);settle();snap("review-reader-tab-exit");
+    on_text("3|x|o|0||0||||||",b);snap("review-core-stopped");
     if(!dump_ok)return 1;
 #endif
     std::printf("preview: %d widgets\n",used);

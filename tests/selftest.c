@@ -221,6 +221,7 @@ static void test_chat(void)
     t = chat_tree_json();
     assert(!strstr(t, "lobby"));
     free(t);
+
 }
 
 // The "notify" the newest event got (chat.c notify_kind).
@@ -1405,6 +1406,31 @@ static void test_overlay_feed(void)
     const char *text = mline + strlen("M\t901\t11_ab\tMi ra|~,\t6:14 PM\t1\t");
     assert((int)strcspn(text, "\n") == 120);
     assert(strstr(feed, "\nN\t903\t555\tNight Shift \xc2\xb7 #raid-night\t\tKenji\t14m\tyou coming?\n"));
+    // R20-16: list remains a snippet; selected full text gets one bounded B record.
+    memset(c.men[0].text, 'x', sizeof c.men[0].text - 1);
+    c.men[0].text[sizeof c.men[0].text - 1] = 0;
+    snprintf(c.reader_id, sizeof c.reader_id, "903");
+    n = overlay_chat_feed(feed, sizeof feed, &c, 1000);
+    const char *reader = strstr(feed, "\nB\t903\t");
+    assert(reader && strcspn(reader + 7, "\n") == sizeof c.men[0].text - 1);
+    assert(n < OVERLAY_FEED_MAX && feed[n - 1] == '\n');
+    // B cannot force history eviction or turn an otherwise valid feed into an empty one.
+    n = overlay_chat_feed(feed, 1500, &c, 1000);
+    assert(n > 0 && lines_of(feed, 'M') == 1 && lines_of(feed, 'N') == 1 && !lines_of(feed, 'B'));
+    char no_reader[OVERLAY_FEED_MAX];
+    c.reader_id[0] = 0;
+    const int without = overlay_chat_feed(no_reader, sizeof no_reader, &c, 1000);
+    snprintf(c.reader_id, sizeof c.reader_id, "903");
+    n = overlay_chat_feed(feed, without + 1, &c, 1000);
+    assert(n == without && !strcmp(feed, no_reader));
+    // B IDs remain field-sanitized like the short list records.
+    snprintf(c.men[0].id, sizeof c.men[0].id, "9\t3");
+    snprintf(c.reader_id, sizeof c.reader_id, "9\t3");
+    n = overlay_chat_feed(feed, sizeof feed, &c, 1000);
+    assert(strstr(feed, "\nB\t9 3\t"));
+    snprintf(c.men[0].id, sizeof c.men[0].id, "903");
+    c.reader_id[0] = 0;
+    snprintf(c.men[0].text, sizeof c.men[0].text, "you coming?");
     // Text is cut between characters, never inside one.
     snprintf(om.text, sizeof om.text, "abc"); // then two-byte characters: the 120th byte is inside one
     for (int i = 0; i < 70; i++)
@@ -1432,6 +1458,25 @@ static void test_overlay_feed(void)
     assert(n == (int)strlen(feed) && n < 120 && lines_of(feed, 'M') == 0);
     n = overlay_chat_feed(feed, 10, &c, 1000); // not even the header
     assert(n == 0 && feed[0] == 0);
+    // Full reader must not reduce a full 20-message / 10-mention window.
+    for (int i = 0; i < OVERLAY_MSGS; i++) {
+        snprintf(c.msgs[i].id, sizeof c.msgs[i].id, "%023d", 100+i);
+        snprintf(c.msgs[i].time, sizeof c.msgs[i].time, "12:34:56 AM");
+        memset(c.msgs[i].avatar, 'a', sizeof c.msgs[i].avatar - 1);
+        memset(c.msgs[i].name, 'n', 32);
+    }
+    c.nmen = OVERLAY_MENTIONS;
+    for (int i = 0; i < OVERLAY_MENTIONS; i++) {
+        memset(&c.men[i], 0, sizeof c.men[i]);
+        snprintf(c.men[i].id, sizeof c.men[i].id, "%023d", 900+i);
+        snprintf(c.men[i].chan, sizeof c.men[i].chan, "%023d", 500+i);
+        memset(c.men[i].place, 'p', 76);memset(c.men[i].avatar, 'a', 63);
+        memset(c.men[i].name, 'n', 32);memset(c.men[i].text, 'x', sizeof c.men[i].text - 1);
+    }
+    memcpy(c.reader_id, c.men[0].id, sizeof c.reader_id);
+    n = overlay_chat_feed(feed, sizeof feed, &c, 1000);
+    assert(n > 0 && lines_of(feed, 'M') == OVERLAY_MSGS && lines_of(feed, 'N') == OVERLAY_MENTIONS);
+    assert(!lines_of(feed, 'B'));
     memset(&c, 0, sizeof c);
     n = overlay_chat_feed(feed, sizeof feed, &c, 1000); // nothing: just the header
     assert(!strcmp(feed, "H\t-\t\t\t\t\t0\t\t0\n"));
@@ -1485,6 +1530,15 @@ static void test_overlay_feed(void)
     j = cJSON_Parse("{\"id\":\"901\",\"channel_id\":\"11\",\"type\":0,\"content\":\"plain\",\"mentions\":[],"
                     "\"author\":{\"id\":\"3\",\"username\":\"cy\"},\"member\":{\"nick\":\"Cyrus\"}}");
     assert(chat_msg_read(j, &cm) && !cm.mine && !strcmp(cm.name, "Cyrus") && !strcmp(cm.text, "plain") && cm.avatar[0] == 0);
+    // R20-16: preserve full standard messages; truncate over-limit UTF-8 at a character boundary.
+    char full_message[8200];memset(full_message, 'x', 2000);full_message[2000] = 0;
+    cJSON_ReplaceItemInObject(j, "content", cJSON_CreateString(full_message));
+    assert(chat_msg_read(j, &cm) && strlen(cm.text) == 2000);
+    for (int i = 0; i < 8199; i += 3) memcpy(full_message+i, "\xe2\x82\xac", 3);
+    full_message[8199] = 0;
+    cJSON_ReplaceItemInObject(j, "content", cJSON_CreateString(full_message));
+    assert(chat_msg_read(j, &cm) && strlen(cm.text) == 8190);
+
     cJSON_Delete(j);
     j = cJSON_Parse("{\"id\":\"902\",\"channel_id\":\"11\",\"type\":0,\"content\":\"\",\"sticker_items\":[{\"id\":\"1\"}],"
                     "\"author\":{\"id\":\"3\",\"username\":\"cy\"}}");

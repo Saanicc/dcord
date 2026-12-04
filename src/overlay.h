@@ -72,7 +72,7 @@ typedef struct {
     int mine; // mentions the account
 } overlay_msg;
 typedef struct {
-    char id[24], chan[24], author[24], ahash[40], avatar[64], place[136], name[48], text[160];
+    char id[24], chan[24], author[24], ahash[40], avatar[64], place[136], name[48], text[8192];
     time_t at;
     int dm; // a DM message: one entry per DM
 } overlay_mention;
@@ -86,9 +86,10 @@ typedef struct {
     int nmsg; // oldest first
     overlay_mention men[OVERLAY_MENTIONS];
     int nmen; // newest first
+    char reader_id[24]; // R20-16: full text for this mention, in one bounded B record
 } overlay_chat;
 // The feed text, at most cap-1 (and OVERLAY_FEED_MAX) bytes: whole messages and mentions only, the oldest
-// messages go first when it is too long. Text is cut at 120 bytes, control characters become spaces.
+// messages go first when it is too long. List text is cut at 120 bytes; B reader text at 8191.
 // Returns its length.
 int overlay_chat_feed(char *out, int cap, const overlay_chat *c, time_t now);
 // "now", "2m", "1h", "3d": how long ago, for the mentions.

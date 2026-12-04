@@ -342,6 +342,13 @@ int main(void)
     chat_call_channel_locked("");
     current_chat_target_locked(&target, &around);
     assert(!strcmp(target, "501"));
+    // R20-16: reader requests reject malformed/oversized IDs and can be retired.
+    read_mention("901");assert(!strcmp(chat_state.reader_id, "901"));
+    read_mention("bad/id");read_mention("123456789012345678901234");
+    assert(!strcmp(chat_state.reader_id, "901"));
+    read_mention("0");assert(!chat_state.reader_id[0]);
+    chat_state.unseen = 2;read_mention("901");assert(!chat_state.unseen);
+    open_chat("600 601");assert(!chat_state.reader_id[0]);chat_back();
     open_chat("600 601");
 
     chat_place destination = {0};
@@ -396,6 +403,7 @@ int main(void)
     // 2. Console switches user: overlay_account_reset() clears all User A state & bumps rev/gen.
     const int rev_before = open_rev;
     overlay_account_reset();
+    assert(!chat_state.reader_id[0]);
     assert(account_gen == gen_a + 1);
     assert(open_rev == rev_before + 1);
     assert(chat_state.nmsg == 0 && chat_state.nmen == 0 && chat_state.unseen == 0);

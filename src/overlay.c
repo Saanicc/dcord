@@ -358,9 +358,9 @@ static int tab_put(char *out, int cap, int at, const char *src, int n)
 }
 
 // The feed with the messages from skip on and the first nmen mentions; -1 when it does not fit in cap.
-static int chat_build(char *out, int cap, const overlay_chat *c, int skip, int nmen, time_t now)
+static int chat_build(char *out, int cap, const overlay_chat *c, int skip, int nmen, time_t now, int with_reader)
 {
-    char one[1024];
+    char one[8448]; // R20-16: one full mention, never an unbounded record
     int at = 0, n;
 #define APPEND_LINE()                                                                                                  \
     do {                                                                                                               \
@@ -406,6 +406,18 @@ static int chat_build(char *out, int cap, const overlay_chat *c, int skip, int n
         n = tab_put(one, sizeof one, n, m->text, 120);
         APPEND_LINE();
     }
+    // R20-16: list rows remain short; only the requested reader carries full text.
+    for (int i = 0; with_reader && c->reader_id[0] && i < nmen; i++) {
+        const overlay_mention *m = c->men + i;
+        if (strcmp(m->id, c->reader_id) != 0)
+            continue;
+        n = snprintf(one, sizeof one, "B\t");
+        n = put_text(one, sizeof one, n, m->id, 23);
+        n = tab_put(one, sizeof one, n, "", 0);
+        n = put_text(one, sizeof one, n, m->text, sizeof m->text - 1);
+        APPEND_LINE();
+        break;
+    }
 #undef APPEND_LINE
     return at;
 }
@@ -416,11 +428,14 @@ int overlay_chat_feed(char *out, int cap, const overlay_chat *c, time_t now)
         cap = OVERLAY_FEED_MAX;
     const int nmsg = c->nmsg < OVERLAY_MSGS ? c->nmsg : OVERLAY_MSGS;
     const int nmen = c->nmen < OVERLAY_MENTIONS ? c->nmen : OVERLAY_MENTIONS;
-    int n = -1;
+    // Optional reader must never evict messages or mentions. Try it only with
+    // the full normal feed, then fall back to the same history without B.
+    int n = chat_build(out, cap, c, 0, nmen, now, 1);
+    if (n < 0) n = chat_build(out, cap, c, 0, nmen, now, 0);
     for (int skip = 0; n < 0 && skip <= nmsg; skip++) // the oldest messages go first
-        n = chat_build(out, cap, c, skip, nmen, now);
+        n = chat_build(out, cap, c, skip, nmen, now, 0);
     for (int m = nmen - 1; n < 0 && m >= 0; m--) // then the oldest mentions
-        n = chat_build(out, cap, c, nmsg, m, now);
+        n = chat_build(out, cap, c, nmsg, m, now, 0);
     if (n < 0) { // not even the header fits
         if (cap > 0)
             out[0] = 0;
@@ -1110,7 +1125,7 @@ static void to_msg(const chat_msg *m, overlay_msg *out)
     snprintf(out->author, sizeof out->author, "%s", m->author);
     snprintf(out->ahash, sizeof out->ahash, "%s", m->avatar);
     snprintf(out->name, sizeof out->name, "%s", m->name);
-    snprintf(out->text, sizeof out->text, "%s", m->text);
+    snprintf(out->text, sizeof out->text, "%.*s", (int)sizeof out->text - 1, m->text);
     struct tm tm;
     time_t at = m->at;
     localtime_r(&at, &tm);
@@ -1127,7 +1142,7 @@ static void to_mention(const chat_msg *m, overlay_mention *out)
     snprintf(out->author, sizeof out->author, "%s", m->author);
     snprintf(out->ahash, sizeof out->ahash, "%s", m->avatar);
     snprintf(out->name, sizeof out->name, "%s", m->name);
-    snprintf(out->text, sizeof out->text, "%s", m->text);
+    snprintf(out->text, sizeof out->text, "%.*s", (int)sizeof out->text - 1, m->text);
     out->at = m->at ? m->at : time(NULL);
     if (!chat_place_of(m->channel, &p))
         snprintf(out->place, sizeof out->place, "Mention");
@@ -1376,6 +1391,17 @@ done:
 }
 #endif
 
+// R20-16: bounded reader request; ID 0 retires the full-text record.
+static void read_mention(const char *id)
+{
+    const size_t len = strlen(id);
+    if (!len || len >= sizeof chat_state.reader_id || strspn(id, "0123456789") != len) return;
+    pthread_mutex_lock(&chat_mu);
+    snprintf(chat_state.reader_id, sizeof chat_state.reader_id, "%s", strcmp(id, "0") ? id : "");
+    if (strcmp(id, "0")) chat_state.unseen = 0;
+    pthread_mutex_unlock(&chat_mu);
+}
+
 // Open chat (cmd.bin "chat <channel> <message>"): digits only, both.
 static void open_chat(const char *what)
 {
@@ -1391,6 +1417,7 @@ static void open_chat(const char *what)
         return;
     }
     pthread_mutex_lock(&chat_mu);
+    chat_state.reader_id[0] = 0;
     memcpy(open_chan, chan, chan_len + 1);
     memcpy(open_focus, msg, msg_len + 1);
     open_rev++;
@@ -1403,7 +1430,7 @@ static void open_chat(const char *what)
 static void chat_back(void)
 {
     pthread_mutex_lock(&chat_mu);
-    open_chan[0] = open_focus[0] = 0;
+    open_chan[0] = open_focus[0] = chat_state.reader_id[0] = 0;
     open_rev++;
     fail_chan[0] = 0;
     pthread_mutex_unlock(&chat_mu);
@@ -1814,7 +1841,7 @@ static void overlay_lifecycle_step(overlay_lifecycle *lc, uint64_t now, uint64_t
 // and writes chat.bin when it did.
 static void chat_tick(void)
 {
-    static overlay_chat snap; // 11 KB: off the stack
+    static overlay_chat snap; // bounded full-mention cache stays off the stack
     static char feed[OVERLAY_FEED_MAX], last[OVERLAY_FEED_MAX];
     static chat_person extra[EXTRA_PEOPLE];
     const time_t now = time(NULL);
@@ -1946,6 +1973,8 @@ static void run_command(const char *what)
     }
     else if (strcmp(what, "seen") == 0)
         mentions_seen(); // the Mentions tab was opened
+    else if (strncmp(what, "read ", 5) == 0)
+        read_mention(what + 5); // R20-16
     else if (strcmp(what, "chat back") == 0)
         chat_back(); // Square on the Chat tab: the call's chat (or the app's) again
     else if (strncmp(what, "chat ", 5) == 0)
