@@ -26,7 +26,7 @@ struct view {
     pid_t target_pid, thread_pid;
     intptr_t scratch;
     size_t scratch_len;
-    int attached, running, quarantined, stall_count, last_errno, last_prot, pending, dead, aborted_restored;
+    int attached, running, quarantined, stall_count, last_errno, last_prot, pending, dead, aborted_restored, slow_call;
     uint64_t last_rip;
     char stage[64];
 };
@@ -102,7 +102,8 @@ static void export_view(struct view *v, const sl_inject *c)
         .scratch = c->scratch, .scratch_len = c->scratch_len, .attached = c->attached,
         .running = c->running, .quarantined = c->quarantined, .stall_count = c->stall_count,
         .last_errno = c->last_errno, .last_prot = c->last_prot, .last_rip = c->last_rip,
-        .pending = atomic_load(&c->restore_pending), .dead = c->dead, .aborted_restored = c->aborted_restored};
+        .pending = atomic_load(&c->restore_pending), .dead = c->dead, .aborted_restored = c->aborted_restored,
+        .slow_call = c->slow_call};
     snprintf(v->stage, sizeof v->stage, "%s", c->stage ? c->stage : "idle");
 }
 static void import_view(sl_inject *c, const struct view *v)
@@ -112,6 +113,7 @@ static void import_view(sl_inject *c, const struct view *v)
     c->attached = v->attached; c->running = v->running; c->quarantined = v->quarantined;
     c->stall_count = v->stall_count; c->last_errno = v->last_errno; c->last_prot = v->last_prot;
     c->last_rip = v->last_rip; c->dead = v->dead; c->aborted_restored = v->aborted_restored;
+    c->slow_call = v->slow_call;
     atomic_store(&c->restore_pending, v->pending);
     memcpy(client->stage, v->stage, sizeof client->stage);
     client->stage[sizeof client->stage - 1] = 0; c->stage = client->stage;

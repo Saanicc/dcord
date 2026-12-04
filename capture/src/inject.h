@@ -22,6 +22,7 @@ typedef struct sl_inject {
     int      running;        /* target must be stopped before use */
     int      boundary_ready, stop_classified; /* current collected stop only; reset on resume */
     int      aborted_restored; /* aborted call restored at the borrowed LWP boundary: cleanup allowed */
+    int      slow_call;      /* last call outlived SL_CALL_TIMEOUT_MS and returned in the grace wait */
     int      last_stop_signal, detach_signal;
     pid_t    detach_tid;
     int      quarantined;    /* remote call got stuck, refuse further calls */

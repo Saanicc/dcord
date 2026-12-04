@@ -612,6 +612,11 @@ static int64_t now_ms(void)
 }
 
 #define SL_CALL_TIMEOUT_MS 1000
+// Console 2026-12-04: during game launches and 120 Hz switches, Initialize and RequestKeyFrame
+// sometimes take over 1 s. Stopping the target then lands in execute-only system code, where no
+// safe boundary can be proven, so the call was quarantined and Go Live ended. The whole process
+// runs while we wait (PT_CONTINUE), so waiting longer for the natural return holds nothing.
+#define SL_CALL_GRACE_MS 4000
 #define SL_STOP_WAIT_MS 2000
 #define SL_CALL_MAX_RESTARTS 4
 #define SL_SIGTRAP 5
@@ -846,10 +851,17 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
     int kicked = 0;
     int restarts = 0;
     struct reg cur;
+    ctx->slow_call = 0;
 
-    while (now_ms() < deadline) {
+    for (;;) {
+        if (now_ms() >= deadline) {
+            if (ctx->slow_call || !ctx->running) break;
+            ctx->slow_call = 1; // still running inside the call: wait once more for its return
+            deadline += SL_CALL_GRACE_MS;
+        }
         int sig = 0;
         int remaining = (int)(deadline - now_ms());
+        if (remaining <= 0) continue;
         if (remaining > 250) remaining = 250;
 
         int w = wait_stop_sig(ctx, remaining, &sig);

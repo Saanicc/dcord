@@ -438,6 +438,7 @@ static int64_t remote(struct capture *c, enum function id, const uint64_t args[6
                             inj_call_fast(&c->ctx, c->fn[id], args, 1);
     if (progress) progress->function = 0;
     beat();
+    if (c->ctx.slow_call) log_line("%s took over 1 s; waited for its return", symbols[id]);
     if (id != READ_VIDEO && (id != MODE || (!c->startup_done && !c->pausing))) log_line("%s returned 0x%llx", symbols[id], (unsigned long long)rc);
     if (rc == SL_CALL_ERROR) {
         log_line("transport failure in %s; stage=%s quarantined=%d", symbols[id],
@@ -529,7 +530,7 @@ static int wait_mode_resume(struct capture *c, uint32_t *mode)
 {
     uint32_t previous = 0, last_logged = UINT32_MAX;
     unsigned equal = 0;
-    uint64_t last_beat = 0;
+    uint64_t last_beat = 0, begin = now_ms(), next_log = begin + 5000;
     c->pausing = 1;
     log_line("HDMI output unavailable or blocked; pausing capture until a usable mode stabilizes");
     while (!quit && !net_dead && !stop_requested && !c->ctx.quarantined) {
@@ -541,6 +542,10 @@ static int wait_mode_resume(struct capture *c, uint32_t *mode)
         }
         uint32_t sample = 0;
         if (read_mode(c, &sample)) { c->pausing = 0; return -1; }
+        if (now_ms() >= next_log) { // a silent pause hid the 2026-12-04 freeze
+            log_line("paused, mode=0x%x, %u s", sample, (unsigned)((now_ms() - begin) / 1000));
+            next_log += 5000;
+        }
         if (sample != last_logged) {
             log_line("paused output mode sample=0x%x", sample);
             last_logged = sample;
