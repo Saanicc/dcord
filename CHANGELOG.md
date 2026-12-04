@@ -16,7 +16,7 @@ All notable changes to this project are documented here. The format follows
 - **Bluetooth headsets** through a USB Bluetooth adapter, with mic and volume control.
 - **USB headsets and DACs**, including mic-only devices and separate Input and Output.
 - **Go Live through the console's encoder**, with game sound and quality and bitrate settings.
-- Mic sensitivity, automatic mic level, headphone volume and game-audio mixing settings.
+- Mic sensitivity, headphone volume and game-audio mixing settings.
 
 ### Changed
 
