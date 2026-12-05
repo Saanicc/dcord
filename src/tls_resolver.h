@@ -100,7 +100,10 @@ static int resolve_timed(const char *host, const char *port, struct sockaddr_sto
         if (slot) break;
         if (!dns_saturation_logged) {
             dns_saturation_logged = 1;
+            pthread_mutex_unlock(&dns_lock); // never log while holding the global DNS lock
             LOG("tls: all 4 DNS resolver slots busy");
+            pthread_mutex_lock(&dns_lock);
+            continue; // a slot may have freed meanwhile: look again
         }
         if (remaining > 100) remaining = 100;
         struct timespec until;
