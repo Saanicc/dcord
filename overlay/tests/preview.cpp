@@ -195,6 +195,14 @@ int main(int argc,char** argv){
     feed(four,"12:34",kSet,'m');snap("call-four-muted");
     feed(four);
     on_pad(kOptionsButton,0,0,b);snap("settings-voice");
+    {
+        const State saved=st;
+        st.audio[0].selected=st.audio[1].selected=1;render(b);snap("settings-voice-tv");
+        tab=1;st.set[0]=2;render(b);snap("settings-golive-1080p");
+        tab=2;st.set[kOpenCombo]=kL3|kR3;st.set[kCardCorner]=st.set[kPillCorner]=3;
+        render(b);snap("settings-overlay-combo");
+        st=saved;tab=0;render(b);
+    }
     on_pad(kTriangle,0,0,b);snap("settings-help-microphone");on_pad(kCircle,0,0,b);
     row=3;on_pad(kCross,0,0,b);snap("settings-voice-input");on_pad(kCircle,0,0,b);
     row=4;on_pad(kCross,0,0,b);snap("settings-voice-output");on_pad(kCircle,0,0,b);

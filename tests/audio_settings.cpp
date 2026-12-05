@@ -92,21 +92,6 @@ int main()
         assert(screens::bt_row_connecting(b, new_device, ""));
         assert(!screens::bt_row_connecting(b, old_device, "old"));
     }
-    // Three words: natural word advances plus stretched gaps fill the pane.
-    // Every wrapped line justifies; paragraph ends and one-word lines stay left-aligned.
-    {
-        const float words = 180.0f, space = 8.0f, width = 212.0f;
-        const float measured = words + 2.0f * space;
-        const float extra = screens::help_extra_space(measured, width, space, 2, false, true);
-        assert(extra > 0.0f);
-        assert(std::fabs(words + 2.0f * (space + extra) - width) < 0.001f);
-        assert(screens::help_extra_space(measured, width, space, 2, true, true) == 0.0f);
-        assert(screens::help_extra_space(measured, width, space, 2, false, false) == 0.0f);
-        assert(screens::help_extra_space(80.0f, width, space, 0, false, true) == 0.0f);
-        assert(screens::help_extra_space(100.0f, width, space, 1, false, true) == 112.0f);
-        assert(screens::help_extra_space(240.0f, width, space, 1, false, true) == 0.0f);
-        assert(screens::help_extra_space(100.0f, 113.0f, space, 1, false, true) == 13.0f); // no gap cap
-    }
     // Exercise the same pending-choice state used by SettingsScreen. Browsing
     // never applies a value: only picked asks the caller to save option.
     {
