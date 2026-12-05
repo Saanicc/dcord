@@ -135,6 +135,13 @@ static int resolve_all(const char *host, struct in_addr *out, int cap)
 
 #include "tls_resolver.h"
 
+int tls_resolve(const char *host, const char *port, int64_t deadline_ms, tls_cancel_fn cancel, void *ctx)
+{
+    struct sockaddr_storage addrs[10];
+    socklen_t lens[10];
+    return resolve_timed(host, port, addrs, lens, deadline_ms, cancel, ctx);
+}
+
 static void tls_dns_lookup(tls_dns_job *job)
 {
     struct sockaddr_storage *addrs = job->addrs;
