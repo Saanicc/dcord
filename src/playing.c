@@ -397,12 +397,12 @@ static void *look_up(void *arg)
         if (c) {
             c->name = name;
             // A matched sink deliberately stops http_get_url (which then returns -1).
-            http_get_url("https://discord.com/api/v9/applications/detectable", catalog_allowed,
-                         32ULL * 1024 * 1024, catalog_sink, c);
+            int status = http_get_url("https://discord.com/api/v9/applications/detectable", catalog_allowed,
+                                      32ULL * 1024 * 1024, catalog_sink, c);
             if (playing_catalog_url(c, icon, sizeof icon) == 0)
                 to_asset(icon, l->token, asset, sizeof asset);
-            else
-                LOG("playing: not in Discord catalog: %s", name);
+            else // started=0: the reply was not the list (an error page, a timeout)
+                LOG("playing: not in Discord catalog: %s (%d, started=%d)", name, status, c->started);
             free(c);
         }
     }
