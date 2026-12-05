@@ -262,6 +262,11 @@ static void user_lifecycle_cases(void)
     check_user(2);
     assert(lifecycle_step == 0 && user_stops == 1); // switch already underway
     switching = 0;
+    check_user(-1);check_user(-1);
+    assert(lifecycle_step == 0 && user_stops == 1);
+    check_user(1); // a known tick resets the grace period
+    check_user(-1);check_user(-1);
+    assert(lifecycle_step == 0 && user_stops == 1);
     check_user(-1);
     assert(lifecycle_step == 1 && !switching && session_user == 1 && user_stops == 2); // console sign-out/unknown
     session_user = -1;
