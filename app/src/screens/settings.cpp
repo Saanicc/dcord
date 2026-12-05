@@ -470,57 +470,31 @@ DropdownLayout dropdown_layout(const Rect &anchor, int count, int option)
             visible, std::clamp(option - visible + 1, 0, count - visible)};
 }
 
-// Additional space per word gap: every wrapped line fills the width (book style); a
-// paragraph's last line and single-word lines keep their natural spacing.
-float help_extra_space(float measured, float width, float space, std::size_t gaps,
-                       bool paragraph_end, bool justify)
-{
-    if (!justify || paragraph_end || gaps == 0 || measured >= width || space <= 0.0f)
-        return 0.0f;
-    return (width - measured) / static_cast<float>(gaps);
-}
-
 // Wrap at word boundaries. An unusually long single word is scaled to fit,
 // never cut or ellipsized. Returns the next baseline.
 float help_paragraph(DrawList &list, const hui::ui::FontRef &font, const std::string &text,
-                     float x, float y, float size, float width, Color color, bool justify = false)
+                     float x, float y, float size, float width, Color color)
 {
     std::string line;
-    auto draw = [&](bool paragraph_end) {
+    auto draw = [&]() {
         const float measured = font.measure(line, size);
         const float actual = measured > width ? size * width / measured : size;
-        const float extra = help_extra_space(measured, width, font.measure(" ", size),
-                                             std::count(line.begin(), line.end(), ' '), paragraph_end, justify);
-        if (extra > 0.0f) {
-            std::size_t at = 0, gap = 0;
-            while (at < line.size()) {
-                const auto end = line.find(' ', at);
-                const auto word = line.substr(at, end == std::string::npos ? end : end - at);
-                // Measure the original prefix to retain natural advances between words.
-                const float offset = font.measure(std::string_view(line).substr(0, at), size) + gap * extra;
-                ui::text(list, font, word, x + offset, y, actual, color);
-                if (end == std::string::npos) break;
-                at = end + 1;
-                ++gap;
-            }
-        } else {
-            ui::text(list, font, line, x, y, actual, color);
-        }
+        ui::text(list, font, line, x, y, actual, color);
         y += size * 1.4f;
         line.clear();
     };
     for (std::size_t at = 0; at < text.size();) {
-        if (text[at] == '\n') { draw(true); ++at; continue; }
+        if (text[at] == '\n') { draw(); ++at; continue; }
         if (text[at] == ' ') { ++at; continue; }
         const auto end = text.find_first_of(" \n", at);
         const auto word = text.substr(at, end == std::string::npos ? end : end - at);
         const auto candidate = line.empty() ? word : line + " " + word;
-        if (!line.empty() && font.measure(candidate, size) > width) draw(false);
+        if (!line.empty() && font.measure(candidate, size) > width) draw();
         if (!line.empty()) line += " ";
         line += word;
         at += word.size();
     }
-    if (!line.empty()) draw(true);
+    if (!line.empty()) draw();
     return y;
 }
 
@@ -1433,7 +1407,7 @@ void SettingsScreen::draw(const discord::Snapshot &s, const hui::Settings &app, 
             y += 44.0f;
         }
         if (help && setting_help_text(row.help_id))
-            help_paragraph(list, ink_.fonts.regular, help->text, x, y, 25.0f, width, kDim, true);
+            help_paragraph(list, ink_.fonts.regular, help->text, x, y, 25.0f, width, kDim);
     }
 
     const bool on_slider = in_rows_ && row_ < static_cast<int>(rows.size()) &&
