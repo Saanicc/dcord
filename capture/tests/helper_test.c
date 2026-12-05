@@ -629,6 +629,32 @@ static int always_cancelled(void) { return 1; }
 static unsigned cancel_checks;
 static int cancel_after_publish(void) { return ++cancel_checks > 1; }
 
+static void broker_cancelled_handle(void)
+{
+    sl_broker b;assert(!sl_broker_open(&b));
+    b.context.attached = 1;
+    b.context.scratch = (intptr_t)scratch;
+    memcpy(scratch, &video_handle, sizeof video_handle); // OpenVideo succeeded in supervisor
+    pid_t child = fork();assert(child >= 0);
+    if (!child) {
+        sl_broker_worker(&b);sl_broker_set_cancel(always_cancelled);
+        struct capture c = {0};c.ctx.attached = 1;c.ctx.scratch = (intptr_t)scratch;
+        c.fn[CLOSE] = CLOSE + 1;
+        uint64_t handle = 0;
+        assert(sl_broker_request(&c.ctx, SL_RPC_READ, (intptr_t)scratch, &handle, 8, NULL, 0, NULL) == SL_CALL_ERROR);
+        assert(errno == ECANCELED);
+        assert(!take_handle(&c, (intptr_t)scratch) && c.video_open && c.video == video_handle);
+        vclose = 0;
+        cleanup(&c);
+        assert(vclose == 1 && !c.cleanup_failed && !c.video_unknown);
+        _exit(0);
+    }
+    sl_broker_parent(&b);
+    assert(!sl_broker_poll(&b, 1000));
+    int status;assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    assert(!sl_broker_recover(&b) && !sl_broker_close(&b));
+}
+
 static void broker_deadline_cases(void)
 {
     for (int phase = 0; phase < 4; phase++) {
@@ -885,6 +911,7 @@ int main(void)
     stop_result = 0;
     log_cases();
     command_cases();
+    broker_cancelled_handle();
     broker_deadline_cases();
     first_read_pause_cases();
     int cases = 0;
