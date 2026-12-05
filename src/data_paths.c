@@ -35,7 +35,7 @@ static int path_absent(void)
     return data_path_absent_error(errno);
 }
 
-// Only for existence probes of names known to report EINVAL when missing on PS5.
+// Only for existence probes of names known to report EINVAL or no errno when missing on PS5.
 static int path_lookup_absent(void)
 {
     return data_path_lookup_absent_error(errno);
@@ -577,7 +577,7 @@ static int rollback_publish(const char *legacy, const char *current, int root, i
             return rollback_error("validate legacy symlink target", legacy);
         }
         if (FS_CALL(unlink(legacy)) != 0 && !path_absent()) return rollback_error("unlink legacy symlink", legacy);
-    } else if (!path_absent()) {
+    } else if (!path_lookup_absent()) {
         return rollback_error("lstat legacy", legacy);
     }
     // Both production paths are on /data. Publish only the complete synced stage.
@@ -597,12 +597,12 @@ int data_prepare(const char *legacy, const char *current)
     struct stat before, now;
     int result = 0;
     int have_old = FS_CALL(lstat(legacy, &before)) == 0;
-    if (!have_old && !path_absent()) {
+    if (!have_old && !path_lookup_absent()) {
         rollback_error("lstat legacy", legacy);
         return DATA_FAILED;
     }
     if (FS_CALL(lstat(current, &now)) != 0) {
-        if (!path_absent()) {
+        if (!path_lookup_absent()) {
             rollback_error("lstat current", current);
             return DATA_FAILED;
         }
@@ -671,6 +671,38 @@ int data_prepare(const char *legacy, const char *current)
         result |= DATA_COPY_FAILED;
     }
     return result;
+}
+
+void data_recover(const char *legacy, const char *current)
+{
+    if (FS_CALL(mkdir(current, 0700)) != 0 && errno != EEXIST)
+        log_info_printf("data: CANNOT create %s (errno %d); continuing without rollback", current, errno);
+    struct stat st;
+    if (FS_CALL(lstat(current, &st)) != 0 || !S_ISDIR(st.st_mode)) {
+        log_info_printf("data: %s IS NOT AN ACCESSIBLE DIRECTORY; continuing without rollback", current);
+        return;
+    }
+    int target = FS_CALL(open(current, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
+    DIR *source = opendir(legacy);
+    if (target < 0 || !source) {
+        if (target >= 0) close(target);
+        if (source) closedir(source);
+        return;
+    }
+    rollback_budget budget = {ROLLBACK_MAX_BYTES, ROLLBACK_MAX_ENTRIES};
+    for (struct dirent *e; budget.entries && (e = readdir(source));) {
+        const char *name = e->d_name;
+        if (strcmp(name, "token") && strncmp(name, "token-", 6) &&
+            strcmp(name, "prefs") && strncmp(name, "prefs-", 6)) continue;
+        budget.entries--;
+        char from[1024], to[1024];
+        if (!data_path(from, sizeof from, legacy, name) || !data_path(to, sizeof to, current, name)) continue;
+        if (FS_CALL(lstat(to, &st)) == 0 || !path_lookup_absent()) continue;
+        if (FS_CALL(lstat(from, &st)) != 0 || !S_ISREG(st.st_mode)) continue;
+        (void)rollback_file(dirfd(source), target, name, 0600, from, to, current, &budget);
+    }
+    closedir(source);
+    close(target);
 }
 
 int data_token_migrate(const char *current, const char *name)

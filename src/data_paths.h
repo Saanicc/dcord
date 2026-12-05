@@ -6,6 +6,8 @@
 // snapshot of allowlisted private files; incomplete staging copies retry after a crash.
 enum { DATA_MIGRATED = 1, DATA_BOTH_EXIST = 2, DATA_COPY_FAILED = 4, DATA_FAILED = 8, DATA_COPIED = 16 };
 int data_prepare(const char *legacy, const char *current);
+// Best-effort startup after DATA_FAILED: keep current path, recover missing tokens/preferences.
+void data_recover(const char *legacy, const char *current);
 
 // True when data_prepare() succeeded and the rollback snapshot is verified complete.
 static inline int data_rollback_ready(int prepare_flags)

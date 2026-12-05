@@ -417,9 +417,9 @@ int main(void)
 #ifdef __PROSPERO__
     int migrated = data_prepare("/data/ps5-discord", DATA_DIR);
     if (migrated & DATA_FAILED) {
-        LOG("data: cannot prepare %s; leaving existing data untouched", DATA_DIR);
-        close(control);
-        return 1;
+        LOG("data: cannot prepare %s; continuing with rollback disabled", DATA_DIR);
+        data_recover("/data/ps5-discord", DATA_DIR);
+        migrated |= DATA_COPY_FAILED;
     }
     // Keep sandbox log copying disabled. The confirmed rename-related launcher
     // freeze comes from stale registered metadata; the check below requests reinstall.
