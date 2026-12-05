@@ -86,6 +86,22 @@ static void title_names(void)
     assert(playing_title_name(dir, "PPSA00004", name, sizeof name) == 0 && strlen(name) == 126);
     char small[5];
     assert(playing_title_name(dir, "PPSA00004", small, sizeof small) == 0 && strlen(small) == 3); // 4 bytes: one character
+    // Sony's concept id (store page) from param.json: a string or a number, digits only.
+    char concept[16];
+    const char *cid = "{\"conceptId\":\"10000730\",\"titleId\":\"PPSA00005\"}";
+    put(dir, "PPSA00005", "param.json", cid, strlen(cid));
+    assert(playing_concept_id(dir, "PPSA00005", concept) == 0 && strcmp(concept, "10000730") == 0);
+    const char *num = "{\"conceptId\":229}";
+    put(dir, "PPSA00006", "param.json", num, strlen(num));
+    assert(playing_concept_id(dir, "PPSA00006", concept) == 0 && strcmp(concept, "229") == 0);
+    const char *bad = "{\"conceptId\":\"../x\"}";
+    put(dir, "PPSA00007", "param.json", bad, strlen(bad));
+    assert(playing_concept_id(dir, "PPSA00007", concept) != 0 && !concept[0]);
+    assert(playing_concept_id(dir, "PPSA00003", concept) != 0); // no conceptId
+    assert(playing_concept_id(dir, "CUSA00001", concept) != 0); // PS4: param.sfo only
+    unput(dir, "PPSA00005", "param.json");
+    unput(dir, "PPSA00006", "param.json");
+    unput(dir, "PPSA00007", "param.json");
     unput(dir, "PPSA00004", "param.json");
     unput(dir, "PPSA00001", "param.json");
     unput(dir, "PPSA00002", "param.json");
@@ -258,6 +274,16 @@ int main(void)
     assert(playing_icon_url("{\"success\":false,\"metadata\":{\"icon\":\"https://cdn.example/x.png\"}}", out, sizeof out) != 0);
     assert(playing_icon_url("{\"success\":true,\"metadata\":{\"icon\":\"http://cdn.example/x.png\"}}", out, sizeof out) != 0);
     assert(playing_icon_url("not json", out, sizeof out) != 0);
+    // Store page: the first MASTER image on Sony's image host; anything else is refused.
+    const char *page = "x\"role\":\"BACKGROUND\",\"type\":\"IMAGE\",\"url\":\"https://image.api.playstation.com/b.png\""
+                       "\"role\":\"MASTER\",\"type\":\"IMAGE\",\"url\":\"https://image.api.playstation.com/vulcan/a-1.png\""
+                       "\"role\":\"MASTER\",\"type\":\"IMAGE\",\"url\":\"https://image.api.playstation.com/second.png\"";
+    assert(playing_store_icon(page, out, sizeof out) == 0 && strcmp(out, "https://image.api.playstation.com/vulcan/a-1.png") == 0);
+    assert(playing_store_icon(page, out, 20) != 0); // too long for out
+    assert(playing_store_icon("\"role\":\"MASTER\",\"type\":\"IMAGE\",\"url\":\"https://evil.example/x.png\"", out, sizeof out) != 0);
+    assert(playing_store_icon("\"role\":\"MASTER\",\"type\":\"IMAGE\",\"url\":\"https://image.api.playstation.com/a b\"", out, sizeof out) != 0);
+    assert(playing_store_icon("\"role\":\"MASTER\",\"type\":\"IMAGE\",\"url\":\"https://image.api.playstation.com/\"", out, sizeof out) != 0);
+    assert(playing_store_icon(NULL, out, sizeof out) != 0);
     assert(playing_icon_url("{\"success\":true,\"metadata\":{\"icon\":\"https://cdn.example/x.png\"}}", out, 10) != 0);
     assert(playing_asset("[{\"url\":\"https://cdn.example/x.png\",\"external_asset_path\":\"external/ab/https/cdn.example/x.png\"}]", out,
                          sizeof out) == 0 && strcmp(out, "mp:external/ab/https/cdn.example/x.png") == 0);

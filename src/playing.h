@@ -14,12 +14,18 @@ int playing_title(char title[16]);
 // Gateway thread only: it keeps the last title's name.
 void playing_now(char title[16], char *name, size_t cap);
 // The game's cover as a Discord asset ("mp:external/..."), or "" while it is looked up (a
-// thread of its own: prosperopatches.com or orbispatches.com, then Discord's proxy) or when
-// there is none. Kept for the last title asked about.
+// thread of its own: Sony's store page named by the console's param file, else
+// prosperopatches.com or orbispatches.com, then Discord's proxy) or when there is none.
+// Kept for the last 4 titles asked about.
 void playing_cover(const char *title, const char *token, char *out, size_t cap);
 // The two replies, read (for the tests): the lookup's icon URL, Discord's asset path.
 int playing_icon_url(const char *lookup_json, char *out, size_t cap);
 int playing_asset(const char *assets_json, char *out, size_t cap);
+// The game's square icon (first image with role MASTER, on Sony's image host) in a store
+// concept page. 0 when found.
+int playing_store_icon(const char *page, char *out, size_t cap);
+// Sony's concept id (the store's game page) from dir/<title>/param.json. 0 when found.
+int playing_concept_id(const char *dir, const char *title, char out[16]);
 // A title's name from the console's metadata folder: dir/<title>/param.json (PS5), else
 // param.sfo (PS4). English when there is one, else the title's own language. 0 when found.
 int playing_title_name(const char *dir, const char *title, char *name, size_t cap);

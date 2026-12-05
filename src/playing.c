@@ -141,6 +141,48 @@ void playing_now(char title[16], char *name, size_t cap)
 #endif
 }
 
+int playing_concept_id(const char *dir, const char *title, char out[16])
+{
+    char path[256];
+    size_t len;
+    snprintf(path, sizeof path, "%s/%s/param.json", dir, title);
+    char *buf = slurp(path, &len);
+    cJSON *j = buf ? cJSON_Parse(buf) : NULL;
+    cJSON *v = cJSON_GetObjectItem(j, "conceptId");
+    char id[32] = "";
+    if (cJSON_IsString(v))
+        snprintf(id, sizeof id, "%s", v->valuestring);
+    else if (cJSON_IsNumber(v) && v->valuedouble > 0 && v->valuedouble < 1e15)
+        snprintf(id, sizeof id, "%.0f", v->valuedouble);
+    size_t n = strlen(id);
+    int ok = n > 0 && n < 16 && strspn(id, "0123456789") == n;
+    memcpy(out, id, ok ? n + 1 : 1); // n < 16 when ok
+    if (!ok)
+        out[0] = 0;
+    cJSON_Delete(j);
+    free(buf);
+    return ok ? 0 : -1;
+}
+
+#define STORE_ROLE "\"role\":\"MASTER\",\"type\":\"IMAGE\",\"url\":\""
+#define STORE_IMAGES "https://image.api.playstation.com/"
+
+int playing_store_icon(const char *page, char *out, size_t cap)
+{
+    // ponytail: text search in the store page; it breaks if Sony changes the page, and the
+    // lookup then falls back to prosperopatches.
+    const char *p = page ? strstr(page, STORE_ROLE STORE_IMAGES) : NULL;
+    if (!p)
+        return -1;
+    p += strlen(STORE_ROLE);
+    size_t n = strspn(p, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:/._-");
+    if (p[n] != '"' || n <= strlen(STORE_IMAGES) || n >= cap)
+        return -1;
+    memcpy(out, p, n);
+    out[n] = 0;
+    return 0;
+}
+
 int playing_icon_url(const char *lookup_json, char *out, size_t cap)
 {
     cJSON *j = cJSON_Parse(lookup_json);
@@ -161,22 +203,44 @@ int playing_asset(const char *assets_json, char *out, size_t cap)
 }
 
 static pthread_mutex_t cover_lock = PTHREAD_MUTEX_INITIALIZER;
-static char cover_title[16], cover[512]; // cover_title set: looked up or being looked up
+// The last few titles' covers: a title in the table was looked up or is being looked up.
+#define COVERS 4
+static struct {
+    char title[16], cover[512];
+    unsigned used, gen; // gen: which lookup owns the entry (a stale one never writes)
+} covers[COVERS];
+static unsigned cover_clock;
 
 typedef struct {
     char title[16];
     char *token;
+    unsigned gen;
 } lookup;
 
 static void *look_up(void *arg)
 {
     lookup *l = arg;
-    char path[64], icon[400] = "", asset[512] = "";
-    // PS5 titles on prosperopatches, PS4 (CUSA) on orbispatches: the same API.
-    const char *host = strncmp(l->title, "CUSA", 4) == 0 ? "orbispatches.com" : "prosperopatches.com";
-    snprintf(path, sizeof path, "/api/lookup?titleid=%s", l->title);
-    http_response r = http_get(host, path);
-    if (r.status == 200 && playing_icon_url(r.body, icon, sizeof icon) == 0) {
+    char path[64], icon[400] = "", asset[512] = "", concept[16];
+    // First Sony's own store: the console's param file names the game's store page (PS5).
+    if (playing_concept_id(APPMETA, l->title, concept) == 0) {
+        snprintf(path, sizeof path, "/en-us/concept/%s", concept);
+        http_response s = http_get("store.playstation.com", path);
+        if (s.status != 200 || playing_store_icon(s.body, icon, sizeof icon) != 0) {
+            LOG("playing: no store icon for %s (%d)", l->title, s.status);
+            icon[0] = 0;
+        }
+        free(s.body);
+    }
+    // Else PS5 titles on prosperopatches, PS4 (CUSA) on orbispatches: the same API.
+    http_response r = {0};
+    if (!icon[0]) {
+        const char *host = strncmp(l->title, "CUSA", 4) == 0 ? "orbispatches.com" : "prosperopatches.com";
+        snprintf(path, sizeof path, "/api/lookup?titleid=%s", l->title);
+        r = http_get(host, path);
+        if (r.status != 200 || playing_icon_url(r.body, icon, sizeof icon) != 0)
+            icon[0] = 0;
+    }
+    if (icon[0]) {
         cJSON *urls = cJSON_CreateObject();
         cJSON_AddItemToArray(cJSON_AddArrayToObject(urls, "urls"), cJSON_CreateString(icon));
         char *body = cJSON_PrintUnformatted(urls);
@@ -191,8 +255,9 @@ static void *look_up(void *arg)
     }
     free(r.body);
     pthread_mutex_lock(&cover_lock);
-    if (strcmp(cover_title, l->title) == 0)
-        snprintf(cover, sizeof cover, "%s", asset);
+    for (int i = 0; i < COVERS; i++)
+        if (covers[i].gen == l->gen && strcmp(covers[i].title, l->title) == 0)
+            snprintf(covers[i].cover, sizeof covers[i].cover, "%s", asset);
     pthread_mutex_unlock(&cover_lock);
     free(l->token);
     free(l);
@@ -205,18 +270,30 @@ void playing_cover(const char *title, const char *token, char *out, size_t cap)
     if (!PLAYING_APP_ID[0] || !title[0])
         return;
     pthread_mutex_lock(&cover_lock);
-    int start = strcmp(cover_title, title) != 0;
-    if (start) { // ponytail: the last title only; a cache per title if people switch games a lot
-        snprintf(cover_title, sizeof cover_title, "%s", title);
-        cover[0] = 0;
-    } else {
-        snprintf(out, cap, "%s", cover);
+    int slot = -1, oldest = 0;
+    for (int i = 0; i < COVERS; i++) {
+        if (strcmp(covers[i].title, title) == 0)
+            slot = i;
+        if (covers[i].used < covers[oldest].used)
+            oldest = i;
     }
+    int start = slot < 0;
+    if (start) { // the least recently asked title makes room
+        slot = oldest;
+        snprintf(covers[slot].title, sizeof covers[slot].title, "%s", title);
+        covers[slot].cover[0] = 0;
+        covers[slot].gen = cover_clock + 1;
+    } else {
+        snprintf(out, cap, "%s", covers[slot].cover);
+    }
+    covers[slot].used = ++cover_clock;
+    unsigned gen = covers[slot].gen;
     pthread_mutex_unlock(&cover_lock);
     lookup *l = start ? malloc(sizeof *l) : NULL;
     if (!l)
         return;
     snprintf(l->title, sizeof l->title, "%s", title);
+    l->gen = gen;
     l->token = strdup(token);
     pthread_t t;
     if (!l->token || pthread_create(&t, NULL, look_up, l) != 0) {
