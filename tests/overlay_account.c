@@ -126,6 +126,22 @@ int chat_place_of(const char *channel_id, chat_place *out)
     return 1;
 }
 
+// R20-17: deterministic paged tree adapter; selection uses production core logic.
+int chat_target_page(const char *context, const char *fallback, int offset,
+                     chat_target *out, int cap, int *total)
+{
+    (void)context; (void)fallback;
+    *total = 6;
+    int n = 0;
+    for (int i = offset; i < 6 && n < cap; i++, n++) {
+        out[n].readonly = i == 2;
+        snprintf(out[n].chan, sizeof out[n].chan, "%d", 800 + i);
+        snprintf(out[n].title, sizeof out[n].title, "#chat-%d", i);
+        snprintf(out[n].sub, sizeof out[n].sub, "Server");
+    }
+    return n;
+}
+
 int chat_msg_read(cJSON *m, chat_msg *out)
 {
     const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(m, "id"));
@@ -342,6 +358,41 @@ int main(void)
     chat_call_channel_locked("");
     current_chat_target_locked(&target, &around);
     assert(!strcmp(target, "501"));
+    // R20-16: reader requests reject malformed/oversized IDs and can be retired.
+    read_mention("901");assert(!strcmp(chat_state.reader_id, "901"));
+    read_mention("bad/id");read_mention("123456789012345678901234");
+    assert(!strcmp(chat_state.reader_id, "901"));
+    read_mention("0");assert(!chat_state.reader_id[0]);
+    chat_state.unseen = 2;read_mention("901");assert(!chat_state.unseen);
+    open_chat("600 601");assert(!chat_state.reader_id[0]);chat_back();
+    // R20-17: only advertised destinations select; choice survives app/call changes.
+    targets_page(0);
+    assert(chat_state.ntargets == 4 && chat_state.target_total == 6 && chat_state.targets_loaded);
+    pick_target("999"); assert(!open_chan[0]);
+    pick_target("802");assert(!open_chan[0]); // read-only row cannot become a send target
+    pick_target("801");
+    assert(!strcmp(open_chan, "801") && !open_focus[0]);
+    overlay_note_channel("501");chat_call_channel_locked("702");
+    current_chat_target_locked(&target, &around);
+    assert(!strcmp(target, "801") && !around[0]);
+    targets_page(4);
+    assert(chat_state.ntargets == 2 && chat_state.target_offset == 4);
+    pick_target("800"); assert(!strcmp(open_chan, "801")); // not on displayed page
+    pick_target("805"); assert(!strcmp(open_chan, "805") && !open_focus[0]);
+    targets_page(100);
+    assert(chat_state.target_offset == 4 && chat_state.ntargets == 2);
+    const int page_revision = chat_state.target_rev;
+    targets_page(-4);targets_page(1);assert(chat_state.target_rev == page_revision);
+    pick_target("");pick_target("bad/id");pick_target("123456789012345678901234");
+    assert(!strcmp(open_chan, "805"));
+    snprintf(chat_chan, sizeof chat_chan, "805");snprintf(loaded_focus, sizeof loaded_focus, "901");
+    read_mention("901");pick_target("805");
+    assert(!open_focus[0] && !strcmp(loaded_focus, "901") && !chat_state.reader_id[0]);
+    current_chat_target_locked(&target, &around);
+    assert(strcmp(around, loaded_focus)); // production chat_tick must fetch latest again
+    read_mention("901");chat_back();assert(!chat_state.reader_id[0]);
+    current_chat_target_locked(&target, &around);assert(!strcmp(target, "702"));
+    chat_call_channel_locked("");
     open_chat("600 601");
 
     chat_place destination = {0};
@@ -395,7 +446,10 @@ int main(void)
 
     // 2. Console switches user: overlay_account_reset() clears all User A state & bumps rev/gen.
     const int rev_before = open_rev;
+    const int revision_before_reset = chat_state.target_rev;
     overlay_account_reset();
+    assert(chat_state.target_rev != revision_before_reset && chat_state.account_epoch > 0);
+    assert(!chat_state.targets_loaded && !chat_state.reader_id[0]);
     assert(account_gen == gen_a + 1);
     assert(open_rev == rev_before + 1);
     assert(chat_state.nmsg == 0 && chat_state.nmen == 0 && chat_state.unseen == 0);

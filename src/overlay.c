@@ -358,9 +358,9 @@ static int tab_put(char *out, int cap, int at, const char *src, int n)
 }
 
 // The feed with the messages from skip on and the first nmen mentions; -1 when it does not fit in cap.
-static int chat_build(char *out, int cap, const overlay_chat *c, int skip, int nmen, time_t now)
+static int chat_build(char *out, int cap, const overlay_chat *c, int skip, int nmen, time_t now, int with_reader)
 {
-    char one[1024];
+    char one[8448]; // R20-16: one full mention, never an unbounded record
     int at = 0, n;
 #define APPEND_LINE()                                                                                                  \
     do {                                                                                                               \
@@ -378,9 +378,14 @@ static int chat_build(char *out, int cap, const overlay_chat *c, int skip, int n
     n += snprintf(one + n, sizeof one - (size_t)n, "\t%d\t", c->unseen < 0 ? 0 : c->unseen);
     n = put_text(one, sizeof one, n, c->focus, 23);
     n += snprintf(one + n, sizeof one - (size_t)n, "\t%d", c->rev < 0 ? 0 : c->rev);
-    if (c->send_error[0]) // optional appended text field; legacy headers remain valid
+    if (c->send_error[0] || c->target[0]) // optional destination follows the send error
         n = tab_put(one, sizeof one, n, c->send_error, 95);
+    if (c->target[0]) n = tab_put(one, sizeof one, n, c->target, 23);
     APPEND_LINE();
+    if (c->account_epoch > 0) {
+        n = snprintf(one, sizeof one, "A\t%d", c->account_epoch);
+        APPEND_LINE();
+    }
     for (int i = skip; i < c->nmsg; i++) {
         const overlay_msg *m = c->msgs + i;
         n = snprintf(one, sizeof one, "M\t");
@@ -406,6 +411,31 @@ static int chat_build(char *out, int cap, const overlay_chat *c, int skip, int n
         n = tab_put(one, sizeof one, n, m->text, 120);
         APPEND_LINE();
     }
+    // R20-17: page metadata plus at most four complete destination records.
+    if (c->targets_loaded) {
+        n = snprintf(one, sizeof one, "P\t%d\t%d\t%d", c->target_offset, c->target_total, c->target_rev);
+        APPEND_LINE();
+        for (int i = 0; i < c->ntargets && i < OVERLAY_TARGETS; i++) {
+            n = snprintf(one, sizeof one, "T\t");
+            n = put_text(one, sizeof one, n, c->targets[i].chan, 23);
+            n = tab_put(one, sizeof one, n, c->targets[i].title, 71);
+            n = tab_put(one, sizeof one, n, c->targets[i].sub, 71);
+            n += snprintf(one + n, sizeof one - (size_t)n, "\t%d", c->targets[i].readonly ? 1 : 0);
+            APPEND_LINE();
+        }
+    }
+    // R20-16: list rows remain short; only the requested reader carries full text.
+    for (int i = 0; with_reader && c->reader_id[0] && i < nmen; i++) {
+        const overlay_mention *m = c->men + i;
+        if (strcmp(m->id, c->reader_id) != 0)
+            continue;
+        n = snprintf(one, sizeof one, "B\t");
+        n = put_text(one, sizeof one, n, m->id, 23);
+        n = tab_put(one, sizeof one, n, "", 0);
+        n = put_text(one, sizeof one, n, m->text, sizeof m->text - 1);
+        APPEND_LINE();
+        break;
+    }
 #undef APPEND_LINE
     return at;
 }
@@ -416,11 +446,14 @@ int overlay_chat_feed(char *out, int cap, const overlay_chat *c, time_t now)
         cap = OVERLAY_FEED_MAX;
     const int nmsg = c->nmsg < OVERLAY_MSGS ? c->nmsg : OVERLAY_MSGS;
     const int nmen = c->nmen < OVERLAY_MENTIONS ? c->nmen : OVERLAY_MENTIONS;
-    int n = -1;
+    // Optional reader must never evict messages or mentions. Try it only with
+    // the full normal feed, then fall back to the same history without B.
+    int n = chat_build(out, cap, c, 0, nmen, now, 1);
+    if (n < 0) n = chat_build(out, cap, c, 0, nmen, now, 0);
     for (int skip = 0; n < 0 && skip <= nmsg; skip++) // the oldest messages go first
-        n = chat_build(out, cap, c, skip, nmen, now);
+        n = chat_build(out, cap, c, skip, nmen, now, 0);
     for (int m = nmen - 1; n < 0 && m >= 0; m--) // then the oldest mentions
-        n = chat_build(out, cap, c, nmsg, m, now);
+        n = chat_build(out, cap, c, nmsg, m, now, 0);
     if (n < 0) { // not even the header fits
         if (cap > 0)
             out[0] = 0;
@@ -1079,7 +1112,10 @@ void overlay_account_reset(void)
     chat_set_token("");
     pthread_mutex_lock(&chat_mu);
     const uint64_t next_gen = ++account_gen;
+    const int target_revision = chat_state.target_rev == 2147483647 ? 1 : chat_state.target_rev + 1;
     memset(&chat_state, 0, sizeof chat_state);
+    chat_state.target_rev = target_revision;
+    chat_state.account_epoch = (int)(next_gen % 2147483646) + 1;
     chat_chan[0] = loaded_focus[0] = 0;
     app_chan[0] = 0;
     open_chan[0] = open_focus[0] = 0;
@@ -1110,7 +1146,7 @@ static void to_msg(const chat_msg *m, overlay_msg *out)
     snprintf(out->author, sizeof out->author, "%s", m->author);
     snprintf(out->ahash, sizeof out->ahash, "%s", m->avatar);
     snprintf(out->name, sizeof out->name, "%s", m->name);
-    snprintf(out->text, sizeof out->text, "%s", m->text);
+    snprintf(out->text, sizeof out->text, "%.*s", (int)sizeof out->text - 1, m->text);
     struct tm tm;
     time_t at = m->at;
     localtime_r(&at, &tm);
@@ -1127,7 +1163,7 @@ static void to_mention(const chat_msg *m, overlay_mention *out)
     snprintf(out->author, sizeof out->author, "%s", m->author);
     snprintf(out->ahash, sizeof out->ahash, "%s", m->avatar);
     snprintf(out->name, sizeof out->name, "%s", m->name);
-    snprintf(out->text, sizeof out->text, "%s", m->text);
+    snprintf(out->text, sizeof out->text, "%.*s", (int)sizeof out->text - 1, m->text);
     out->at = m->at ? m->at : time(NULL);
     if (!chat_place_of(m->channel, &p))
         snprintf(out->place, sizeof out->place, "Mention");
@@ -1376,6 +1412,17 @@ done:
 }
 #endif
 
+// R20-16: bounded reader request; ID 0 retires the full-text record.
+static void read_mention(const char *id)
+{
+    const size_t len = strlen(id);
+    if (!len || len >= sizeof chat_state.reader_id || strspn(id, "0123456789") != len) return;
+    pthread_mutex_lock(&chat_mu);
+    snprintf(chat_state.reader_id, sizeof chat_state.reader_id, "%s", strcmp(id, "0") ? id : "");
+    if (strcmp(id, "0")) chat_state.unseen = 0;
+    pthread_mutex_unlock(&chat_mu);
+}
+
 // Open chat (cmd.bin "chat <channel> <message>"): digits only, both.
 static void open_chat(const char *what)
 {
@@ -1391,6 +1438,7 @@ static void open_chat(const char *what)
         return;
     }
     pthread_mutex_lock(&chat_mu);
+    chat_state.reader_id[0] = 0;
     memcpy(open_chan, chan, chan_len + 1);
     memcpy(open_focus, msg, msg_len + 1);
     open_rev++;
@@ -1399,11 +1447,64 @@ static void open_chat(const char *what)
     pthread_mutex_unlock(&chat_mu);
 }
 
+// R20-17: fetch a bounded page outside chat_mu, reject stale account results.
+static void targets_page(int offset)
+{
+    if (offset < 0 || offset > 100000 || offset % OVERLAY_TARGETS) return;
+    char context[24], fallback[24], app_context[24];
+    pthread_mutex_lock(&chat_mu);
+    const uint64_t gen = account_gen;
+    const char *target, *around;
+    current_chat_target_locked(&target, &around);
+    snprintf(context, sizeof context, "%s", target);
+    snprintf(fallback, sizeof fallback, "%s", call_chan[0] ? call_chan : app_chan);
+    snprintf(app_context, sizeof app_context, "%s", app_chan);
+    pthread_mutex_unlock(&chat_mu);
+    chat_place place;
+    if (!chat_place_of(fallback, &place) || place.dm)
+        snprintf(fallback, sizeof fallback, "%s", app_context);
+    chat_target page[OVERLAY_TARGETS]; int total = 0;
+    int n = chat_target_page(context, fallback, offset, page, OVERLAY_TARGETS, &total);
+    if (offset >= total && offset) { // a deletion can invalidate the requested page
+        offset = total ? ((total - 1) / OVERLAY_TARGETS) * OVERLAY_TARGETS : 0;
+        n = chat_target_page(context, fallback, offset, page, OVERLAY_TARGETS, &total);
+    }
+    pthread_mutex_lock(&chat_mu);
+    if (gen == account_gen) {
+        chat_state.target_rev = chat_state.target_rev == 2147483647 ? 1 : chat_state.target_rev + 1;
+        chat_state.targets_loaded = 1;
+        chat_state.ntargets = n;
+        chat_state.target_offset = offset;
+        chat_state.target_total = total;
+        for (int i = 0; i < n; i++) {
+            chat_state.targets[i].readonly = page[i].readonly;
+            snprintf(chat_state.targets[i].chan, sizeof chat_state.targets[i].chan, "%s", page[i].chan);
+            snprintf(chat_state.targets[i].title, sizeof chat_state.targets[i].title, "%s", page[i].title);
+            snprintf(chat_state.targets[i].sub, sizeof chat_state.targets[i].sub, "%s", page[i].sub);
+        }
+    }
+    pthread_mutex_unlock(&chat_mu);
+}
+static void pick_target(const char *id)
+{
+    const size_t len = strlen(id);
+    if (!len || len >= sizeof open_chan || strspn(id, "0123456789") != len) return;
+    pthread_mutex_lock(&chat_mu);
+    for (int i = 0; i < chat_state.ntargets; i++) {
+        if (chat_state.targets[i].readonly || strcmp(id, chat_state.targets[i].chan)) continue;
+        snprintf(open_chan, sizeof open_chan, "%s", id);
+        open_focus[0] = fail_chan[0] = chat_state.reader_id[0] = 0;
+        open_rev++;
+        break;
+    }
+    pthread_mutex_unlock(&chat_mu);
+}
+
 // Square on the Chat tab: Open chat's choice ends; the call's chat, or the app's, shows again.
 static void chat_back(void)
 {
     pthread_mutex_lock(&chat_mu);
-    open_chan[0] = open_focus[0] = 0;
+    open_chan[0] = open_focus[0] = chat_state.reader_id[0] = 0;
     open_rev++;
     fail_chan[0] = 0;
     pthread_mutex_unlock(&chat_mu);
@@ -1814,7 +1915,7 @@ static void overlay_lifecycle_step(overlay_lifecycle *lc, uint64_t now, uint64_t
 // and writes chat.bin when it did.
 static void chat_tick(void)
 {
-    static overlay_chat snap; // 11 KB: off the stack
+    static overlay_chat snap; // bounded full-mention cache stays off the stack
     static char feed[OVERLAY_FEED_MAX], last[OVERLAY_FEED_MAX];
     static chat_person extra[EXTRA_PEOPLE];
     const time_t now = time(NULL);
@@ -1843,6 +1944,8 @@ static void chat_tick(void)
     snprintf(snap.chan, sizeof snap.chan, "%s", chat_chan);
     snprintf(snap.focus, sizeof snap.focus, "%s", focused ? loaded_focus : "");
     snap.rev = open_rev;
+    snprintf(snap.target, sizeof snap.target, "%s", target[0] ? target : "-");
+    snap.account_epoch = (int)(account_gen % 2147483646) + 1;
     pthread_mutex_unlock(&chat_mu);
     if (job) {
         pthread_attr_t attr;
@@ -1946,6 +2049,15 @@ static void run_command(const char *what)
     }
     else if (strcmp(what, "seen") == 0)
         mentions_seen(); // the Mentions tab was opened
+    else if (strncmp(what, "targets ", 8) == 0) { // R20-17
+        const char *number = what + 8;
+        if (*number && strlen(number) <= 6 && strspn(number, "0123456789") == strlen(number))
+            targets_page(atoi(number));
+    }
+    else if (strncmp(what, "target ", 7) == 0)
+        pick_target(what + 7);
+    else if (strncmp(what, "read ", 5) == 0)
+        read_mention(what + 5); // R20-16
     else if (strcmp(what, "chat back") == 0)
         chat_back(); // Square on the Chat tab: the call's chat (or the app's) again
     else if (strncmp(what, "chat ", 5) == 0)

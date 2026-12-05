@@ -767,6 +767,14 @@ static void plain_text(const char *in, cJSON *guild, char *out, size_t cap)
         } else
             out[n++] = *in++;
     }
+    // R20-16: truncation at the bounded reader limit must keep complete UTF-8.
+    if (n) {
+        size_t start = n - 1;
+        while (start && ((unsigned char)out[start] & 0xc0) == 0x80) start--;
+        const unsigned char c = (unsigned char)out[start];
+        const size_t bytes = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+        if (n - start < bytes) n = start;
+    }
     out[n] = 0;
 }
 
@@ -1191,6 +1199,88 @@ int chat_place_of(const char *channel_id, chat_place *out)
     }
     pthread_mutex_unlock(&lock);
     return found;
+}
+
+// R20-17: tree already filters invisible channels. Page without serializing the tree.
+static int target_text(cJSON *c)
+{
+    const int type = (int)json_int(c, "type", 0);
+    return type == 0 || type == 5;
+}
+static int target_channel_id(cJSON *c)
+{
+    const char *id = str(c, "id");
+    return id && *id && strlen(id) < sizeof(((chat_target *)0)->chan) &&
+           strspn(id, "0123456789") == strlen(id);
+}
+static int target_newer(cJSON *a, cJSON *b)
+{
+    const char *x = str(a, "last_message_id"), *y = str(b, "last_message_id");
+    if (!x) x = "";
+    if (!y) y = "";
+    return strlen(x) != strlen(y) ? strlen(x) > strlen(y) : strcmp(x, y) > 0;
+}
+int chat_target_page(const char *context, const char *fallback, int offset,
+                     chat_target *out, int cap, int *total)
+{
+    *total = 0;
+    if (offset < 0 || cap <= 0) return 0;
+    pthread_mutex_lock(&lock);
+    cJSON *guild = NULL, *g, *c;
+    const char *contexts[2] = {context, fallback};
+    for (int i = 0; i < 2 && !guild; i++)
+        cJSON_ArrayForEach(g, cJSON_GetObjectItem(tree, "guilds"))
+            for (int pass = 0; pass < 2; pass++)
+                cJSON_ArrayForEach(c, cJSON_GetObjectItem(g, pass ? "rooms" : "channels"))
+                    if (contexts[i] && str(c, "id") && !strcmp(str(c, "id"), contexts[i])) guild = g;
+    // Only eight recent entries retained; no heap allocation or unbounded output.
+    cJSON *recent[8] = {0}, *owners[8] = {0};
+    int nr = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        cJSON *lists = pass ? cJSON_GetObjectItem(tree, "guilds") : NULL;
+        g = pass ? (lists ? lists->child : NULL) : NULL;
+        do {
+            cJSON_ArrayForEach(c, cJSON_GetObjectItem(pass ? g : tree, pass ? "channels" : "dms")) {
+                if (!target_channel_id(c) || (pass && (g == guild || !target_text(c) ||
+                    !cJSON_IsTrue(cJSON_GetObjectItem(c, "can_send"))))) continue;
+                if (pass && !str(c, "last_message_id")) continue;
+                int at = 0;
+                while (at < nr && !target_newer(c, recent[at])) at++;
+                if (at >= 8) continue;
+                if (nr < 8) nr++;
+                for (int j = nr - 1; j > at; j--) { recent[j] = recent[j-1]; owners[j] = owners[j-1]; }
+                recent[at] = c; owners[at] = pass ? g : NULL;
+            }
+            if (g) g = g->next;
+        } while (pass && g);
+    }
+    int n = 0, index = 0;
+    // Walk server channels, then the bounded recent list; copy only requested page.
+    for (int pass = 0; pass < 2; pass++) {
+        int r = 0;
+        c = pass ? (nr ? recent[0] : NULL) : cJSON_GetObjectItem(guild, "channels");
+        if (!pass) c = c ? c->child : NULL;
+        while (c) {
+            cJSON *owner = pass ? owners[r] : guild;
+            if (target_channel_id(c) && (pass || target_text(c))) {
+                if (index >= offset && n < cap) {
+                    chat_target *t = out + n++;
+                    snprintf(t->chan, sizeof t->chan, "%s", str(c, "id") ? str(c, "id") : "");
+                    const char *name = str(c, "name");
+                    if (!owner && (!name || !*name))
+                        name = display_name(cJSON_GetStringValue(cJSON_GetArrayItem(cJSON_GetObjectItem(c, "recipient_ids"), 0)));
+                    snprintf(t->title, sizeof t->title, "%s%s", owner ? "#" : "", name ? name : "Chat");
+                    t->readonly = owner && !cJSON_IsTrue(cJSON_GetObjectItem(c, "can_send"));
+                    snprintf(t->sub, sizeof t->sub, "%s%s", t->readonly ? "Read only - " : "", owner ? (str(owner, "name") ? str(owner, "name") : "Server") : "Direct message");
+                }
+                index++;
+            }
+            c = pass ? (++r < nr ? recent[r] : NULL) : c->next;
+        }
+    }
+    *total = index;
+    pthread_mutex_unlock(&lock);
+    return n;
 }
 
 // "2026-11-06T18:14:03.123000+00:00" as seconds since the epoch; 0 when it is not one.
