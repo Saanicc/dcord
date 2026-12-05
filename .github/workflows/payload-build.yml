@@ -16,10 +16,10 @@ jobs:
     env:
       LLVM_CONFIG: /usr/lib/llvm-18/bin/llvm-config
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .deps
           key: deps-${{ hashFiles('tools/deps.sh') }}
@@ -48,18 +48,18 @@ jobs:
           make analyze-console 2>&1 | tee reports/console-analysis.log
       - name: Upload console analyzer diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: console-analysis
           path: reports/console-analysis.log
           if-no-files-found: warn
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: payload-elfs
           if-no-files-found: error
           path: |
-            build/ps5-discord.elf
-            capture/build/discord-capture.elf
+            build/dcord.elf
+            capture/build/dcord-capture.elf
             overlay/build/*.elf
-            overlay/build/overlay.build
+            overlay/build/dcord-overlay.build
             tools/vpad-probe/controller-audio.elf

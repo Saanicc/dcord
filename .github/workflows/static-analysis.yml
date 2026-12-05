@@ -14,10 +14,10 @@ jobs:
     timeout-minutes: 30
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .deps
           key: deps-${{ hashFiles('tools/deps.sh') }}
@@ -28,6 +28,7 @@ jobs:
       - name: Fetch pinned headers
         continue-on-error: true
         run: |
+          set -o pipefail
           mkdir -p reports
           make deps 2>&1 | tee reports/deps.log
       - name: Analyze first-party sources (report only)
@@ -66,7 +67,7 @@ jobs:
             -DPROBE_USB_FORWARD=1 -DPROBE_USB_CALL=1 -DPROBE_USB_SERVICE=1 \
             -DDS5_USB_RESTORE_CONFIG=2 -DCORE_VERSION=\"ci\" -DCORE_LAN=0 \
             2> reports/cppcheck.txt | tee reports/cppcheck-progress.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: cppcheck-report
@@ -78,10 +79,10 @@ jobs:
     timeout-minutes: 30
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .deps
           key: deps-${{ hashFiles('tools/deps.sh') }}
@@ -92,11 +93,13 @@ jobs:
       - name: Fetch pinned sources
         continue-on-error: true
         run: |
+          set -o pipefail
           mkdir -p reports/scan-build
           make deps 2>&1 | tee reports/scan-build/deps.log
       - name: Analyze host self-test build (report only)
         continue-on-error: true
         run: |
+          set -o pipefail
           mkdir -p reports/scan-build
           # Compile/link the host self-test; do not run sanitizer/TSan binaries
           # through the analyzer. Fresh runners have no cached build outputs.
@@ -106,7 +109,7 @@ jobs:
             --exclude "$GITHUB_WORKSPACE/.deps" --exclude "$GITHUB_WORKSPACE/third_party" \
             -o reports/scan-build sh -c 'exec make -j2 build/host/selftest HOST_CC="$CC" CXX="$CXX"' \
             2>&1 | tee reports/scan-build/build.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: scan-build-report

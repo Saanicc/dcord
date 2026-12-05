@@ -11,6 +11,7 @@
 // end_calls' teardown, recorded in order (R14-7, R14-12).
 #define voice_leave_deferred teardown_voice_leave
 #define cv_stop teardown_cv_stop
+#define cv_shutdown teardown_cv_shutdown
 #define vau_usb_release teardown_vau_usb_release
 #define stream_stop teardown_stream_stop
 #define bc_stop teardown_bc_stop
@@ -49,6 +50,7 @@
 #undef http_request
 #undef voice_leave_deferred
 #undef cv_stop
+#undef cv_shutdown
 #undef vau_usb_release
 #undef stream_stop
 #undef bc_stop
@@ -90,6 +92,7 @@ static void teardown_note(char c)
 }
 void teardown_voice_leave(void) { teardown_note('L'); }
 void teardown_cv_stop(void) { teardown_note('c'); }
+int teardown_cv_shutdown(unsigned timeout_ms) { assert(timeout_ms == 3000); return 0; }
 void teardown_vau_usb_release(void) { teardown_note('u'); }
 void teardown_stream_stop(void) { teardown_note('s'); }
 void teardown_bc_stop(void) { teardown_note('b'); }

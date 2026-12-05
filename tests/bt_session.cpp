@@ -624,6 +624,22 @@ static void incomingDuringDisconnect()
     f.bt.disconnect();
     assert(f.bt.linkUp() && channel.theirCid == 0x41 && channel.up && channel.configured);
 }
+static void completedPeerIdentity()
+{
+    Fixture f;
+    const BdAddr peer{1, 2, 3, 4, 5, 6};
+    f.bt.m_target = peer;
+    f.bt.m_connDone = false;
+    f.bt.m_peerMac = "stale peer";
+    const std::uint8_t connected[] = {0, 2, 0, 1, 2, 3, 4, 5, 6, 1, 0};
+    f.bt.onConnectionComplete(connected);
+    assert(f.bt.linkUp() && f.bt.peerAddress() == addressString(peer));
+    f.bt.m_connDone = false;
+    auto failed = std::vector<std::uint8_t>(connected, connected + sizeof connected);
+    failed[0] = 4;
+    f.bt.onConnectionComplete(failed.data());
+    assert(!f.bt.linkUp() && f.bt.peerAddress() == addressString(peer));
+}
 static void restoreRefusal()
 {
     Fixture f;
@@ -1399,6 +1415,7 @@ int main()
     fixedVoiceAlternate();
     wave3Stack();
     incomingDuringDisconnect();
+    completedPeerIdentity();
     restoreRefusal();
     busyDiagnostics();
     trackedRecovery();

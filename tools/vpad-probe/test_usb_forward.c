@@ -2,10 +2,12 @@
 #include "usb_forward_report.h"
 #include "ds5_usb_pcm.h"
 #include "usb_test_tone.h"
+#include "usb_mirror_log.h"
 #include <assert.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 void usb_owner_tests(void);
 
@@ -22,8 +24,43 @@ static void *produce(void *unused)
     return NULL;
 }
 
+static void test_usb_mirror(void)
+{
+    char directory[] = "/tmp/vpad-mirror-XXXXXX";
+    assert(mkdtemp(directory));
+    char path[256], target[256], rotated[258];
+    snprintf(path, sizeof path, "%s/mirror", directory);
+    snprintf(target, sizeof target, "%s/target", directory);
+    snprintf(rotated, sizeof rotated, "%s.1", path);
+    int fd = open(target, O_CREAT | O_WRONLY | O_EXCL, 0600);
+    assert(fd >= 0 && ftruncate(fd, 4096) == 0 && close(fd) == 0);
+    assert(symlink(target, path) == 0);
+    uint64_t bytes = 0;
+    assert(usb_mirror_open(path, 1024, &bytes) == NULL);
+    struct stat st;
+    assert(stat(target, &st) == 0 && st.st_size == 4096);
+    assert(unlink(path) == 0);
+    assert(mkfifo(path, 0600) == 0);
+    alarm(2);
+    assert(usb_mirror_open(path, 1024, &bytes) == NULL);
+    alarm(0);
+    assert(unlink(path) == 0);
+    fd = open(path, O_CREAT | O_WRONLY | O_EXCL, 0600);
+    assert(fd >= 0 && ftruncate(fd, 2048) == 0 && close(fd) == 0);
+    FILE *file = usb_mirror_open(path, 1024, &bytes);
+    assert(file && bytes == 0 && fputs("line\n", file) >= 0 && fclose(file) == 0);
+    assert(stat(rotated, &st) == 0 && st.st_size == 1024);
+    // Rotation's reopen must apply the same symlink protection.
+    assert(unlink(path) == 0 && symlink(target, path) == 0);
+    assert(usb_mirror_open(path, 1024, &bytes) == NULL);
+    assert(stat(target, &st) == 0 && st.st_size == 4096);
+    assert(unlink(path) == 0 && unlink(rotated) == 0 && unlink(target) == 0);
+    assert(rmdir(directory) == 0);
+}
+
 int main(void)
 {
+    test_usb_mirror();
     usb_owner_tests();
     int16_t tone[960];
     uint64_t cursor = 0;

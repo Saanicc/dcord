@@ -115,7 +115,7 @@ the room.
 
 **No PS5 alerts for DMs or mentions.** The core keeps running in the background after you
 close the app, and it shows the PS5's alerts while the app is not in front. Check:
-- Settings, Notifications: DMs and mentions, Server messages, PS5 notifications,
+- Settings, Notifications: DMs and mentions, Server messages, Notifications while gaming,
   Notifications while streaming and Quiet hours.
 - The channel or server is not muted in Discord (the app follows Discord's mutes).
 - You did not use Settings, Account, **Quit Dcord**: that stops the core too, and with it the

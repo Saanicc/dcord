@@ -57,8 +57,14 @@ int chat_place_of(const char *channel_id, chat_place *out);
 // A message object (REST or gateway) as the overlay lists it: plain text (mentions as names), the sender,
 // the time, and mine: it mentions the account (not our own message). 0 for what is not a plain message.
 typedef struct {
-    char id[24], channel[24], author[24], name[48], avatar[40], text[160];
+    char id[24], channel[24], author[24], name[48], avatar[40], text[8192]; // R20-16: full standard Discord message (2000 Unicode characters)
     time_t at;
     int mine;
 } chat_msg;
 int chat_msg_read(cJSON *m, chat_msg *out);
+
+// R20-17: bounded destination page. Current server's visible text channels,
+// followed by eight most recent chats/DMs outside it. Returns rows copied.
+typedef struct { char chan[24], title[72], sub[72]; int readonly; } chat_target;
+int chat_target_page(const char *context, const char *fallback, int offset,
+                     chat_target *out, int cap, int *total);

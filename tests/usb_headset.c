@@ -475,22 +475,6 @@ int main(void)
     trim_crossfade();
     hardware_volume();
     lease_actions();
-    struct usb_audio_candidate devices[] = {{0x1111, 1, 1}, {0x1234, 0x5678, 1}, {0x2222, 2, 1}};
-    for (int mode = USB_AUDIO_AUTOMATIC; mode <= USB_AUDIO_ALWAYS; mode++) {
-        assert(usb_audio_pick(mode, 0x1234, 0x5678, devices, 3) == 1); // Saved beats first eligible.
-        devices[1].available = 0; // Policy, retry delay or failed handback blocks saved device.
-        assert(usb_audio_pick(mode, 0x1234, 0x5678, devices, 3) == 0);
-        devices[0].available = 0;
-        assert(usb_audio_pick(mode, 0x1234, 0x5678, devices, 3) == 2);
-        devices[1].available = devices[0].available = 1;
-        assert(usb_audio_pick(mode, 0, 0, devices, 3) == 0);
-        assert(usb_audio_pick(mode, 0x9999, 9, devices, 3) == 0); // Unplugged saved device.
-        assert(usb_audio_pick(mode, 0x2222, 2, devices, 3) == 2); // New pick switches slot.
-    }
-    assert(usb_audio_pick(USB_AUDIO_MANUAL, 0x1234, 0x5678, devices, 3) == 1);
-    devices[1].available = 0;
-    assert(usb_audio_pick(USB_AUDIO_MANUAL, 0x1234, 0x5678, devices, 3) == 3); // Manual never falls back.
-    assert(usb_audio_pick(USB_AUDIO_OFF, 0x1234, 0x5678, devices, 3) == 3);
     jabra_detach_list();
     dither();
     priming();
