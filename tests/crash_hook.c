@@ -181,7 +181,7 @@ static void forget_token_snapshot_case(void)
     snprintf(token_name, sizeof token_name, "token-00000001");
     pthread_mutex_unlock(&name_lock);
     remove_calls = 0;
-    forget_token_files();
+    forget_token_files(NULL);
     assert(remove_calls == 2);
     assert(strcmp(removed_paths[0], DATA_DIR "/token-00000001") == 0);
     assert(strcmp(removed_paths[1], "/data/ps5-discord/token-00000001") == 0);
@@ -212,7 +212,7 @@ void crash_controller_rescue(void) { if (write(marker, "C", 1) != 1) _exit(3); }
 
 static int lifecycle_step, switching, logout_status;
 static const char *logout_token = "test-token";
-static int user_stops;
+static int user_stops, switch_during_logout;
 void lifecycle_bc_stop_user_changed(void)
 {
     assert(lifecycle_step == 0);
@@ -220,8 +220,8 @@ void lifecycle_bc_stop_user_changed(void)
 }
 int lifecycle_stream_golive(int on, const char **why)
 {
-    assert(!on && !why && lifecycle_step == 0);
-    lifecycle_step = 1;
+    assert(!on && !why && (lifecycle_step == 0 || lifecycle_step == 1));
+    lifecycle_step++;
     return 0;
 }
 int lifecycle_gateway_switching(void) { return switching; }
@@ -233,15 +233,21 @@ void lifecycle_gateway_switch(int on)
 }
 void lifecycle_chat_token(char *out, size_t cap)
 {
-    assert(lifecycle_step == 1);
+    assert(lifecycle_step == 0);
     snprintf(out, cap, "%s", logout_token);
-    lifecycle_step = 2;
+    lifecycle_step = 1;
 }
 http_response lifecycle_http_request(const char *method, const char *path, const char *json, const char *token)
 {
     assert(lifecycle_step == 2 && !strcmp(method, "POST") && !strcmp(path, "/auth/logout"));
     assert(json && !strcmp(token, "test-token"));
     lifecycle_step = 3;
+    if (switch_during_logout) {
+        pthread_mutex_lock(&name_lock);
+        snprintf(token_name, sizeof token_name, "token-00000002");
+        pthread_mutex_unlock(&name_lock);
+        logout_token = "other-token";
+    }
     return (http_response){.status = logout_status};
 }
 
@@ -268,6 +274,14 @@ static void user_lifecycle_cases(void)
         assert(core_sign_out() == (logout_status == 500 ? -1 : 0));
         assert(lifecycle_step == 3); // Go Live stops even if Discord logout fails
     }
+    lifecycle_step = 0;logout_status = 204;switch_during_logout = 1;
+    snprintf(token_name, sizeof token_name, "token-00000001");
+    assert(core_sign_out() == 0 && lifecycle_step == 3);
+    remove_calls = 0;
+    forget_token_files(signout_name);
+    assert(!strcmp(removed_paths[0], DATA_DIR "/token-00000001"));
+    assert(!strcmp(removed_paths[1], "/data/ps5-discord/token-00000001"));
+    switch_during_logout = 0;
     logout_token = "";
     for (int i = 0; i < 2; i++) {
         lifecycle_step = 0;
