@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Exercise DiscordApp overlay prompt draw/input ownership (R10-12) and background
-// voice join progress/timeout while the prompt is open (R10-13).
+// Exercise DiscordApp overlay prompt draw/input ownership (R10-12), background
+// voice join progress/timeout (R10-13), and quit toast submission.
 #include "../app/src/screens/app.cpp"
 #include "../app/src/screens/update.cpp"
 
@@ -18,6 +18,8 @@ std::vector<std::string> g_drawn_texts;
 std::string g_voice_opened;
 int g_voice_drawn = 0;
 std::optional<screens::HomeOpen> g_home_next_open;
+std::optional<discord::Request::Kind> g_settings_request;
+int g_toast_pushes = 0;
 } // namespace
 
 namespace hui::gfx
@@ -48,6 +50,26 @@ std::vector<std::string> Font::wrap(std::string_view text, float, float) const
 
 namespace hui::ui
 {
+// Keep the real screen flow, replacing the toast renderer like the other UI below.
+int ToastStack::push(StatusKind kind, std::string title, std::string body, float seconds)
+{
+    assert(kind == StatusKind::info && seconds == 0.0f);
+    ++g_toast_pushes;
+    Toast toast;
+    toast.title = std::move(title);
+    toast.body = std::move(body);
+    queue_.push_back(std::move(toast));
+    return g_toast_pushes;
+}
+void ToastStack::update(float, Feedback &) {}
+void ToastStack::draw(Canvas &) const
+{
+    for (const Toast &toast : queue_)
+    {
+        g_drawn_texts.push_back(toast.title);
+        g_drawn_texts.push_back(toast.body);
+    }
+}
 const Theme &default_theme()
 {
     static const Theme t{};
@@ -139,8 +161,15 @@ void VoiceRoom::draw(const discord::Snapshot &, DrawList &) const { ++g_voice_dr
 SettingsScreen::SettingsScreen(const Ink &ink) : ink_(ink) {}
 void SettingsScreen::open() {}
 bool SettingsScreen::update(const discord::Snapshot &, const hui::InputFrame &, float, hui::ui::Feedback &,
-                            std::vector<discord::Request> &, hui::Settings &, bool &)
+                            std::vector<discord::Request> &requests, hui::Settings &, bool &)
 {
+    if (g_settings_request)
+    {
+        discord::Request request;
+        request.kind = *g_settings_request;
+        requests.push_back(request);
+        g_settings_request.reset();
+    }
     return true;
 }
 void SettingsScreen::draw(const discord::Snapshot &, const hui::Settings &, DrawList &) const {}
@@ -202,6 +231,49 @@ int main()
     }
     snapshot.connection = discord::Connection::ready;
     snapshot.login_scanned = false;
+
+    // All quit entry points enqueue one informational toast; other Settings actions do not.
+    for (int path = 0; path < 3; ++path)
+    {
+        auto app = make_app();
+        submitted.clear();
+        g_toast_pushes = 0;
+        hui::InputFrame confirm, back, menu;
+        confirm.pressed = hui::action_bit(hui::Action::confirm);
+        back.pressed = hui::action_bit(hui::Action::back);
+        menu.pressed = hui::action_bit(hui::Action::menu);
+        if (path == 0)
+            snapshot.reinstall_needed = true;
+        else if (path == 1)
+            app->update(back, 0.016f, feedback);
+        else
+        {
+            app->update(menu, 0.016f, feedback);
+            for (auto kind : {discord::Request::Kind::update_restore, discord::Request::Kind::sign_out})
+            {
+                g_settings_request = kind;
+                app->update(confirm, 0.016f, feedback);
+                assert(g_toast_pushes == 0);
+            }
+            submitted.clear();
+            g_settings_request = discord::Request::Kind::quit;
+        }
+        app->update(confirm, 0.016f, feedback);
+        assert(submitted.size() == 1 && submitted[0].kind == discord::Request::Kind::quit);
+        assert(g_toast_pushes == 1);
+        draw_app(*app);
+        assert(has_text("Quitting Dcord"));
+        assert(std::count(g_drawn_texts.begin(), g_drawn_texts.end(), "Quitting Dcord") == 1);
+        assert(g_drawn_texts.back() == "This takes a few seconds.");
+        app->update(hui::InputFrame{}, 0.016f, feedback);
+        if (path == 1)
+            app->update(back, 0.016f, feedback);
+        else if (path == 2)
+            g_settings_request = discord::Request::Kind::quit;
+        app->update(confirm, 0.016f, feedback);
+        assert(g_toast_pushes == 1);
+        snapshot.reinstall_needed = false;
+    }
 
     // R10-12: Update card must stay hidden while overlay prompt owns input; input and drawing agree.
     {
@@ -303,6 +375,6 @@ int main()
         assert(g_busy_titles.size() == 1 && g_busy_titles[0] == "Couldn't join raid");
     }
 
-    std::puts("App overlay prompt: update-card suppression, join completion, and timeout/leave behind prompt passed");
+    std::puts("App: overlay prompt, join completion/timeout, and quit toast passed");
     return 0;
 }

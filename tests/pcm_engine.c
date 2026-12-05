@@ -67,6 +67,35 @@ static ssize_t engine_recv(int fd, void *bytes, size_t count, int flags);
 static ssize_t engine_send(int fd, const void *bytes, size_t count, int flags);
 static int engine_encode(OpusEncoder *encoder, const opus_int16 *pcm, int frames,
                          unsigned char *data, opus_int32 max_bytes);
+// Missing-ratchet regressions run with deterministic libdave handles, including stub builds.
+static int key_test, key_available, key_token, decryptor_token, session_token;
+static DAVEKeyRatchetHandle engine_ratchet(DAVESessionHandle s, const char *user)
+{
+    if (key_test) return key_available ? (DAVEKeyRatchetHandle)&key_token : NULL;
+    return daveSessionGetKeyRatchet(s, user);
+}
+static void engine_ratchet_destroy(DAVEKeyRatchetHandle r)
+{
+    if (r != (DAVEKeyRatchetHandle)&key_token) daveKeyRatchetDestroy(r);
+}
+static DAVEDecryptorHandle engine_decryptor(void)
+{
+    return key_test ? (DAVEDecryptorHandle)&decryptor_token : daveDecryptorCreate();
+}
+static void engine_decryptor_destroy(DAVEDecryptorHandle d)
+{
+    if (d != (DAVEDecryptorHandle)&decryptor_token) daveDecryptorDestroy(d);
+}
+static void engine_transition(DAVEDecryptorHandle d, DAVEKeyRatchetHandle r)
+{
+    if (d == (DAVEDecryptorHandle)&decryptor_token) assert(r == (DAVEKeyRatchetHandle)&key_token);
+    else daveDecryptorTransitionToKeyRatchet(d, r);
+}
+#define daveSessionGetKeyRatchet engine_ratchet
+#define daveKeyRatchetDestroy engine_ratchet_destroy
+#define daveDecryptorCreate engine_decryptor
+#define daveDecryptorDestroy engine_decryptor_destroy
+#define daveDecryptorTransitionToKeyRatchet engine_transition
 #define prefs_overlay_preview engine_prefs_overlay_preview
 #define prefs_overlay_finish engine_prefs_overlay_finish
 #define notify_call_audio engine_notify_call_audio
@@ -79,6 +108,11 @@ static int engine_encode(OpusEncoder *encoder, const opus_int16 *pcm, int frames
 #define clock_gettime engine_clock_gettime
 #include "../src/voice_audio.c"
 #undef clock_gettime
+#undef daveSessionGetKeyRatchet
+#undef daveKeyRatchetDestroy
+#undef daveDecryptorCreate
+#undef daveDecryptorDestroy
+#undef daveDecryptorTransitionToKeyRatchet
 #undef opus_encode
 #undef fcntl
 #undef recv
@@ -298,7 +332,7 @@ static void speech_onsets(void)
     // Simulate 140 ms in flight: this must not advance RTP over the queued audio.
     speech_trip_ms -= 140;
     rtp_next_ms -= 140;
-    vau_dave_state(NULL, 0, 0);
+    vau_dave_state(NULL, 0, 0, 0);
     assert(dave_dirty);
     vau_speaking_sent(ticket);
     assert(!dave_dirty);
@@ -2890,6 +2924,117 @@ static void app_exit_handoff(void)
     close(relay);relay_read();attached = 0;route_picks(0, 0);
 }
 
+// Authenticated RTP through the real receive path; no elapsed wall time or engine thread.
+static void missing_key_packet(int fd, uint32_t ssrc)
+{
+    uint8_t packet[VAU_MAX_PKT];
+    const uint8_t audio[] = {0x12, 0x34};
+    size_t n = vau_build_packet(NULL, key, ssrc, 1, 1, ++counter, audio, sizeof audio, packet, sizeof packet);
+    assert(n && send(fd, packet, n, 0) == (ssize_t)n);
+    pthread_mutex_lock(&mu);
+    rx();
+    pthread_mutex_unlock(&mu);
+}
+
+static void missing_key_recovery(void)
+{
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, fds) == 0);
+    uint8_t transport_key[32] = {0};
+    char user[VAU_ID];
+    uint32_t ssrc;
+    fake_level_clock = key_test = 1;
+    fake_level_ms = 10000;
+    for (int mapped = 0; mapped <= 1; mapped++) {
+        key_available = 0;
+        vau_attach(fds[0], transport_key, 42, "self", 1);
+        vau_set_flags(1, 0);
+        vau_dave_state((DAVESessionHandle)&session_token, 1, 1, 1);
+        vau_expect_user("123");
+        if (mapped) vau_map_ssrc(99, "123");
+        // Even continuous packets during the group grace period cannot request recovery.
+        for (int i = 0; i < KEY_GRACE_MS / 20; i++) {
+            missing_key_packet(fds[1], 99);
+            assert(!vau_take_key_recovery(dave_epoch, user, &ssrc));
+            fake_level_ms += 20;
+        }
+        // One miss followed by a gap is not sustained traffic.
+        missing_key_packet(fds[1], 99);
+        fake_level_ms += KEY_MISSING_MS + 1;
+        missing_key_packet(fds[1], 99);
+        assert(!vau_take_key_recovery(dave_epoch, user, &ssrc));
+        // A key arriving after the flag was set cancels the queued request.
+        for (int i = 0; i < 60; i++) {
+            fake_level_ms += 20;
+            missing_key_packet(fds[1], 99);
+        }
+        assert(key_recovery_peer >= 0);
+        key_available = 1;
+        assert(!vau_take_key_recovery(dave_epoch, user, &ssrc));
+        assert(peers[0].keyed && !key_recoveries && !peers[0].missing_packets);
+
+        // A new epoch has no key: sustained traffic requests three spaced re-adds, then stops.
+        key_available = 0;
+        vau_dave_state((DAVESessionHandle)&session_token, 1, 1, 2);
+        pthread_mutex_lock(&mu);
+        refresh_keys();
+        pthread_mutex_unlock(&mu);
+        int attempts = 0;
+        for (int i = 0; i < 900; i++) {
+            fake_level_ms += 20;
+            missing_key_packet(fds[1], mapped ? 99 : (i & 1 ? 100 : 99));
+            if (vau_take_key_recovery(dave_epoch, user, &ssrc)) {
+                assert(!strcmp(user, "123") && (ssrc == 99 || ssrc == 100));
+                attempts++;
+            }
+        }
+        assert(attempts == 3 && key_recoveries == 3);
+        // Repeated publication of the same epoch must not renew the budget.
+        vau_dave_state((DAVESessionHandle)&session_token, 1, 1, 2);
+        assert(key_recoveries == 3);
+        // A re-add makes a new epoch: the budget is per call, so a key that never comes
+        // cannot re-add us forever.
+        vau_dave_state((DAVESessionHandle)&session_token, 1, 1, 3);
+        assert(key_recoveries == 3 && key_recovery_peer < 0);
+        for (int i = 0; i < 220; i++) {
+            fake_level_ms += 20;
+            missing_key_packet(fds[1], 99);
+        }
+        assert(key_recovery_peer < 0 && !vau_take_key_recovery(dave_epoch, user, &ssrc));
+        key_recoveries = 0; // as after the key arrived: the rest checks a fresh budget
+        fake_level_ms += KEY_GRACE_MS;
+        for (int i = 0; i < 220; i++) {
+            fake_level_ms += 20;
+            missing_key_packet(fds[1], 99);
+        }
+        assert(vau_take_key_recovery(dave_epoch, user, &ssrc) && key_recoveries == 1);
+        fake_level_ms += KEY_GRACE_MS;
+        for (int i = 0; i < 60; i++) {
+            fake_level_ms += 20;
+            missing_key_packet(fds[1], 99);
+        }
+        assert(key_recovery_peer >= 0);
+        // A commit accepted before EXECUTE_TRANSITION must not send an old-epoch request.
+        assert(!vau_take_key_recovery(dave_epoch + 1, user, &ssrc));
+        missing_key_packet(fds[1], 99);
+        assert(key_recovery_peer >= 0);
+        vau_forget_user("123");
+        assert(!vau_take_key_recovery(dave_epoch, user, &ssrc));
+        vau_expect_user("123");
+        if (mapped) vau_map_ssrc(99, "123");
+        for (int i = 0; i < 60; i++) {
+            fake_level_ms += 20;
+            missing_key_packet(fds[1], 99);
+        }
+        assert(key_recovery_peer >= 0);
+        vau_detach();
+        assert(!key_recoveries && key_recovery_peer < 0 && !key_epoch_ms);
+        assert(!vau_take_key_recovery(dave_epoch, user, &ssrc));
+    }
+    key_test = fake_level_clock = 0;
+    close(fds[0]);close(fds[1]);
+}
+
 int main(void)
 {
     char directory[] = "/tmp/ps5-discord-pcm-test-XXXXXX";
@@ -2897,6 +3042,7 @@ int main(void)
     const unsigned char raw[32] = {0};
     assert(core_key_make(directory, raw) == 0);
     prefs_load(directory, 1);
+    missing_key_recovery();
     wave3_audio_lifetime();
     socket_fcntl_fallback();
     producer_versions();

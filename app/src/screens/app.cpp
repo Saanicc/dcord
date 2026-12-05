@@ -20,6 +20,7 @@
 #include "screens/settings.hpp"
 #include "screens/update.hpp"
 #include "screens/voice.hpp"
+#include "ui/components/toast.hpp"
 
 namespace screens
 {
@@ -319,6 +320,14 @@ class DiscordApp final : public app::Concept
 
     void update(const hui::InputFrame &input, float dt, app::Feedback &feedback) override
     {
+        toasts_.style.reduced_motion = context_.settings.reduced_motion;
+        update_screen(input, dt, feedback);
+        toasts_.update(dt, feedback);
+    }
+
+  private:
+    void update_screen(const hui::InputFrame &input, float dt, app::Feedback &feedback)
+    {
         time_ += dt;
         if (account_ != context_.snapshot.account)
         {
@@ -359,7 +368,7 @@ class DiscordApp final : public app::Concept
                 reinstall_quitting_ = true;
                 discord::Request request;
                 request.kind = discord::Request::Kind::quit;
-                context_.submit(request);
+                submit(request);
                 feedback.play(hui::audio::Cue::select);
             }
             return;
@@ -395,7 +404,7 @@ class DiscordApp final : public app::Concept
             fade_.target = 1.0f;
             fade_.update(dt, 16.0f);
             for (const discord::Request &request : requests)
-                context_.submit(request);
+                submit(request);
             return;
         }
         // The update card takes the input over any screen (not over a ring or the sign-in).
@@ -664,9 +673,10 @@ class DiscordApp final : public app::Concept
             feedback.play(hui::audio::Cue::modal_open);
         }
         for (const discord::Request &request : requests)
-            context_.submit(request);
+            submit(request);
     }
 
+  public:
     void draw(app::Frame &frame) const override
     {
         frame.backdrop.mode = hui::gfx::BackdropMode::none;
@@ -675,6 +685,7 @@ class DiscordApp final : public app::Concept
         if (context_.snapshot.reinstall_needed)
         {
             confirm_card(frame.scene, ink_, kReinstallTitle, kReinstallBody, "OK", nullptr);
+            draw_toasts(frame);
             return;
         }
         frame.scene.push_opacity(std::clamp(fade_.value, 0.0f, 1.0f));
@@ -720,6 +731,7 @@ class DiscordApp final : public app::Concept
                          "Load", "Not now");
         else if (context_.snapshot.connection == discord::Connection::ready && !ring)
             update_.draw(context_.snapshot, frame.scene);
+        draw_toasts(frame);
     }
 
     std::span<const app::TourStep> tour() const override
@@ -744,6 +756,8 @@ class DiscordApp final : public app::Concept
     VoiceRoom voice_;
     SettingsScreen settings_;
     UpdateDialog update_;
+    hui::ui::ToastStack toasts_;
+    bool quit_toast_shown_ = false;
     unsigned account_ = 0;
     Route route_ = Route::home;
     Route settings_from_ = Route::home; // the screen Circle returns to from settings
@@ -779,6 +793,22 @@ class DiscordApp final : public app::Concept
     };
     std::vector<Banner> banners_;   // newest first
     std::uint64_t notice_seen_ = 0; // notices only come from live messages, so any new one is news
+
+    void submit(const discord::Request &request)
+    {
+        if (request.kind == discord::Request::Kind::quit && !quit_toast_shown_)
+        {
+            quit_toast_shown_ = true;
+            toasts_.push(hui::ui::StatusKind::info, "Quitting Dcord", "This takes a few seconds.");
+        }
+        context_.submit(request);
+    }
+
+    void draw_toasts(app::Frame &frame) const
+    {
+        hui::ui::Canvas canvas{frame.overlay, context_.fonts};
+        toasts_.draw(canvas);
+    }
 
     void update_banners(float dt, app::Feedback &feedback)
     {

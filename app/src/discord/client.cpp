@@ -2600,7 +2600,12 @@ void Client::handle(const Request &request)
         std::lock_guard<std::mutex> lock(mutex_);
         if (reply.status != 200)
         {
-            snapshot_.sign_out_error = "Could not reach Discord to sign out. You are still signed in; try again.";
+            if (reply.status == 502)
+                snapshot_.sign_out_error = "Could not reach Discord to sign out. You are still signed in; try again.";
+            else if (reply.status <= 0)
+                snapshot_.sign_out_error = "Dcord core is not responding. Try again.";
+            else
+                snapshot_.sign_out_error = "Could not sign out. Try again.";
             publish();
             break;
         }
