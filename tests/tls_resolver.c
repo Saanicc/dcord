@@ -106,6 +106,16 @@ static void release_stalled(void)
         while (dns_slots[i].job) pthread_cond_wait(&dns_slots[i].wake, &dns_lock);
     pthread_mutex_unlock(&dns_lock);
 }
+static void *release_later(void *unused)
+{
+    (void)unused;
+    usleep(150000);
+    pthread_mutex_lock(&test_lock);
+    for (int i = 0; i < 4; i++) release_lookup[i] = 1;
+    pthread_cond_broadcast(&test_wake);
+    pthread_mutex_unlock(&test_lock);
+    return NULL;
+}
 int main(void)
 {
     alarm(10);
@@ -137,12 +147,19 @@ int main(void)
     }
     assert(atomic_load(&live_jobs) == 4);
     int allocated = atomic_load(&allocations);
-    for (int i = 0; i < 3; i++) {
-        start = tls_now_ms();
-        assert(resolve_timed("quick.example", "443", addrs, lens, start + 1000, NULL, NULL) == MBEDTLS_ERR_NET_UNKNOWN_HOST);
-        assert(tls_now_ms() - start < 100);
-    }
+    start = tls_now_ms();
+    assert(resolve_timed("quick.example", "443", addrs, lens, start + 60, NULL, NULL) == MBEDTLS_ERR_SSL_TIMEOUT);
+    assert(tls_now_ms() - start >= 50 && tls_now_ms() - start < 500);
+    int64_t saturated_stop = tls_now_ms() + 20;
+    assert(resolve_timed("quick.example", "443", addrs, lens, tls_now_ms() + 1000, cancelled, &saturated_stop) == MBEDTLS_ERR_NET_CONNECT_FAILED);
     assert(atomic_load(&allocations) == allocated && atomic_load(&saturation_logs) == 1);
+    pthread_t releaser;
+    assert(!pthread_create(&releaser, NULL, release_later, NULL));
+    start = tls_now_ms();
+    assert(resolve_timed("quick.example", "443", addrs, lens, start + 1000, NULL, NULL) == 1);
+    assert(tls_now_ms() - start >= 100 && tls_now_ms() - start < 900);
+    assert(!pthread_join(releaser, NULL));
+    allocated++;
     release_stalled();
     assert(atomic_load(&live_jobs) == 0 && atomic_load(&frees) == allocated);
 
