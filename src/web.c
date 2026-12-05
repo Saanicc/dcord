@@ -53,7 +53,7 @@ enum { QUIT_NONE = 0, QUIT_ACTIVE = 1, QUIT_SIGNING_OUT = 2 };
 static atomic_int quitting;
 static pthread_mutex_t quit_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t quit_done = PTHREAD_COND_INITIALIZER;
-static int in_flight;
+static int in_flight, quit_pending;
 static int web_read_timeout_ms = 5000;
 
 static int64_t web_mono_ms(void)
@@ -70,6 +70,8 @@ int web_begin_quit(void)
     if (atomic_load(&quitting) == QUIT_NONE) {
         atomic_store(&quitting, QUIT_ACTIVE);
         won = 1;
+    } else if (atomic_load(&quitting) == QUIT_SIGNING_OUT) {
+        quit_pending = 1;
     }
     pthread_mutex_unlock(&quit_lock);
     return won;
@@ -87,11 +89,14 @@ static int web_begin_signout(void)
     return won;
 }
 
-static void web_finish_signout(int ok)
+static int web_finish_signout(int ok)
 {
     pthread_mutex_lock(&quit_lock);
-    atomic_store(&quitting, ok ? QUIT_ACTIVE : QUIT_NONE);
+    int quit = ok || quit_pending;
+    quit_pending = 0;
+    atomic_store(&quitting, quit ? QUIT_ACTIVE : QUIT_NONE);
     pthread_mutex_unlock(&quit_lock);
+    return quit;
 }
 
 static int request_enter(void)
@@ -1210,8 +1215,15 @@ static void handle(int c, int local)
             static const char marker[] = "{\"quitting\":true}";
             reply_raw(c, "503 Service Unavailable", "application/json", marker, sizeof marker - 1);
         } else if (core_sign_out() != 0) {
-            web_finish_signout(0);
+            int quit = web_finish_signout(0);
             refuse(c, "502 Bad Gateway", "Could not reach Discord to sign out. Try again.");
+            if (quit) {
+                close(c);
+                request_leave();
+                entered = 0;
+                web_drain_requests(5000);
+                core_quit(0);
+            }
         } else {
             web_finish_signout(1);
             reply_raw(c, "200 OK", "application/json", "{\"ok\":true}", 11);
