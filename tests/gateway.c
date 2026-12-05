@@ -50,6 +50,72 @@ static void unput(const char *dir, const char *title, const char *file)
     rmdir(path);
 }
 
+static void catalog_check(const char *json, const char *name, int found)
+{
+    for (size_t chunk = 1; chunk <= 7; chunk += 6) {
+        playing_catalog c = {.name = name};
+        char url[160];
+        size_t len = strlen(json);
+        int more = 1;
+        assert(playing_catalog_url(&c, url, sizeof url) != 0);
+        for (size_t at = 0; at < len && more; at += chunk) {
+            size_t n = len - at < chunk ? len - at : chunk;
+            more = playing_catalog_feed(&c, json + at, n);
+        }
+        assert((!more) == found);
+        assert((playing_catalog_url(&c, url, sizeof url) == 0) == found);
+        if (found) {
+            assert(strcmp(url, "https://cdn.discordapp.com/app-icons/1445160676522856458/"
+                               "251322eb2a778edc62ecce8d791e3701.png?size=512") == 0);
+            assert(playing_catalog_url(&c, url, strlen(url)) != 0);
+            assert(playing_catalog_url(&c, url, strlen(url) + 1) == 0);
+            assert(playing_catalog_feed(&c, "ignored", 7) == 0);
+        }
+    }
+}
+
+static void catalog_icons(void)
+{
+    // Reordered fields, nested values, braces, escaped quotes and escaped backslashes.
+    const char *json = "[\n{\"name\":\"earlier } [ \\\"quote\\\" \\\\ end\",\"extra\":[{\"x\":\"{\"}]},"
+                       "{\"name\":\"Grand Theft Auto VI\",\"icon_hash\":null,\"id\":\"1\"},"
+                       "{\"icon_hash\":\"251322eb2a778edc62ecce8d791e3701\","
+                       "\"aliases\":[null,42,\"GTA VI\",\"Astro's Playroom\",\"  Game\\u2122\\u00ae  \"],"
+                       "\"id\":\"1445160676522856458\",\"name\":\"Grand Theft Auto VI\"},"
+                       "{\"name\":\"Grand Theft Auto VI\",\"id\":\"2\","
+                       "\"icon_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]\n";
+    catalog_check(json, "Grand Theft Auto VI", 1);
+    catalog_check(json, "grand theft auto vi", 1);
+    catalog_check(json, "ASTRO's PLAYROOM", 1);
+    catalog_check(json, "GTA VI", 1);
+    catalog_check(json, "Game", 1);
+    catalog_check(json, " \xe2\x84\xa2Game\xc2\xae  ", 1);
+    catalog_check(json, "Missing", 0);
+    catalog_check(json, "GrandTheft Auto VI", 0); // inner spaces still matter
+    catalog_check("[{\"id\":\"1445160676522856458\",\"name\":\"Astro's Playroom\","
+                  "\"icon_hash\":\"251322eb2a778edc62ecce8d791e3701\"}]", "ASTRO's PLAYROOM", 1);
+    catalog_check("[{\"id\":\"1445160676522856458\",\"name\":\"  Game\xe2\x84\xa2\xc2\xae  \","
+                  "\"icon_hash\":\"251322eb2a778edc62ecce8d791e3701\"}]", "Game", 1);
+    const char *invalid = "[{\"name\":\"Game\",\"id\":\"1\",\"icon_hash\":\"\"},"
+                          "{\"name\":\"Game\",\"id\":\"1\",\"icon_hash\":\"251322eb2a778edc62ecce8d791e370A\"},"
+                          "{\"name\":\"Game\",\"id\":\"../1\",\"icon_hash\":\"251322eb2a778edc62ecce8d791e3701\"},"
+                          "{\"name\":\"Game\",\"id\":\"\",\"icon_hash\":\"251322eb2a778edc62ecce8d791e3701\"},"
+                          "{\"name\":\"Game\",\"id\":1,\"icon_hash\":\"251322eb2a778edc62ecce8d791e3701\"}]";
+    catalog_check(invalid, "Game", 0);
+    // Oversized matching object must be skipped; depth/string tracking must continue.
+    const char *head = "[{\"name\":\"Grand Theft Auto VI\",\"id\":\"2\","
+                       "\"icon_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"padding\":\"";
+    size_t h = strlen(head), padding = 65536;
+    char *large = malloc(h + padding + 3 + strlen(json) + 1);
+    assert(large);
+    memcpy(large, head, h);
+    memset(large + h, 'x', padding);
+    memcpy(large + h + padding, "\"},", 3);
+    strcpy(large + h + padding + 3, json + 1);
+    catalog_check(large, "Grand Theft Auto VI", 1);
+    free(large);
+}
+
 static void title_names(void)
 {
     char dir[] = "/tmp/gateway-test-XXXXXX", name[128];
@@ -268,6 +334,7 @@ int main(void)
     }
 
     title_names();
+    catalog_icons();
     char out[512];
     assert(playing_icon_url("{\"success\":true,\"metadata\":{\"icon\":\"https://cdn.example/x.png\"}}", out, sizeof out) == 0 &&
            strcmp(out, "https://cdn.example/x.png") == 0);

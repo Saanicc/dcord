@@ -183,6 +183,126 @@ int playing_store_icon(const char *page, char *out, size_t cap)
     return 0;
 }
 
+// ASCII case folding, ignoring trademark signs (also after cJSON decodes \u escapes).
+static unsigned char catalog_char(const unsigned char **p)
+{
+    while (strncmp((const char *)*p, "\xe2\x84\xa2", 3) == 0 ||
+           strncmp((const char *)*p, "\xc2\xae", 2) == 0)
+        *p += **p == 0xe2 ? 3 : 2;
+    unsigned char ch = **p;
+    if (ch)
+        (*p)++;
+    return ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch;
+}
+
+static int catalog_name(const char *a, const char *b)
+{
+    if (!a || !b)
+        return 0;
+    const unsigned char *p = (const unsigned char *)a, *q = (const unsigned char *)b;
+    unsigned char x, y;
+    do {
+        x = catalog_char(&p);
+    } while (x == ' ');
+    do {
+        y = catalog_char(&q);
+    } while (y == ' ');
+    while (x && x == y) {
+        x = catalog_char(&p);
+        y = catalog_char(&q);
+    }
+    while (x == ' ')
+        x = catalog_char(&p);
+    while (y == ' ')
+        y = catalog_char(&q);
+    return !x && !y;
+}
+
+static void catalog_object(playing_catalog *c)
+{
+    c->object[c->used] = 0;
+    cJSON *j = cJSON_Parse(c->object);
+    const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(j, "id"));
+    const char *hash = cJSON_GetStringValue(cJSON_GetObjectItem(j, "icon_hash"));
+    int match = catalog_name(c->name, cJSON_GetStringValue(cJSON_GetObjectItem(j, "name")));
+    cJSON *alias, *aliases = cJSON_GetObjectItem(j, "aliases");
+    if (cJSON_IsArray(aliases))
+        cJSON_ArrayForEach(alias, aliases)
+            match |= catalog_name(c->name, cJSON_GetStringValue(alias));
+    if (match && id && id[0] && strlen(id) < sizeof c->id && strspn(id, "0123456789") == strlen(id) &&
+        hash && strlen(hash) == 32 && strspn(hash, "0123456789abcdef") == 32) {
+        memcpy(c->id, id, strlen(id) + 1);
+        memcpy(c->hash, hash, sizeof c->hash);
+    }
+    cJSON_Delete(j);
+}
+
+int playing_catalog_feed(playing_catalog *c, const void *data, size_t len)
+{
+    const unsigned char *p = data;
+    for (size_t i = 0; i < len && !c->id[0]; i++) {
+        unsigned char ch = p[i];
+        if (!c->started) {
+            if (ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t')
+                continue;
+            c->started = 1;
+            if (ch != '[')
+                return 0;
+            c->depth = 1;
+            continue;
+        }
+        if (!c->depth)
+            continue;
+        if (!c->string && ch == '{' && c->depth == 1) {
+            c->collecting = 1;
+            c->used = 0;
+            c->oversized = 0;
+        }
+        if (c->collecting && !c->oversized) {
+            if (c->used < sizeof c->object - 1)
+                c->object[c->used++] = (char)ch;
+            else
+                c->oversized = 1;
+        }
+        if (c->string) {
+            if (c->escape)
+                c->escape = 0;
+            else if (ch == '\\')
+                c->escape = 1;
+            else if (ch == '"')
+                c->string = 0;
+        } else if (ch == '"') {
+            c->string = 1;
+        } else if (ch == '{' || ch == '[') {
+            c->depth++;
+        } else if (ch == '}' || ch == ']') {
+            c->depth--;
+            if (c->collecting && c->depth == 1) {
+                if (!c->oversized)
+                    catalog_object(c);
+                c->collecting = 0;
+            }
+        }
+    }
+    return !c->id[0];
+}
+
+int playing_catalog_url(const playing_catalog *c, char *out, size_t cap)
+{
+    static const char prefix[] = "https://cdn.discordapp.com/app-icons/", suffix[] = ".png?size=512";
+    size_t n = strlen(c->id);
+    if (!n || sizeof prefix + n + 1 + 32 + sizeof suffix - 1 > cap)
+        return -1;
+    memcpy(out, prefix, sizeof prefix - 1);
+    size_t at = sizeof prefix - 1;
+    memcpy(out + at, c->id, n);
+    at += n;
+    out[at++] = '/';
+    memcpy(out + at, c->hash, 32);
+    memcpy(out + at + 32, suffix, sizeof suffix);
+    return 0;
+}
+
 int playing_icon_url(const char *lookup_json, char *out, size_t cap)
 {
     cJSON *j = cJSON_Parse(lookup_json);
@@ -236,6 +356,16 @@ static int to_asset(const char *icon, const char *token, char *asset, size_t cap
     return ok ? 0 : -1;
 }
 
+static int catalog_allowed(const char *host)
+{
+    return strcmp(host, "discord.com") == 0;
+}
+
+static int catalog_sink(void *user, const void *data, size_t len)
+{
+    return playing_catalog_feed(user, data, len);
+}
+
 static void *look_up(void *arg)
 {
     lookup *l = arg;
@@ -260,6 +390,21 @@ static void *look_up(void *arg)
         else
             LOG("playing: no cover for %s (%d)", l->title, r.status);
         free(r.body);
+    }
+    char name[128] = "";
+    if (!asset[0] && l->title[0] && playing_title_name(APPMETA, l->title, name, sizeof name) == 0 && name[0]) {
+        playing_catalog *c = calloc(1, sizeof *c); // 64 KiB: not on this thread's stack
+        if (c) {
+            c->name = name;
+            // A matched sink deliberately stops http_get_url (which then returns -1).
+            http_get_url("https://discord.com/api/v9/applications/detectable", catalog_allowed,
+                         32ULL * 1024 * 1024, catalog_sink, c);
+            if (playing_catalog_url(c, icon, sizeof icon) == 0)
+                to_asset(icon, l->token, asset, sizeof asset);
+            else
+                LOG("playing: not in Discord catalog: %s", name);
+            free(c);
+        }
     }
     pthread_mutex_lock(&cover_lock);
     for (int i = 0; i < COVERS; i++)
