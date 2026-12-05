@@ -102,6 +102,7 @@ struct FakeTrace {
     int active_sysno = 0;
     int syscall_at = 0xa;   // where 0f 05 sits in the fake getpid stub; -1 = none
     int copyout_calls = 0;
+    bool fail_copyout = false;
 
     reg lwp1_regs{};
     fpreg lwp1_fp{};
@@ -152,6 +153,7 @@ intptr_t pt_resolve(pid_t pid, const char* nid) {
 int pt_copyout(pid_t pid, intptr_t addr, void* buf, size_t len) {
     assert(pid == kPid && addr == kSyscallGadget && len == 0x20);
     ++g.copyout_calls;
+    if (g.fail_copyout) { errno = EFAULT; return -1; }
     // mov rax, sysno; mov r10, rcx; syscall; ...
     std::uint8_t stub[0x20] = {0x48, 0xc7, 0xc0, 0x14, 0, 0, 0, 0x49, 0x89, 0xca};
     std::memset(stub + 0xa, 0xcc, sizeof stub - 0xa);
@@ -379,7 +381,13 @@ int main() {
         g.syscall_at = at;
         assert(pt_mmap(kPid, 0, 128*1024, 0, 0, -1, 0) == (at < 0 ? -1 : kFakeStack));
         assert(g.copyout_calls == 1 && g.mmap_calls == (at < 0 ? 0 : 1) && !pt_regs_dirty());
+        assert(pt_stub_syscall_at == (at < 0 ? -3 : at));
     }
+    // Execute-only code page: the read fails, the proven +0xa is used.
+    reset_fake();
+    g.fail_copyout = true;
+    assert(pt_mmap(kPid, 0, 128*1024, 0, 0, -1, 0) == kFakeStack);
+    assert(g.mmap_calls == 1 && pt_stub_syscall_at == -1 && !pt_regs_dirty());
 
     // Narrow signed arguments undergo the fixed uint64_t parameter conversion.
     reset_fake();
