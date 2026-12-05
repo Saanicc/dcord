@@ -790,9 +790,13 @@ static int take_handle(struct capture *c, intptr_t base)
 }
 
 #define STREAM_BUFFER_MAX (64u << 20)
+#define START_NO_STREAMBUF 0x80c78000u
+// v1 open worked but Start wanted a primed stream buffer (13.60-style).
+// Kept for the helper's lifetime so reopens skip the failed first Start.
+static int v1_fill;
 static int prepare_stream_buffer(struct capture *c, intptr_t base)
 {
-    if (c->abi == ABI_V1) return 0;
+    if (c->abi == ABI_V1 && !v1_fill) return 0;
     uint64_t out[2] = {0};
     if (!c->fn[AVCAP2_STREAM_BUFFER]) return 0;
     if (sl_inject_write_at(&c->ctx, base + 0x1300, out, sizeof out)) return -1;
@@ -811,7 +815,8 @@ static int prepare_stream_buffer(struct capture *c, intptr_t base)
 
 static int start_adaptive(struct capture *c, intptr_t base, uint32_t *mode, const struct start_req *req)
 {
-    for (unsigned attempt = 0; attempt < (c->abi == ABI_V1 ? 1u : START_TRIES); attempt++) {
+    unsigned tries = c->abi == ABI_V1 ? 1u : START_TRIES;
+    for (unsigned attempt = 0; attempt < tries; attempt++) {
         if (prepare_stream_buffer(c, base)) return -1;
         const int with_rate = c->abi == ABI_V1 || attempt > 0 ||
                               (winner.abi == (unsigned)c->abi && winner.bitrate_call);
@@ -825,7 +830,14 @@ static int start_adaptive(struct capture *c, intptr_t base, uint32_t *mode, cons
         int64_t rc = REMOTE(c, START, c->video);
         log_line("start: try=%u bitrate_call=%d rc=0x%llx", attempt + 1, with_rate, (unsigned long long)rc);
         if (good(rc)) { cache_save(c, with_rate); return 0; }
-        if (rc == SL_CALL_ERROR || c->abi == ABI_V1 || attempt + 1 >= START_TRIES) return -1;
+        if (rc == SL_CALL_ERROR) return -1;
+        if (attempt + 1 >= tries) {
+            // The encoder library is byte-identical on 13.00-13.60, so a firmware between
+            // them may take the v1 block yet need the 13.60 stream-buffer fill. One retry.
+            if (c->abi != ABI_V1 || v1_fill || (uint32_t)rc != START_NO_STREAMBUF) return -1;
+            v1_fill = 1; tries++;
+            log_line("start: v1 needs stream buffer; retrying");
+        }
         if (!good(REMOTE(c, CLOSE, c->video))) return -1;
         c->video_open = c->video_start_attempted = 0; c->video = 0;
         usleep(START_RETRY_US); beat();

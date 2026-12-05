@@ -531,9 +531,23 @@ pt_syscall_run(pid_t pid, int sysno, uint64_t deadline, int cleanup,
   }
   if(!addr) {
     return -1;
-  } else {
-    addr += 0xa;
   }
+  // libkernel changes on every 13.xx firmware: find the syscall
+  // instruction (0f 05) in the getpid stub instead of trusting +0xa.
+  uint8_t stub[0x20];
+  if(pt_copyout(pid, addr, stub, sizeof(stub))) {
+    return -1;
+  }
+  size_t at = 0xa;
+  if(stub[at] != 0x0f || stub[at + 1] != 0x05) {
+    for(at = 0; at + 1 < sizeof(stub); at++) {
+      if(stub[at] == 0x0f && stub[at + 1] == 0x05) break;
+    }
+    if(at + 1 >= sizeof(stub)) {
+      return -1;
+    }
+  }
+  addr += at;
 
   if(pt_getregs(pid, &bak_reg)) {
     return -1;

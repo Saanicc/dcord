@@ -299,6 +299,7 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t a[6], int save
         if (scenario == EOF_SETUP) shutdown(fake_core_fd, SHUT_WR);
         if (scenario == SLOW_SETUP) usleep(START_WAIT_MS * 1000 + 10000);
         assert(a[0] == video_handle && (saw_bitrate || adaptive_case));
+        if (start_retry == 2 && calls[START] == 1) return (int64_t)(int32_t)START_NO_STREAMBUF;
         if (start_retry && calls[START] == 1) return -1;
         saw_video_start = 1;
         if (scenario == VIDEO_START_FAIL) return -1;
@@ -518,6 +519,7 @@ static int run_helper(const struct start_req *req, struct seen *s, int *rc_out, 
 static void reset_fake(void)
 {
     force_read_pause = optional_exports = adaptive_case = start_retry = 0;
+    v1_fill = 0;
     trace_count = 0; winner = (struct avcap_cache){0};
     unlink(ABI_CACHE_PATH); unlink(ABI_CACHE_PATH ".tmp");
     atomic_store(&test_clock_offset_ms, 0);
@@ -752,11 +754,11 @@ static void first_read_pause_cases(void)
 
 static void adaptive_cases(void)
 {
-    for (int test = 0; test < 12; test++) {
+    for (int test = 0; test < 13; test++) {
         scenario = OK; reset_fake(); profile = profiles[0];
         optional_exports = test != 0 && test != 6;
-        adaptive_case = test == 0 || test == 10 ? 0 : test == 2 ? 2 : test == 4 ? 4 : test == 5 ? 5 : test == 6 ? 6 : test == 8 ? 8 : test == 9 ? 9 : test == 11 ? 11 : 1;
-        start_retry = test == 7;
+        adaptive_case = test == 0 || test == 10 || test == 12 ? 0 : test == 2 ? 2 : test == 4 ? 4 : test == 5 ? 5 : test == 6 ? 6 : test == 8 ? 8 : test == 9 ? 9 : test == 11 ? 11 : 1;
+        start_retry = test == 7 ? 1 : test == 12 ? 2 : 0;
         if (test == 3 || test == 4 || test == 5 || test == 7 || test == 8) winner.abi = ABI_V2_BUFS;
         net_fd = -1; net_dead = stop_requested = quit = 0;
         struct capture c = {.startup_deadline = now_ms() + 3000};
@@ -773,7 +775,7 @@ static void adaptive_cases(void)
             assert(!good(rc) && calls[OPEN_VIDEO] == 1 && !calls[AVCAP2_QUERY]);
         } else {
             assert(good(rc));
-            assert(c.abi == (test == 0 || test == 8 || test == 10 || test == 11 ? ABI_V1 : test == 4 ? ABI_V2_PLAIN : ABI_V2_BUFS));
+            assert(c.abi == (test == 0 || test == 8 || test == 10 || test == 11 || test == 12 ? ABI_V1 : test == 4 ? ABI_V2_PLAIN : ABI_V2_BUFS));
             if (test == 0 || test == 10) {
                 assert(trace_count == 3 && trace[0] == INITIALIZE && trace[1] == ENABLE_SCAN && trace[2] == OPEN_VIDEO);
             }
@@ -801,7 +803,10 @@ static void adaptive_cases(void)
             assert(!start_adaptive(&c, c.ctx.scratch, &mode, &profile));
             assert(calls[AVCAP2_STREAM_BUFFER] == (test == 0 || test == 8 || test == 10 || test == 11 ? 0u : test == 7 ? 2u : 1u));
             assert(calls[REMOTE_MEMSET] == (test == 0 || test == 5 || test == 8 || test == 10 || test == 11 ? 0u : test == 7 ? 2u : 1u));
-            assert(calls[BITRATE_SET] == (test == 0 || test == 7 || test == 8 || test == 10 || test == 11 ? 1u : 0u));
+            assert(calls[BITRATE_SET] == (test == 0 || test == 7 || test == 8 || test == 10 || test == 11 ? 1u : test == 12 ? 2u : 0u));
+            // v1 opened but Start wanted the 13.60 stream-buffer fill: one reopen + fill, then remembered.
+            if (test == 12) assert(calls[START] == 2 && calls[OPEN_VIDEO] == 2 && vclose == 1 && v1_fill);
+            else assert(!v1_fill);
             if (test == 0 || test == 10) {
                 const unsigned expected[] = {INITIALIZE, ENABLE_SCAN, OPEN_VIDEO, BITRATE_SET, START};
                 assert(trace_count == sizeof expected / sizeof *expected && !memcmp(trace, expected, sizeof expected));

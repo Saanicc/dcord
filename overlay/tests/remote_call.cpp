@@ -100,6 +100,8 @@ struct FakeTrace {
     reg pid_regs{};
     bool pid_in_syscall = false;
     int active_sysno = 0;
+    int syscall_at = 0xa;   // where 0f 05 sits in the fake getpid stub; -1 = none
+    int copyout_calls = 0;
 
     reg lwp1_regs{};
     fpreg lwp1_fp{};
@@ -145,6 +147,17 @@ extern "C" {
 intptr_t pt_resolve(pid_t pid, const char* nid) {
     assert(pid == kPid && nid && std::strcmp(nid, "HoLVWNanBBc") == 0);
     return kSyscallGadget;
+}
+
+int pt_copyout(pid_t pid, intptr_t addr, void* buf, size_t len) {
+    assert(pid == kPid && addr == kSyscallGadget && len == 0x20);
+    ++g.copyout_calls;
+    // mov rax, sysno; mov r10, rcx; syscall; ...
+    std::uint8_t stub[0x20] = {0x48, 0xc7, 0xc0, 0x14, 0, 0, 0, 0x49, 0x89, 0xca};
+    std::memset(stub + 0xa, 0xcc, sizeof stub - 0xa);
+    if (g.syscall_at >= 0) { stub[g.syscall_at] = 0x0f; stub[g.syscall_at + 1] = 0x05; }
+    std::memcpy(buf, stub, len);
+    return 0;
 }
 
 int pt_step_timeout(pid_t pid, unsigned timeout_ms) {
@@ -233,6 +246,7 @@ int pt_setregs(pid_t target, const struct reg* r) {
             g.pid_in_syscall = true;
             g.active_sysno = static_cast<int>(r->r_rax);
             if (g.active_sysno == SYS_mmap) {
+                assert(r->r_rip == kSyscallGadget + g.syscall_at);
                 assert(r->r_rsi == 128 * 1024);
                 assert(r->r_r8 == -1 && r->r_r9 == 0);
                 ++g.mmap_calls;
@@ -357,6 +371,15 @@ int main() {
     g.step_delay_ms = 12000;
     assert(pt_mmap(kPid, 0, 128*1024, 0, 0, -1, 0) == kFakeStack);
     assert(fake_time_ms == 12000 && !pt_regs_dirty());
+
+    // The syscall instruction is found in the getpid stub, not assumed at +0xa;
+    // a stub without one is refused before any register is touched.
+    for (int at : {0xa, 0xe, -1}) {
+        reset_fake();
+        g.syscall_at = at;
+        assert(pt_mmap(kPid, 0, 128*1024, 0, 0, -1, 0) == (at < 0 ? -1 : kFakeStack));
+        assert(g.copyout_calls == 1 && g.mmap_calls == (at < 0 ? 0 : 1) && !pt_regs_dirty());
+    }
 
     // Narrow signed arguments undergo the fixed uint64_t parameter conversion.
     reset_fake();
