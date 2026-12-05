@@ -19,6 +19,7 @@ struct TvFake
     std::atomic<bool> headset{false}, failMarker{false}, blockInit{false}, initBlocked{false};
     std::atomic<bool> holdInitCleanup{false}, initCleanupBlocked{false};
     std::atomic<int> admitted{0}, offWaiting{0}, deferred{0}, idleWait{0};
+    std::atomic<bool> holdName{false}, nameBlocked{false};
 } tv;
 void gaTestTvIdleWait(bool retry) { tv.idleWait = retry ? 2 : 1; }
 void gaTestTvCall() { ++tv.admitted; }
@@ -77,7 +78,12 @@ extern "C" int sceAudioOutSetAllMute(int value)
 extern "C" void notify_tv(int value, const char*) { tv.notices += value ? 1 : -1; }
 bool tvHeadsetOut() { return tv.headset; }
 bool tvPref() { return true; }
-std::string tvHeadsetName() { return "test headset"; }
+std::string tvHeadsetName()
+{
+    tv.nameBlocked = true;
+    while (tv.holdName) std::this_thread::yield();
+    return "test headset";
+}
 
 namespace bluev
 {
@@ -95,14 +101,28 @@ constexpr int kNothing = static_cast<int>(0x81950002u);
 struct Fake final : IAvcap2
 {
     std::atomic<int> inits{0}, terms{0}, opens{0}, closes{0}, starts{0}, stops{0};
-    std::atomic<int> mode{0};        // 0 records, 1 read error, 2 nothing new
+    std::atomic<int> mode{0};        // 0 records, 1 read error, 2 nothing new, 3 oversized length
     std::atomic<int> failInits{0};   // Initialize fails this many times first
     std::atomic<int> initDelayMs{0}; // Initialize takes this long (a start in flight)
     std::atomic<unsigned> seq{0};
+    std::atomic<int> silentReads{0};
     std::atomic<long long> lastRead{0};
+    std::mutex progressMutex;
+    std::condition_variable progress;
+    void advance(std::atomic<int>& counter)
+    {
+        std::lock_guard<std::mutex> lock(progressMutex);
+        ++counter;
+        progress.notify_all();
+    }
+    template <class F> bool waitProgress(F ready)
+    {
+        std::unique_lock<std::mutex> lock(progressMutex);
+        return progress.wait_for(lock, std::chrono::seconds(10), ready);
+    }
     int initialize() override
     {
-        inits++;
+        advance(inits);
         if (initDelayMs > 0)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(initDelayMs.load()));
@@ -116,28 +136,28 @@ struct Fake final : IAvcap2
     }
     int terminate() override
     {
-        terms++;
+        advance(terms);
         return 0;
     }
     int openAudio(void** handle) override
     {
-        opens++;
+        advance(opens);
         *handle = this;
         return 0;
     }
     int close(void*) override
     {
-        closes++;
+        advance(closes);
         return 0;
     }
     int start(void*) override
     {
-        starts++;
+        advance(starts);
         return 0;
     }
     int stop(void*) override
     {
-        stops++;
+        advance(stops);
         return 0;
     }
     int readAudio(void*, float* buffer, std::uint32_t maxBytes) override
@@ -149,10 +169,17 @@ struct Fake final : IAvcap2
         }
         if (mode == 2)
         {
+            advance(silentReads);
             return kNothing;
         }
+        if (mode == 3) return static_cast<int>(maxBytes) + 8;
         assert(maxBytes >= 480 * 8);
-        const unsigned s = seq++;
+        unsigned s;
+        {
+            std::lock_guard<std::mutex> lock(progressMutex);
+            s = seq++;
+            progress.notify_all();
+        }
         for (int i = 0; i < 480; i++)
         {
             buffer[2 * i] = static_cast<float>(s);
@@ -216,6 +243,67 @@ bool increasing(const std::vector<unsigned>& v)
 namespace {
 struct GameAudioTest
 {
+    static bool coherentRecovery(GameAudio& game, Fake& lib)
+    {
+        std::lock_guard<std::mutex> lock(game.m_mutex);
+        if (game.m_state != GameAudio::State::Open || game.m_opens < 3) return false;
+        assert(lib.terms >= 2 && lib.inits == lib.terms + 1);
+        return true;
+    }
+    static void staleMuteNotice()
+    {
+        Fake lib;
+        tv.idleWait = 0;
+        GameAudio game(lib, [] { return true; }, quick());
+        assert(until([] { return tv.idleWait != 0; }));
+        std::unique_lock<std::mutex> lock(game.m_mutex);
+        game.m_tvDirectory = "test-data";
+        game.m_tvAppReady = true;
+        game.m_slot[0].used = game.m_slot[0].headset = true;
+        game.m_slot[0].active = Clock::now();
+        tv.headset = true;
+        tv.holdName = true; tv.nameBlocked = false;
+        const int notices = tv.notices;
+        lock.unlock();
+        std::thread mute([&] {
+            std::unique_lock<std::mutex> held(game.m_mutex);
+            game.tvMute(held);
+        });
+        assert(until([] { return tv.nameBlocked.load(); }));
+        game.tvOff(true);
+        assert(tv.marker == 0 && tv.notices == notices);
+        tv.holdName = false;
+        mute.join();
+        assert(tv.notices == notices && !game.m_tvNoticed);
+        tv.headset = false;
+    }
+    static void recoveryAfterFailedInit()
+    {
+        for (bool failUnmute : {false, true})
+        {
+            Fake lib;
+            tv.idleWait = 0;
+            GameAudio game(lib, [] { return true; }, quick());
+            assert(until([] { return tv.idleWait != 0; }));
+            std::unique_lock<std::mutex> lock(game.m_mutex);
+            game.m_tvDirectory = "test-data";
+            game.m_tvAppReady = true;
+            game.m_tvRecover = game.m_tvMayMuted = game.m_tvMuted = true;
+            tv.marker = 1; tv.initFailures = 1;
+            tv.unmuteRc = failUnmute ? -1 : 0;
+            const int calls = tv.calls;
+            game.tvMute(lock);
+            assert(tv.calls == calls + 1 && tv.marker == (failUnmute ? 1 : 0));
+            assert(game.m_tvMayMuted == failUnmute);
+            if (failUnmute)
+            {
+                tv.unmuteRc = 0;
+                game.m_tvInitRetryAt = Clock::time_point();
+                game.tvMute(lock);
+                assert(tv.marker == 0 && !game.m_tvMayMuted);
+            }
+        }
+    }
     static void holderless_uncertain_mute()
     {
         Fake lib;
@@ -353,8 +441,8 @@ int main()
         assert(done && tv.marker == 0 && tv.calls == calls + 1);
         cases++;
     }
-    // Recovery and quit both queue while init holds the call lock. A failed recovery
-    // must not turn quit into a mute; even a failed final init must attempt unmute.
+    // Recovery and quit both queue while init holds the call lock. Recovery
+    // attempts unmute even after failed init; quit must not issue a late mute.
     for (bool ready : {true, false})
     for (int failures : {0, 1, 2})
     {
@@ -376,8 +464,9 @@ int main()
         quit.join();
         assert(tv.marker == 0 && tv.calls == calls + 1);
         assert(tv.muted == muted); // no late mute, including after failed recovery
-        assert(tv.inits == inits + (failures ? 2 : 1));
-        assert(tv.initFailures == 0); // failures == 2 reaches the final-init fallback
+        assert(tv.inits == inits + 1);
+        assert(tv.initFailures == std::max(0, failures - 1));
+        tv.initFailures = 0;
         g.tvOff(true);
         assert(tv.calls == calls + 1);
         cases++;
@@ -715,9 +804,9 @@ int main()
         GameAudio g(lib, [] { return true; }, quick());
         const int id = g.acquire();
         assert(until([&] { return g.live(); }));
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        assert(lib.waitProgress([&] { return lib.seq >= 1; }));
         lib.mode = 2;
-        assert(until([&] { return lib.opens >= 2 || lib.terms >= 1; }, 2000)); // after stallMs 300
+        assert(lib.waitProgress([&] { return lib.terms >= 1; })); // after stallMs 300
         lib.mode = 0;
         assert(until([&] { return g.live() && lib.opens >= 2; }));
         g.release(id);
@@ -730,13 +819,15 @@ int main()
         GameAudio g(lib, [] { return true; }, o);
         const int headset = g.acquire(), golive = g.acquire();
         assert(until([&] { return g.live(); }));
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        assert(lib.waitProgress([&] { return lib.seq >= 1; }));
         lib.mode = 2; // Go Live's session reset the capture: silence from here
+        assert(lib.waitProgress([&] { return lib.silentReads >= 1; }));
         g.release(golive);
-        assert(until([&] { return lib.terms >= 1; }, 2000));
+        assert(lib.waitProgress([&] { return lib.terms >= 1; }));
+        const unsigned before = lib.seq;
         lib.mode = 0;
-        assert(until([&] { return g.live() && lib.opens == 2; }));
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        assert(lib.waitProgress([&] { return lib.seq >= before + 5; }));
+        assert(g.live() && lib.opens == 2);
         assert(drain(g, headset).size() > 3);
         g.release(headset);
         cases++;
@@ -751,8 +842,7 @@ int main()
         o.firstMs = 100;
         GameAudio g(lib, [] { return true; }, o);
         const int id = g.acquire();
-        assert(until([&] { return lib.opens >= 3; }, 3000));
-        assert(lib.terms >= 2 && lib.inits == lib.terms + (g.live() ? 1 : 0));
+        assert(until([&] { return GameAudioTest::coherentRecovery(g, lib); }, 10000));
         lib.mode = 0; // and when sound comes it stays
         assert(until([&] { return g.live() && lib.opens >= 3; }));
         const int opens = lib.opens;
@@ -910,6 +1000,18 @@ int main()
         g.release(id);
         cases++;
     }
+    {
+        Fake lib;
+        bluev::AvcapCapture capture(lib);
+        assert(capture.start());
+        lib.mode = 3;
+        float buffer[2] = {1, 2};
+        assert(capture.read(buffer, sizeof buffer) == -1);
+        assert(buffer[0] == 1 && buffer[1] == 2);
+        capture.close();
+    }
+    GameAudioTest::staleMuteNotice();
+    GameAudioTest::recoveryAfterFailedInit();
     std::printf("PASS: game audio owner: %d cases (acquire/release order, one Terminate, reopen, bounded queues, verify)\n", cases);
     return 0;
 }

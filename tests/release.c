@@ -447,7 +447,9 @@ static void makefile_hardening_and_ffmpeg(const char *directory, const char *cwd
 
     // R0-10: capture, overlay, and controller-audio PS5 targets use hardening and omit -g.
     assert(run_sh_capture("make --no-print-directory -C capture -B -n PS5_PAYLOAD_SDK=/fake/sdk build/dcord-capture.elf", &out) == 0);
-    assert_ps5_compile_flags(out, 1, 1);
+    // R0-21: the separate -MM pass tracks all four translation units before
+    // the original compile/link command. Both compiler invocations retain hardening.
+    assert_ps5_compile_flags(out, 1, 2);
     free(out);
 
     assert(run_sh_capture("make --no-print-directory -C overlay -B -n PS5_PAYLOAD_SDK=/fake/sdk "

@@ -60,6 +60,23 @@ is capped at 1 MiB. Directory/file conflicts are modeled; other filesystem failu
 permissions, installation, journal recovery and networking are outside coverage. No updater lifecycle
 function is called. BlueV logging is a no-op host stub; no parser is stubbed.
 
+## R20-3 timeout investigation
+
+Recovered `fuzz-core_json-1` from [run 46889354105](https://github.com/abhi245y/dcord/actions/runs/46889354105),
+artifact 15609431727. Its ZIP SHA-256 matches GitHub's recorded digest
+`3a0bf91e7e0f62b11bf165922821fb283552a6e86f25c5513a7686c15d02429a`.
+The exact 17,750-byte input is now a `core_json` corpus seed named
+`timeout-b40b8e45201a3d7ba47c5818d369f42aa86c0dc4` (SHA-256
+`635a7e013f10dc07da47a466c5a45762c44f98e18e35bd0870e699ee5e47526a`).
+
+Source tracing isolates `readable()`'s Markdown-link pass: mention expansion yields
+about 1.6 MB with 19,976 `[` characters and no `](` delimiter. Each opening previously
+rescanned the remaining suffix, totaling about 16 GB of search ranges. Appending
+`](x)` or `\n](http://x)` to the message keeps the old delimiter guards from firing;
+`timeout-late-non-http` and `timeout-late-newline` retain those mutations as seeds.
+Link stripping now skips messages over 16 KiB after mention expansion (Discord caps
+messages at 4,000 characters), so the quadratic pass only runs on bounded input.
+
 ## Open coverage
 
 `third_party/bluev/src/core/bluetooth/bt_stack_events.cpp` is **not covered** by a

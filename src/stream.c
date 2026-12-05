@@ -52,6 +52,7 @@ typedef struct {
     int64_t seq_ack, hb_ms, next_hb, hb_sent;
     int hb_acked, healthy, announced;
     int dave_version, pending_version, dave_ready;
+    int readds; // consecutive MLS re-add requests, capped at three
     DAVESessionHandle dave;
     DAVEEncryptorHandle enc;
     uint8_t ext_sender[512];
@@ -849,6 +850,7 @@ static void users_remove(conn *c, const char *id)
 
 static void dave_ready(conn *c)
 {
+    c->readds = 0;
     pthread_mutex_lock(&mlock);
     c->dave_ready = 1;
     update_media(c);
@@ -907,7 +909,11 @@ static void on_binary(conn *c, const uint8_t *msg, size_t len)
         pthread_mutex_unlock(&mlock);
         LOG("stream: DAVE %s %s", b.op == 29 ? "commit" : "welcome", failed ? "failed" : "ok");
         if (failed) {
-            send_plain(c, voice_json_transition(31, tid));
+            if (c->readds < 3) {
+                c->readds++;
+                send_plain(c, voice_json_transition(31, tid));
+            } else
+                LOG("stream: DAVE keeps failing, no more re-adds (nothing is sent until a group forms)");
             return;
         }
         if (tid)
@@ -978,6 +984,7 @@ static int on_text(conn *c, const char *json)
                 daveSessionDestroy(c->dave);
             c->dave = NULL;
             c->dave_ready = 0;
+            c->readds = 0; // a new epoch gets its own re-add budget
             dave_start(c, (int)num(d, "protocol_version"));
             update_media(c);
             pthread_mutex_unlock(&mlock);

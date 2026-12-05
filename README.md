@@ -134,8 +134,9 @@ make deploy PS5_HOST=<ps5-ip>    # stop the running core and send a development 
 make stop PS5_HOST=<ps5-ip>
 ```
 
-Copy `app/dist/PPSA99072` to the console for app changes. A development core also answers
-`/api/state` and `make stop` from your LAN; a release core answers only the app.
+Copy `app/dist/PPSA99072` to the console for app changes. LAN access to `/api/state` and `make stop` requires
+`CORE_LAN=1`, enabled by `make deploy`. Ordinary development builds default to
+`CORE_LAN=0` and answer only the app, as release builds do.
 
 ### Contributing
 
