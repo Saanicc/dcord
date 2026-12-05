@@ -26,6 +26,7 @@ static int worker_clock_gettime(clockid_t clock,timespec* out){
 #include <algorithm>
 static unsigned attaches,detaches,invokes,prior_calls,object_inits,setter_calls,getter_calls,ctor_calls;
 static int scenario;
+static int abi_case;
 static void* ptr(unsigned n){return reinterpret_cast<void*>(std::uintptr_t(n));}
 // class and method identities used by the fake registry
 enum :unsigned {c_application=3,c_layer=4,c_scene=5,c_widget=30,c_panel=31,c_label=32,c_uifont=33,c_uicolor=34,
@@ -91,12 +92,13 @@ static void* find_method(void* c,const char* name,int count){
     for(auto&d:table)if(d.cls==id_of(c)&&!std::strcmp(d.name,name)&&d.params==count)return ptr(d.id);
     return nullptr;}
 static void* method_sig(void* m){return m;}
-static int instance(void* m){auto d=def_of(id_of(m));return d&&!d->stat;}
-static unsigned parameters(void* m){auto d=def_of(id_of(m));return d?unsigned(d->params):0;}
+static int instance(void* m){if(abi_case==4&&id_of(m)==m_getdata)return 1;auto d=def_of(id_of(m));return d&&!d->stat;}
+static unsigned parameters(void* m){if(abi_case==11&&id_of(m)==m_getdata)return 2;auto d=def_of(id_of(m));return d?unsigned(d->params):0;}
 static void* return_type(void* m){
+    if(abi_case==12&&id_of(m)==m_getdata)return ptr(t_class);
     auto d=def_of(id_of(m));if(!d)return nullptr;
     return d->ret==1?ptr(t_void):d->ret==0x11?ptr(t_value):ptr(t_class);}
-static int type_kind(void* t){if(scenario==4)return 0;return t==ptr(t_void)?1:t==ptr(t_value)?0x11:0x12;}
+static int type_kind(void* t){if(scenario==4)return 0;return t==ptr(t_void)?1:(t==ptr(t_value)||t==ptr(903))?0x11:0x12;}
 static void record_set(void* self){
     ++setter_calls;
     if(!pending_prop.empty()){property_sets.push_back({pending_prop,self});pending_prop.clear();}}
@@ -210,11 +212,39 @@ static void* class_property(void*,const char* name){
 static void* property_getter(void* prop){auto it=prop_accessors.find(prop);return it==prop_accessors.end()?nullptr:it->second.first;}
 static void* property_setter(void* prop){auto it=prop_accessors.find(prop);return it==prop_accessors.end()?nullptr:it->second.second;}
 static void* unbox(void* obj){assert(obj);return obj;}
-// Reflection (describe_types): the fake has no types, so the log says "?".
+// Reflection: boxed field offsets, exact managed type names and optional value sizes.
 static void* iter_none(void*,void**){return nullptr;}
 static const char* name_none(void*){return nullptr;}
-static void* one_none(void*){return nullptr;}
-static unsigned offset_none(void*){return 0;}
+static void* signature_param(void* m,void** iter){
+    if(*iter)return nullptr;*iter=ptr(1);
+    if(id_of(m)==m_getdata)return ptr(abi_case==3?902:901);
+    if(accessor_name.count(m)&&(accessor_name[m]=="BackgroundColor"||accessor_name[m]=="TextColor"||accessor_name[m]=="FilterColor"))return ptr(903);
+    return nullptr;
+}
+static const char* type_name_fake(void* type){
+    switch(id_of(type)){
+    case t_value:return abi_case==5?"Other.Value":"Sce.PlayStation.Core.Input.GamePadData";
+    case 901:return "System.Int32";case 902:return "System.Single";case 903:return "Sce.PlayStation.PUI.UIColor";
+    default:return nullptr;}
+}
+static void* class_type_fake(void* type){return type==ptr(t_value)?ptr(904):type==ptr(903)?ptr(c_uicolor):nullptr;}
+static void* class_fields_fake(void* klass,void** iter){
+    unsigned i=id_of(*iter);*iter=ptr(i+1);
+    if(klass==ptr(c_uicolor)&&i<4)return ptr(910+i);
+    if(klass==ptr(904)&&i<9)return ptr(920+i);
+    return nullptr;
+}
+static const char* field_name_fake(void* field){
+    static const char* rgba[]={"R","G","B","A"};
+    static const char* pad[]={"skip","buttons","prev","down","up","lx","ly","rx","ry"};
+    if(abi_case==13&&field==ptr(910))return "red";
+    unsigned id=id_of(field);return id>=910&&id<914?rgba[id-910]:id>=920&&id<929?pad[id-920]:nullptr;
+}
+static void* field_type_fake(void* field){return ptr(id_of(field)<914||id_of(field)>=925?902:901);}
+static unsigned offset_fake(void* field){
+    unsigned id=id_of(field);return 16+(id>=920?id-920:id-910)*4+(abi_case==7&&id==910?4:0);
+}
+static int value_size_fake(void* klass,unsigned*){if(abi_case==8)return 0;if(abi_case==9)return -1;return klass==ptr(904)?(abi_case==1?40:36):abi_case==2?24:abi_case==10?12:abi_case==6?16:20;}
 // The system menu's hold (hold_game/release_game): who has focus, and the impose flag.
 static int focus_now=0x60000001,impose_now=0,big_app_result=0x60000001;
 static int focus_rc=0,impose_rc=0;
@@ -282,12 +312,13 @@ static void bind(){
         reinterpret_cast<std::uintptr_t>(&unbox),reinterpret_cast<std::uintptr_t>(&mprotect_fake),reinterpret_cast<std::uintptr_t>(&mmap_fake),
         reinterpret_cast<std::uintptr_t>(&munmap_fake),reinterpret_cast<std::uintptr_t>(&object_class_fake),
         reinterpret_cast<std::uintptr_t>(&class_name_fake),reinterpret_cast<std::uintptr_t>(&class_parent_fake),
-        reinterpret_cast<std::uintptr_t>(&iter_none),reinterpret_cast<std::uintptr_t>(&name_none),
-        reinterpret_cast<std::uintptr_t>(&one_none),reinterpret_cast<std::uintptr_t>(&iter_none),
-        reinterpret_cast<std::uintptr_t>(&name_none),reinterpret_cast<std::uintptr_t>(&one_none),
-        reinterpret_cast<std::uintptr_t>(&offset_none),reinterpret_cast<std::uintptr_t>(&iter_none),
+        reinterpret_cast<std::uintptr_t>(&signature_param),reinterpret_cast<std::uintptr_t>(&type_name_fake),
+        reinterpret_cast<std::uintptr_t>(&class_type_fake),reinterpret_cast<std::uintptr_t>(&class_fields_fake),
+        reinterpret_cast<std::uintptr_t>(&field_name_fake),reinterpret_cast<std::uintptr_t>(&field_type_fake),
+        reinterpret_cast<std::uintptr_t>(&offset_fake),reinterpret_cast<std::uintptr_t>(&iter_none),
         reinterpret_cast<std::uintptr_t>(&name_none),
         reinterpret_cast<std::uintptr_t>(&iter_none),reinterpret_cast<std::uintptr_t>(&name_none),
+        reinterpret_cast<std::uintptr_t>(&value_size_fake),
         reinterpret_cast<std::uintptr_t>(&big_app_fake),reinterpret_cast<std::uintptr_t>(&impose_fake),
         reinterpret_cast<std::uintptr_t>(&focus_fake),
         0,0,0,0,0,0,0,0,
@@ -401,6 +432,39 @@ int main(){
         const char* root;
         ~TempGuard(){remove_flat_dir(test_ipc_dir);remove_flat_dir(test_log_dir);(void)rmdir(root);}
     } temp_guard{test_root};
+    // Only definite size/signature mismatches refuse before hook preparation.
+    scenario=0;reset_runtime();bind();
+    for(abi_case=0;abi_case<=13;abi_case++){
+        assert(validate_paddata_abi(ptr(m_getdata))==(abi_case!=1&&abi_case!=4&&abi_case!=11&&abi_case!=12));
+        assert(!pad_hook_store.target&&!pad_hook_store.was_installed);
+        class_panel=ptr(c_panel);
+        assert(validate_uicolor_abi()==(abi_case!=2&&abi_case!=10));
+    }
+    for(int mismatch:{1,2,4,10,11,12}){
+        abi_case=mismatch;reset_runtime();bind();request.mode=Mode::Widget;
+        assert(run()==State::Refused);
+        assert(!update_hook_store.was_installed&&!pad_hook_store.was_installed);
+    }
+    abi_case=0;
+    request.functions[ClassValueSize]=0;
+    assert(validate_paddata_abi(ptr(m_getdata))&&validate_uicolor_abi());
+    request.mode=Mode::Widget;
+    assert(resolve_update_methods()); // Missing optional size API preserves the old path.
+    for(int warning:{3,5,7,8,9,13}){
+        abi_case=warning;reset_runtime();bind();request.mode=Mode::Widget;
+        assert(resolve_update_methods());
+    }
+    char abi_log_path[256];assert(path(abi_log_path,sizeof abi_log_path,test_log_dir,"overlay-worker.log"));
+    FILE* abi_log=std::fopen(abi_log_path,"r");assert(abi_log);
+    char abi_line[1024];bool pad_warning=false,color_warning=false,pad_unknown=false,color_unknown=false;
+    while(std::fgets(abi_line,sizeof abi_line,abi_log)){
+        pad_warning|=std::strstr(abi_line,"ABI warning: GamePad.GetData")!=nullptr;
+        color_warning|=std::strstr(abi_line,"ABI warning: UIColor")!=nullptr;
+        pad_unknown|=std::strstr(abi_line,"ABI GamePadData unverified")!=nullptr;
+        color_unknown|=std::strstr(abi_line,"ABI UIColor unverified")!=nullptr;
+    }
+    std::fclose(abi_log);assert(pad_warning&&color_warning&&pad_unknown&&color_unknown);
+    abi_case=0;reset_runtime();bind();
     relay_lifecycle();
     // Resolver refusal paths (mode Resolve).
     for(scenario=0;scenario<=5;++scenario){reset_runtime();bind();
@@ -937,7 +1001,7 @@ int main(){
         assert(log_dropped.load()==0);
         for(const auto& slot:log_slots)assert(slot.state.load()==0);
     }
-    // R9-26: failed install_pad_hook in Widget mode must fail (Refused) and unwind Update hook.
+    // Missing GetData is refused in preflight, before Update or pad patches.
     {scenario=23;reset_runtime();bind();request.mode=Mode::Widget;
         hook_code_size=std::size_t(sysconf(_SC_PAGESIZE));
         hook_code_page=mmap(nullptr,hook_code_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -948,9 +1012,9 @@ int main(){
         assert(mprotect(hook_code_page,hook_code_size,PROT_READ|PROT_EXEC)==0);
         State result=run();
         assert(result==State::Refused);
-        assert(update_hook_store.was_installed&&!update_hook_store.installed);
+        assert(!update_hook_store.was_installed&&!pad_hook_store.was_installed);
         assert(!enabled.load()&&!input_enabled.load());
-        assert(std::memcmp(hook_code_page,update_hook_store.before,16)==0);
+        assert(std::memcmp(hook_code_page,fake_code,16)==0);
         if(update_hook_store.trampoline)munmap(update_hook_store.trampoline,update_hook_store.page_size);
         munmap(hook_code_page,hook_code_size);
         hook_code_page=nullptr;hook_code_size=0;

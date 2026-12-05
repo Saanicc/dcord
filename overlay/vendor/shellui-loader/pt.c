@@ -518,6 +518,10 @@ pt_call(pid_t pid, intptr_t addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
   return res.value;
 }
 
+// Last getpid-stub result, logged by the parent: offset of 0f 05,
+// -1 = stub unreadable (used +0xa), -3 = no syscall found, -2 = not run.
+int pt_stub_syscall_at = -2;
+
 static int
 pt_syscall_run(pid_t pid, int sysno, uint64_t deadline, int cleanup,
                const uint64_t args[6], pt_call_result* out) {
@@ -531,9 +535,28 @@ pt_syscall_run(pid_t pid, int sysno, uint64_t deadline, int cleanup,
   }
   if(!addr) {
     return -1;
-  } else {
-    addr += 0xa;
   }
+  // libkernel changes on every 13.xx firmware: find the syscall
+  // instruction (0f 05) in the getpid stub instead of trusting +0xa.
+  // Code pages may be execute-only: if the read fails, keep the proven
+  // +0xa. Refuse only when the bytes were read and hold no syscall.
+  uint8_t stub[0x20];
+  size_t at = 0xa;
+  if(pt_copyout(pid, addr, stub, sizeof(stub))) {
+    pt_stub_syscall_at = -1;
+  } else {
+    if(stub[at] != 0x0f || stub[at + 1] != 0x05) {
+      for(at = 0; at + 1 < sizeof(stub); at++) {
+        if(stub[at] == 0x0f && stub[at + 1] == 0x05) break;
+      }
+      if(at + 1 >= sizeof(stub)) {
+        pt_stub_syscall_at = -3;
+        return -1;
+      }
+    }
+    pt_stub_syscall_at = (int)at;
+  }
+  addr += at;
 
   if(pt_getregs(pid, &bak_reg)) {
     return -1;

@@ -124,13 +124,16 @@ static int login(char *token, size_t cap)
 }
 
 // POST /api/signout (web.c). Discord ends the session first, so the token is dead even
-// if a copy was taken; only then does the console forget it. -1 when Discord could not
-// be told: the session stays, so the sign-in is never left alive but unknown here.
+// if a copy was taken; only then does the console forget it. No token succeeds locally.
+// -1 when Discord could not be told: the session stays, so the sign-in is never left
+// alive but unknown here.
 int core_sign_out(void)
 {
     stream_golive(0, NULL); // restore capture before logout can tear down the session
     char token[256];
     chat_token(token, sizeof token);
+    if (!token[0]) // already signed out: only the local files need forgetting
+        return 0;
     http_response r = http_post_json("/auth/logout", "{\"provider\":null,\"voip_provider\":null}", token);
     free(r.body);
     LOG("sign out: Discord answered %d", r.status);

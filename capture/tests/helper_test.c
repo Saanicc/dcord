@@ -9,6 +9,10 @@
 #define LOCK_PATH "./helper-test.lock"
 #define LOG_PATH "./helper-test.log"
 #define LOG_PREV_PATH "./helper-test.prev.log"
+#define OPEN_RETRIES 3u
+#define OPEN_RETRY_US 1000u
+#define START_TRIES 2u
+#define START_RETRY_US 1000u
 #define NO_PICTURE_MS 1200u
 #define MODE_WAIT_MS 700u
 #define MODE_POLL_MS 2u
@@ -68,6 +72,8 @@ enum scenario { OK, VIDEO_OPEN_FAIL, VIDEO_START_FAIL, BAD_HEADERS, VIDEO_OVERSI
                 RECOVER_NOTHING_ALWAYS, RECOVER_WINDOW_ELAPSED, RECOVER_WINDOW_EXHAUSTED,
                 RECOVER_LAST = RECOVER_WINDOW_EXHAUSTED };
 static enum scenario scenario;
+static int optional_exports, adaptive_case, start_retry;
+static unsigned trace[256], trace_count;
 static int force_read_pause;
 static uint32_t forced_pause_mode;
 static uint8_t scratch[0x4000], video_mem[FRAME_CAP];
@@ -123,6 +129,13 @@ intptr_t sl_resolve_in(pid_t pid, const char *module, const char *name)
         if (!strcmp(name, symbols[i])) return i + 1;
     assert(0); return 0;
 }
+intptr_t sl_resolve_nid_in(pid_t pid, const char *module, const char *nid)
+{
+    assert(pid == 123 && !strcmp(module, "libSceAvcap2.sprx"));
+    const char *nids[] = {"RW88AiwmL+Y", "yN0w4tWivqs", "j7ClJpPRVQI"};
+    for (unsigned i = 0; i < 3; i++) if (!strcmp(nid, nids[i])) return optional_exports ? AVCAP2_STATUS + i + 1 : 0;
+    assert(0); return 0;
+}
 int sl_inject_read_at(sl_inject *ctx, intptr_t address, void *out, size_t n)
 {
     assert(ctx->attached && !ctx->running);
@@ -156,6 +169,7 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t a[6], int save
     unsigned id = (unsigned)fn - 1;
     assert(id < FUNCTION_COUNT);
     calls[id]++;
+    if (trace_count < sizeof trace / sizeof *trace) trace[trace_count++] = id;
     switch (id) {
     case MODE:
         if (force_read_pause && error_fired) {
@@ -233,7 +247,32 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t a[6], int save
         break;
     case CLEAR_CALLBACK: assert(!arbitrator_running); break;
     case ENABLE_SCAN: if (scenario == ENABLE_SCAN_FAIL) return -1; break;
+    case AVCAP2_STATUS: break;
+    case AVCAP2_QUERY:
+        if (adaptive_case == 4) return -1;
+        memset((void *)(uintptr_t)a[1], 0x11, 0x20);
+        memset((void *)(uintptr_t)a[2], 0x22, 0x20); break;
+    case AVCAP2_STREAM_BUFFER:
+        *(uint64_t *)(uintptr_t)a[1] = (uintptr_t)video_mem;
+        *(uint64_t *)(uintptr_t)a[2] = adaptive_case == 5 ? STREAM_BUFFER_MAX + 1ull : sizeof video_mem;
+        break;
+    case REMOTE_MEMSET:
+        assert(a[0] == (uintptr_t)video_mem && a[1] == 0x80 && a[2] == sizeof video_mem);
+        memset(video_mem, 0x80, sizeof video_mem); return a[0];
     case OPEN_VIDEO:
+        if (adaptive_case) {
+            unsigned size = le32(scratch + 8);
+            if (adaptive_case == 11 && calls[OPEN_VIDEO] <= 2) return (int32_t)OPEN_BUSY;
+            if (adaptive_case == 2 || ((adaptive_case == 1 || adaptive_case == 4) && size == 0x2e0)) return (int32_t)OPEN_BUSY;
+            if (adaptive_case == 6 || (adaptive_case == 8 && size == 0x2e8) ||
+                (adaptive_case == 9 && size == 0x2e0)) return -1;
+            if (size == 0x2e8) {
+                assert(!le32(scratch + 0x238) && !le32(scratch + 0x23c));
+                assert(le32(scratch + 0xdc) == 0x23);
+                assert(le32(scratch + 0x1b8) == (adaptive_case == 4 ? 0u : 0x11111111u));
+            }
+            *(uint64_t *)(uintptr_t)a[0] = video_handle; break;
+        }
         if (scenario == RECOVER_ZERO_MODE && attachments > 1) {
             // Neither the stray sample nor a partial stable run may reopen the encoder.
             assert(now_ms() - pause_zero_since >= RECOVERY_ZERO_PAUSE_MS);
@@ -259,7 +298,9 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t a[6], int save
         if (scenario == STOP_SETUP) send_simple(fake_core_fd, CAP_STOP);
         if (scenario == EOF_SETUP) shutdown(fake_core_fd, SHUT_WR);
         if (scenario == SLOW_SETUP) usleep(START_WAIT_MS * 1000 + 10000);
-        assert(a[0] == video_handle && saw_bitrate);
+        assert(a[0] == video_handle && (saw_bitrate || adaptive_case));
+        if (start_retry == 2 && calls[START] == 1) return (int64_t)(int32_t)START_NO_STREAMBUF;
+        if (start_retry && calls[START] == 1) return -1;
         saw_video_start = 1;
         if (scenario == VIDEO_START_FAIL) return -1;
         break;
@@ -477,7 +518,10 @@ static int run_helper(const struct start_req *req, struct seen *s, int *rc_out, 
 
 static void reset_fake(void)
 {
-    force_read_pause = 0;
+    force_read_pause = optional_exports = adaptive_case = start_retry = 0;
+    v1_fill = 0;
+    trace_count = 0; winner = (struct avcap_cache){0};
+    unlink(ABI_CACHE_PATH); unlink(ABI_CACHE_PATH ".tmp");
     atomic_store(&test_clock_offset_ms, 0);
     memset(scratch, 0xab, sizeof scratch);
     memset(calls, 0, sizeof calls);
@@ -708,11 +752,93 @@ static void first_read_pause_cases(void)
     force_read_pause = 0;
 }
 
+static void adaptive_cases(void)
+{
+    for (int test = 0; test < 13; test++) {
+        scenario = OK; reset_fake(); profile = profiles[0];
+        optional_exports = test != 0 && test != 6;
+        adaptive_case = test == 0 || test == 10 || test == 12 ? 0 : test == 2 ? 2 : test == 4 ? 4 : test == 5 ? 5 : test == 6 ? 6 : test == 8 ? 8 : test == 9 ? 9 : test == 11 ? 11 : 1;
+        start_retry = test == 7 ? 1 : test == 12 ? 2 : 0;
+        if (test == 3 || test == 4 || test == 5 || test == 7 || test == 8) winner.abi = ABI_V2_BUFS;
+        net_fd = -1; net_dead = stop_requested = quit = 0;
+        struct capture c = {.startup_deadline = now_ms() + 3000};
+        assert(!sl_inject_begin("SceRemotePlay", &c.ctx));
+        assert(!bind_functions(&c));
+        assert(good(REMOTE(&c, INITIALIZE))); c.initialized = 1;
+        uint32_t mode = 0x30;
+        int64_t rc = open_adaptive(&c, c.ctx.scratch, &mode, &profile);
+        if (test == 2) {
+            assert((uint32_t)rc == OPEN_BUSY && calls[OPEN_VIDEO] == 2 + OPEN_RETRIES);
+            // Primary exhausted its retries before the single V2 attempt.
+            assert(c.abi == ABI_V2_BUFS && calls[AVCAP2_QUERY] == 1);
+        } else if (test == 6) {
+            assert(!good(rc) && calls[OPEN_VIDEO] == 1 && !calls[AVCAP2_QUERY]);
+        } else {
+            assert(good(rc));
+            assert(c.abi == (test == 0 || test == 8 || test == 10 || test == 11 || test == 12 ? ABI_V1 : test == 4 ? ABI_V2_PLAIN : ABI_V2_BUFS));
+            if (test == 0 || test == 10) {
+                assert(trace_count == 3 && trace[0] == INITIALIZE && trace[1] == ENABLE_SCAN && trace[2] == OPEN_VIDEO);
+            }
+            if (test == 1) {
+                unsigned stop = 0, init = 0, second = 0;
+                for (unsigned i = 0; i < trace_count; i++) {
+                    if (trace[i] == TERMINATE) stop = i;
+                    if (trace[i] == INITIALIZE) init = i;
+                    if (trace[i] == OPEN_VIDEO) second = i;
+                }
+                assert(stop > 2 && init == stop + 1 && second > init);
+                unsigned opens = 0;
+                for (unsigned i = 0; i < stop; i++) opens += trace[i] == OPEN_VIDEO;
+                assert(opens == 1 + OPEN_RETRIES && calls[OPEN_VIDEO] == 2 + OPEN_RETRIES);
+                assert(calls[TERMINATE] == 1 && calls[INITIALIZE] == 2);
+            }
+            if (test == 11) {
+                assert(calls[OPEN_VIDEO] == 3 && calls[MODE] == 2);
+                assert(!calls[AVCAP2_STATUS] && !calls[AVCAP2_QUERY]);
+                assert(!calls[TERMINATE] && calls[INITIALIZE] == 1 && calls[ENABLE_SCAN] == 1);
+            }
+            if (test == 9) assert(calls[OPEN_VIDEO] == 2); // non-busy primary skips retries
+            if (test == 3) assert(trace[1] == AVCAP2_STATUS && calls[ENABLE_SCAN] == 0 && calls[OPEN_VIDEO] == 1);
+            assert(!take_handle(&c, c.ctx.scratch));
+            assert(!start_adaptive(&c, c.ctx.scratch, &mode, &profile));
+            assert(calls[AVCAP2_STREAM_BUFFER] == (test == 0 || test == 8 || test == 10 || test == 11 ? 0u : test == 7 ? 2u : 1u));
+            assert(calls[REMOTE_MEMSET] == (test == 0 || test == 5 || test == 8 || test == 10 || test == 11 ? 0u : test == 7 ? 2u : 1u));
+            assert(calls[BITRATE_SET] == (test == 0 || test == 7 || test == 8 || test == 10 || test == 11 ? 1u : test == 12 ? 2u : 0u));
+            // v1 opened but Start wanted the 13.60 stream-buffer fill: one reopen + fill, then remembered.
+            if (test == 12) assert(calls[START] == 2 && calls[OPEN_VIDEO] == 2 && vclose == 1 && v1_fill);
+            else assert(!v1_fill);
+            if (test == 0 || test == 10) {
+                const unsigned expected[] = {INITIALIZE, ENABLE_SCAN, OPEN_VIDEO, BITRATE_SET, START};
+                assert(trace_count == sizeof expected / sizeof *expected && !memcmp(trace, expected, sizeof expected));
+            }
+            if (test == 8) assert(calls[OPEN_VIDEO] == 2 && calls[TERMINATE] == 1);
+            enum avcap_abi selected = c.abi;
+            cache_load(); assert(winner.abi == (unsigned)selected);
+            // A different SDK discards the hint, leaving ordinary probing available.
+            firmware_sdk++; cache_load(); assert(winner.abi == ABI_NONE);
+        }
+        assert(!sl_inject_end(&c.ctx));
+    }
+    // SDK equality includes unknown firmware: only zero matches zero.
+    const uint32_t sdks[] = {0, 0x13000000u, 0x13600007u};
+    struct capture cached = {.abi = ABI_V2_BUFS};
+    for (unsigned stored = 0; stored < sizeof sdks / sizeof *sdks; stored++) {
+        firmware_sdk = sdks[stored]; cache_save(&cached, 0);
+        for (unsigned current = 0; current < sizeof sdks / sizeof *sdks; current++) {
+            firmware_sdk = sdks[current]; cache_load();
+            assert(winner.abi == (stored == current ? ABI_V2_BUFS : ABI_NONE));
+        }
+    }
+    firmware_sdk = 0;
+    reset_fake();
+}
+
 int main(void)
 {
     char dir[] = "/tmp/capture-helper-XXXXXX";
     assert(mkdtemp(dir) && !chdir(dir));
     log_file = fopen(LOG_PATH, "w");
+    adaptive_cases();
     assert(watchdog_state(0) == 0 && watchdog_state(WATCHDOG_SOFT_MS - 1) == 0);
     assert(watchdog_state(WATCHDOG_SOFT_MS) == 1 && watchdog_state(WATCHDOG_HARD_MS - 1) == 1 && watchdog_state(WATCHDOG_HARD_MS) == 2);
     // no total duration: a run of any length with progress never trips
@@ -784,6 +910,13 @@ int main(void)
         assert(s.videos >= 8 && s.keys == s.videos);
         assert(calls[KEYFRAME] >= 2); // once at setup, once for the core's request
         assert(calls[BITRATE_SET] == 1);
+        FILE *evidence = fopen(LOG_PATH, "r"); assert(evidence);
+        char line[600]; int idr_log = 0, warning = 0;
+        while (fgets(line, sizeof line, evidence)) {
+            idr_log |= strstr(line, "first idr: 6 bytes") != NULL;
+            warning |= strstr(line, "picture may be black; send this log") != NULL;
+        }
+        fclose(evidence); assert(idr_log && warning);
         assert(arbitrator_starts == 1 && arbitrator_stops == 1);
         assert(vstop == 1 && vclose == 1 && freed == 1 && calls[CLEAR_CALLBACK] == 1 && calls[TERMINATE] == 1);
         assert(attachments == 1 && detached == 1);
@@ -934,6 +1067,7 @@ int main(void)
     }
     fclose(log_file); log_file = NULL;
     cases += supervisor_cases();
+    unlink(ABI_CACHE_PATH); unlink(ABI_CACHE_PATH ".tmp");
     unlink(CONN_FILE); unlink(LOCK_PATH); unlink(LOG_PATH);
     unlink(LOG_PREV_PATH); unlink(LOG_PATH ".lock");
     assert(!chdir("/") && !rmdir(dir));

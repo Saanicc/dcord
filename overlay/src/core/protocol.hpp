@@ -10,7 +10,7 @@
 #include <unistd.h>
 namespace overlay {
 constexpr std::uint64_t magic=0x31434f504c564f44ULL;
-constexpr unsigned version=14;
+constexpr unsigned version=15;
 #ifdef OVERLAY_PARENT_DIR
 inline const char* const parent_dir=OVERLAY_PARENT_DIR;
 #else
@@ -36,9 +36,10 @@ enum Function:unsigned {RootDomain,ThreadAttach,ThreadDetach,AssemblyOpen,Assemb
     CompileMethod,StringNew,RuntimeInvoke,GcNew,GcTarget,GcFree,QueryProtection,
     ObjectNew,ObjectInit,ClassProperty,PropertyGetter,PropertySetter,ObjectUnbox,TargetMprotect,TargetMmap,TargetMunmap,
     ObjectClass,ClassNameGet,ClassParent,
-    // Reflection, log-only (worker describe_types): what a property's value type is on this firmware.
+    // Managed ABI reflection and diagnostics.
     SignatureParams,TypeName,ClassFromType,ClassFields,FieldName,FieldType,FieldOffset,ClassProperties,PropertyName,
     ClassMethods,MethodName, // picking an overload by its parameter types
+    ClassValueSize, // optional Mono ABI size query
     // Optional (0 when ShellUI lacks them; libSceSystemService): the system menu's own way of
     // holding a game while it is over it: the game's app id, the "system UI is over you"
     // status (games that can pause, pause), and controller focus (Request::shell_app).
@@ -48,7 +49,7 @@ enum Function:unsigned {RootDomain,ThreadAttach,ThreadDetach,AssemblyOpen,Assemb
     // Optional relay calls: never introduce strong worker imports.
     RelayThreadCreate,RelayThreadJoin,RelaySocket,RelayConnect,RelaySend,RelayRecv,RelayPoll,RelaySetSockOpt,RelayError,RelayFcntl,RelayGetSockOpt,
     FunctionCount};
-constexpr bool optional(unsigned i){return i>=RunningBigApp;}
+constexpr bool optional(unsigned i){return i==ClassValueSize||i>=RunningBigApp;}
 inline constexpr const char* symbols[FunctionCount]={"mono_get_root_domain","mono_thread_attach","mono_thread_detach",
     "mono_domain_assembly_open","mono_assembly_get_image","mono_class_from_name","mono_class_get_method_from_name",
     "mono_method_signature","mono_signature_is_instance","mono_signature_get_param_count","mono_signature_get_return_type",
@@ -59,7 +60,7 @@ inline constexpr const char* symbols[FunctionCount]={"mono_get_root_domain","mon
     "mono_signature_get_params","mono_type_get_name","mono_class_from_mono_type","mono_class_get_fields",
     "mono_field_get_name","mono_field_get_type","mono_field_get_offset","mono_class_get_properties","mono_property_get_name",
     "mono_class_get_methods","mono_method_get_name",
-    "sceSystemServiceGetAppIdOfRunningBigApp","sceShellCoreUtilSetImposeStatusFlag","sceLncUtilSetControllerFocus",
+    "mono_class_value_size","sceSystemServiceGetAppIdOfRunningBigApp","sceShellCoreUtilSetImposeStatusFlag","sceLncUtilSetControllerFocus",
     "sceAudioOutInit","sceAudioOutOpen","sceAudioOutOutput","sceAudioOutClose",
     "sceAudioInOpen","sceAudioInInput","sceAudioInClose","sceUserServiceGetForegroundUser",
     "pthread_create","pthread_join","socket","connect","send","recv","poll","setsockopt","__error","fcntl","getsockopt"};

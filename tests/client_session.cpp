@@ -257,9 +257,18 @@ int main()
     signout.kind = discord::Request::Kind::sign_out;
     exchange("{}", 503, [&] { client.handle(signout); });
     assert(client.snapshot_.account == first + 6 && client.ready_);
+    assert(client.snapshot_.sign_out_error == "Could not sign out. Try again.");
+    exchange("{}", 502, [&] { client.handle(signout); });
+    assert(client.snapshot_.account == first + 6 && client.ready_);
+    assert(client.snapshot_.sign_out_error ==
+           "Could not reach Discord to sign out. You are still signed in; try again.");
+    exchange("", 0, [&] { client.handle(signout); });
+    assert(client.snapshot_.account == first + 6 && client.ready_);
+    assert(client.snapshot_.sign_out_error == "Dcord core is not responding. Try again.");
     exchange("{}", 200, [&] { client.handle(signout); });
     assert(client.take(snapshot));
     assert(snapshot.account == first + 7 && !client.ready_);
+    assert(snapshot.sign_out_error.empty());
     poll("login", ",\"session\":3");
     poll("ready", ",\"session\":3");
     assert(client.snapshot_.account == first + 7);
@@ -577,4 +586,8 @@ int main()
     }
 
     close(listener);
+    const auto account = client.snapshot_.account;
+    client.handle(signout); // core unreachable: connection refused, not a Discord failure
+    assert(client.snapshot_.account == account);
+    assert(client.snapshot_.sign_out_error == "Dcord core is not responding. Try again.");
 }
