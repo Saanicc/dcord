@@ -67,9 +67,6 @@ static int run(){
     auto fw=kernel_get_fw_version();
     note("START build=%016llx firmware=%08x sdk=%08x mode=%s",
         (unsigned long long)OVERLAY_BUILD,fw,have_sdk?sdk:0,mode_names[OVERLAY_MODE]);
-    if(have_sdk){if((sdk>>16)!=0x1300U){note("REFUSED: only FW13.00 selected for this diagnostic");return 1;}}
-    else if(fw&&fw!=0x13000000U){note("REFUSED: only FW13.00 selected for this diagnostic");return 1;}
-    else note("NOTE fw unknown (kernel query and kern.sdk_version both unavailable); relying on method/signature checks");
     Request r;r.build=OVERLAY_BUILD;r.mode=static_cast<Mode>(OVERLAY_MODE);
     if(!target(r)){note("REFUSED: unique ShellUI PID/start identity missing");return 1;}
 #if OVERLAY_MODE==4
@@ -103,7 +100,7 @@ static int run(){
     for(unsigned i=0;i<FunctionCount;i++){
         if(probe&&i<RunningBigApp)continue; // never resolve Mono for the lab
         std::uint64_t address_value=0;
-        if(i>=RelayThreadCreate&&i<FunctionCount){
+        if(i>=RelayThreadCreate&&i<=RelayGetSockOpt){
             if(r.mode!=Mode::Service)continue;
             // libkernel handles used by the vendored injector's pt_resolve.
             const std::uint32_t handles[]={0x1U,0x2001U};
@@ -145,6 +142,7 @@ static int run(){
             address_value=kernel_dynlib_dlsym(r.pid,handle,symbols[i]);
             if(!address_value){char nid[12]{};if(nid_encode(symbols[i],nid))address_value=kernel_dynlib_resolve(r.pid,handle,nid);}
         }
+        if(i==ClassValueSize){r.functions[i]=address(address_value)?address_value:0;continue;}
         if(!address(address_value)){note("REFUSED: missing %s",symbols[i]);return 1;}r.functions[i]=address_value;
     }
     {alignas(16) unsigned char info[256]{};
