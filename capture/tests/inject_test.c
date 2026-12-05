@@ -123,7 +123,7 @@ static struct {
 
 static alignas(0x4000) uint8_t scratch_mem[0x8000];
 static alignas(16) uint8_t stack_mem[0x1000];
-#define original_rip ((int64_t)(scratch_mem + 0x8000 + 0x200))
+#define original_rip ((int64_t)((uintptr_t)scratch_mem + 0x8000 + 0x200))
 static const int64_t result_value = 0x1234;
 
 int fake_kill(pid_t pid, int sig)
@@ -385,19 +385,25 @@ static struct reg original_regs(void)
     return r;
 }
 
-static void assert_original_state(void)
+static void assert_original_state_ymm(int expected_ymm_active)
 {
     struct reg o = original_regs();
     assert(regs_equal(&t.regs, &o));
     struct fpreg original; memset(&original, 0x5a, sizeof original);
     assert(fp_equal(&t.fp, &original));
-    if (t.ymm_active) for (unsigned i = 0; i < sizeof t.ymm; i++) assert(t.ymm[i] == 0x6b);
+    assert(t.ymm_active == expected_ymm_active);
+    if (expected_ymm_active) for (unsigned i = 0; i < sizeof t.ymm; i++) assert(t.ymm[i] == 0x6b);
     assert(scratch_mem[0x4000 + 0xf00] == trap_before);
     int64_t call_sp = (int64_t)(((uint64_t)o.r_rsp & ~0xfULL) - 0x208);
     uint64_t word;
     memcpy(&word, (void *)call_sp, 8);
     assert(word == stack_before);
     assert(page_prot == (PROT_READ | PROT_WRITE));
+}
+
+static void assert_original_state(void)
+{
+    assert_original_state_ymm(1);
 }
 
 static const uint64_t no_args[6] = {0};
@@ -438,6 +444,10 @@ static int broker_cases(void)
             int r = sl_broker_poll(&b, 10);
             if (r < 0) { assert(waitpid(child, &status, 0) == child); break; }
         }
+        if (phase == 3)
+            assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+        else
+            assert(WIFEXITED(status) && WEXITSTATUS(status) == (phase == 5 ? 0 : 1));
         if (phase == 6) {
             assert(sl_broker_recover(&b) == SL_END_HELD && !t.detached);
             assert(sl_broker_close(&b) == -1);
@@ -685,7 +695,7 @@ int main(void)
 
     setup(&c); t.ymm_active = 0; // inactive AVX backing bytes may be stale
     assert(CALL(c) == result_value && !t.ymm_active);
-    assert(!sl_inject_end(&c)); assert_original_state(); cases++;
+    assert(!sl_inject_end(&c)); assert_original_state_ymm(0); cases++;
 
     // A can report SIGSTOP from sleepq/cursig before syscall return. That return still
     // overwrites rax/rflags: do not restore until a later stop outside the syscall stub.
