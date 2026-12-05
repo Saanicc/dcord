@@ -47,6 +47,8 @@ typedef struct {
     char game[128]; // the game Discord shows for this session ("" none)
     char cover[512]; // ... and its picture (playing_cover)
     int64_t game_check; // monotonic ms of the next look at the console's game
+    char seen[128]; // the game in front, kept across reconnects for this account
+    int64_t since; // when it was first seen: Discord shows the time played
 } gateway;
 
 // All socket I/O stays on the gateway thread (an mbedTLS context is not safe for a
@@ -354,12 +356,10 @@ static int send_voice_state(gateway *g, const voice_op4 *v)
 }
 
 // Discord's "Playing <game>": a look every 15 s, op 3 only on a change (Discord allows
-// about 5 presence updates a minute). A RESUME keeps the session's presence; READY starts none.
+// 5 presence updates per 20 s). A RESUME keeps the session's presence; READY starts none.
 // The cover arrives a look or two after the name, and is sent then.
 static int send_game(gateway *g)
 {
-    static char seen[128];
-    static int64_t since; // when the game in front was first seen: Discord shows the time played
     int64_t now = now_ms();
     if (now < g->game_check)
         return 0;
@@ -369,9 +369,9 @@ static int send_game(gateway *g)
         playing_now(title, name, sizeof name);
     if (name[0])
         playing_cover(title, g->token, cover, sizeof cover);
-    if (strcmp(name, seen) != 0) {
-        snprintf(seen, sizeof seen, "%s", name);
-        since = (int64_t)time(NULL) * 1000;
+    if (strcmp(name, g->seen) != 0) {
+        snprintf(g->seen, sizeof g->seen, "%s", name);
+        g->since = (int64_t)time(NULL) * 1000;
     }
     if (strcmp(name, g->game) == 0 && strcmp(cover, g->cover) == 0)
         return 0;
@@ -383,7 +383,7 @@ static int send_game(gateway *g)
         cJSON *a = cJSON_CreateObject();
         cJSON_AddNumberToObject(a, "type", 0);
         cJSON_AddStringToObject(a, "name", name);
-        cJSON_AddNumberToObject(cJSON_AddObjectToObject(a, "timestamps"), "start", (double)since);
+        cJSON_AddNumberToObject(cJSON_AddObjectToObject(a, "timestamps"), "start", (double)g->since);
         if (PLAYING_APP_ID[0]) // its icon when there is no cover
             cJSON_AddStringToObject(a, "application_id", PLAYING_APP_ID);
         if (cover[0]) {
