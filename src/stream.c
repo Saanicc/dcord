@@ -891,11 +891,12 @@ static void on_binary(conn *c, const uint8_t *msg, size_t len)
             dave_ready(c);
     } else if ((b.op == 29 || b.op == 30) && c->dave && b.len >= 2) {
         int64_t tid = b.payload[0] << 8 | b.payload[1];
-        int failed;
+        int failed, ignored = 0;
         pthread_mutex_lock(&mlock);
         if (b.op == 29) {
             DAVECommitResultHandle r = daveSessionProcessCommit(c->dave, b.payload + 2, b.len - 2);
             failed = !r || daveCommitResultIsFailed(r);
+            ignored = r && daveCommitResultIsIgnored(r);
             if (r)
                 daveCommitResultDestroy(r);
         } else {
@@ -916,6 +917,8 @@ static void on_binary(conn *c, const uint8_t *msg, size_t len)
                 LOG("stream: DAVE keeps failing, no more re-adds (nothing is sent until a group forms)");
             return;
         }
+        if (ignored)
+            return;
         if (tid)
             send_plain(c, voice_json_transition(23, tid));
         dave_ready(c);
