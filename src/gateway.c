@@ -47,11 +47,9 @@ typedef struct {
     char game[128]; // the game Discord shows for this session ("" none)
     char cover[512]; // ... and its picture (playing_cover)
     int64_t game_check; // monotonic ms of the next look at the console's game
+    char seen[128]; // the game in front, kept across reconnects for this account
+    int64_t since; // when it was first seen: Discord shows the time played
 } gateway;
-
-// READY: the user's linked PlayStation account already posts the game (Sony's own
-// integration), so this session sends none.
-static int sony_shows_game;
 
 // All socket I/O stays on the gateway thread (an mbedTLS context is not safe for a
 // concurrent read and write). Other threads leave requests here.
@@ -138,11 +136,6 @@ static void on_dispatch(gateway *g, const char *t, cJSON *d)
         voice_on_ready(d);
         snprintf(g->session_id, sizeof g->session_id, "%s", sid ? sid : "");
         snprintf(g->resume_url, sizeof g->resume_url, "%s", url ? url : "");
-        sony_shows_game = 0;
-        cJSON *acct;
-        cJSON_ArrayForEach(acct, cJSON_GetObjectItem(d, "connected_accounts"))
-            sony_shows_game |= strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(acct, "type")) ?: "", "playstation") == 0 &&
-                               cJSON_IsTrue(cJSON_GetObjectItem(acct, "show_activity"));
         g->game[0] = g->cover[0] = 0; // IDENTIFY sent no activities
         g->game_check = 0;
         status_user(name, cJSON_GetArraySize(cJSON_GetObjectItem(d, "guilds")),
@@ -363,29 +356,25 @@ static int send_voice_state(gateway *g, const voice_op4 *v)
 }
 
 // Discord's "Playing <game>": a look every 15 s, op 3 only on a change (Discord allows
-// about 5 presence updates a minute). A RESUME keeps the session's presence; READY starts none.
+// 5 presence updates per 20 s). A RESUME keeps the session's presence; READY starts none.
 // The cover arrives a look or two after the name, and is sent then.
 static int send_game(gateway *g)
 {
-    static char seen[128];
-    static int64_t since; // when the game in front was first seen: Discord shows the time played
     int64_t now = now_ms();
     if (now < g->game_check)
         return 0;
     g->game_check = now + 15000;
     char title[16], name[128] = "", cover[512] = "";
-    if (prefs_get("share_game") && !sony_shows_game)
+    if (prefs_get("share_game"))
         playing_now(title, name, sizeof name);
     if (name[0])
         playing_cover(title, g->token, cover, sizeof cover);
-    if (strcmp(name, seen) != 0) {
-        snprintf(seen, sizeof seen, "%s", name);
-        since = (int64_t)time(NULL) * 1000;
+    if (strcmp(name, g->seen) != 0) {
+        snprintf(g->seen, sizeof g->seen, "%s", name);
+        g->since = (int64_t)time(NULL) * 1000;
     }
     if (strcmp(name, g->game) == 0 && strcmp(cover, g->cover) == 0)
         return 0;
-    snprintf(g->game, sizeof g->game, "%s", name);
-    snprintf(g->cover, sizeof g->cover, "%s", cover);
     cJSON *d = cJSON_CreateObject();
     cJSON_AddStringToObject(d, "status", "unknown"); // as IDENTIFY: the status set elsewhere stays
     cJSON_AddNumberToObject(d, "since", 0);
@@ -394,7 +383,7 @@ static int send_game(gateway *g)
         cJSON *a = cJSON_CreateObject();
         cJSON_AddNumberToObject(a, "type", 0);
         cJSON_AddStringToObject(a, "name", name);
-        cJSON_AddNumberToObject(cJSON_AddObjectToObject(a, "timestamps"), "start", (double)since);
+        cJSON_AddNumberToObject(cJSON_AddObjectToObject(a, "timestamps"), "start", (double)g->since);
         if (PLAYING_APP_ID[0]) // its icon when there is no cover
             cJSON_AddStringToObject(a, "application_id", PLAYING_APP_ID);
         if (cover[0]) {
@@ -406,7 +395,12 @@ static int send_game(gateway *g)
     }
     cJSON_AddFalseToObject(d, "afk");
     LOG("gateway: playing %s", name[0] ? name : "nothing");
-    return send_json(g, op_msg(OP_PRESENCE, d));
+    int r = send_json(g, op_msg(OP_PRESENCE, d));
+    if (r == 0) { // record what we sent only once it left; a failed send retries next poll
+        snprintf(g->game, sizeof g->game, "%s", name);
+        snprintf(g->cover, sizeof g->cover, "%s", cover);
+    }
+    return r;
 }
 
 // Called on the gateway thread between reads.

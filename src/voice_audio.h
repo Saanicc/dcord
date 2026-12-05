@@ -92,8 +92,10 @@ void vau_detach(void);
 // The attached socket failed for good: the connection must start again (a new socket).
 int vau_udp_dead(void);
 // The DAVE session and its state (protocol version 0 = plain Opus; ready = group keys exist).
-// Call after every change of either, with session NULL before the session is destroyed.
-void vau_dave_state(DAVESessionHandle session, int version, int ready);
+// Call after every change, with session NULL before destruction; epoch advances on MLS success.
+void vau_dave_state(DAVESessionHandle session, int version, int ready, unsigned epoch);
+// Voice thread: consume a sustained missing-ratchet request (copies user and observed SSRC).
+int vau_take_key_recovery(unsigned epoch, char user[VAU_ID], uint32_t *ssrc);
 // Self mute and deafen. Muted: nothing is sent. Deafened: nothing is received or played.
 void vau_set_flags(int mute, int deaf);
 // Serialized console-mute controller primitives. begin optionally waits;
