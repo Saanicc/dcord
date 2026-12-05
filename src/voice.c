@@ -57,7 +57,9 @@ typedef struct {
     uint8_t ext_sender[512]; // op 25, sent once per call: a reset session needs it again
     size_t ext_sender_len;
     char users[MAX_USERS][IDS]; // who is in the call, for DAVE
-    int readds;                 // op 31 re-add requests in a row
+    int readds;                 // op 31 re-add requests in this epoch
+    unsigned dave_epoch;
+    int64_t dave_tid;            // latest accepted commit/welcome transition
     int n_users;
     char err[256];
 } vthread;
@@ -898,9 +900,9 @@ static void audio_dave(vthread *t, int detach)
     // before destroying it.
     if (att_owner == t && (detach || cur == t)) {
         if (detach) // keep the version: above 0 and not ready, the engine sends nothing in the clear
-            vau_dave_state(NULL, t->dave_version, 0);
+            vau_dave_state(NULL, t->dave_version, 0, t->dave_epoch);
         else
-            vau_dave_state(t->dave, t->dave_version, t->dave_ready);
+            vau_dave_state(t->dave, t->dave_version, t->dave_ready, t->dave_epoch);
     }
     pthread_mutex_unlock(&lock);
 }
@@ -1000,6 +1002,8 @@ static void dave_reset(vthread *t, int version)
     t->dave = NULL;
     t->dave_ready = 0;
     t->readds = 0; // a new group gets its own re-adds
+    t->dave_epoch++;
+    t->dave_tid = 0;
     dave_start(t, version);
     audio_dave(t, 0);
 }
@@ -1169,11 +1173,37 @@ static void dave_proposals(vthread *t, const uint8_t *p, size_t n)
     if (out)
         daveFree(out);
     if (out_len) {
+        t->readds = 0;
+        t->dave_epoch++;
+        t->dave_tid = 0;
         t->dave_ready = 1;
         update_state(t);
     }
 }
 
+
+// Shared bounded re-add path for failed MLS messages and missing receive ratchets.
+static int dave_readd(vthread *t, int64_t tid)
+{
+    if (t->readds >= 3)
+        return 0;
+    t->readds++;
+    return send_json(t, voice_json_transition(31, tid));
+}
+
+static int recover_audio_keys(vthread *t)
+{
+    char user[VAU_ID];
+    uint32_t ssrc;
+    pthread_mutex_lock(&lock);
+    int got = att_owner == t && !t->stop && t->dave_ready && t->readds < 3 &&
+              vau_take_key_recovery(t->dave_epoch, user, &ssrc);
+    pthread_mutex_unlock(&lock);
+    if (!got)
+        return 0;
+    LOG("voice: DAVE missing key user %s ssrc %u, re-add %d/3", user, ssrc, t->readds + 1);
+    return dave_readd(t, t->dave_tid);
+}
 
 // Opcodes 29 (commit) and 30 (welcome): u16 transition id, then the MLS message.
 static void dave_commit_or_welcome(vthread *t, int op, const uint8_t *p, size_t n)
@@ -1182,12 +1212,13 @@ static void dave_commit_or_welcome(vthread *t, int op, const uint8_t *p, size_t 
         return;
     int64_t tid = p[0] << 8 | p[1];
     const char *ids[MAX_USERS + 1];
-    int failed;
+    int failed, ignored = 0;
     if (op == 29) {
         vau_lock();
         DAVECommitResultHandle r = daveSessionProcessCommit(t->dave, p + 2, n - 2);
         vau_unlock();
         failed = !r || daveCommitResultIsFailed(r);
+        ignored = r && daveCommitResultIsIgnored(r);
         if (r)
             daveCommitResultDestroy(r);
     } else {
@@ -1202,13 +1233,14 @@ static void dave_commit_or_welcome(vthread *t, int op, const uint8_t *p, size_t 
     LOG("voice: DAVE %s %s, transition %lld", op == 29 ? "commit" : "welcome", failed ? "failed" : "ok",
         (long long)tid);
     if (failed) { // ask for a re-add, a few times: a roster we cannot match fails every time
-        if (++t->readds <= 3)
-            send_json(t, voice_json_transition(31, tid));
-        else
-            LOG("voice: DAVE keeps failing, no more re-adds (nothing is sent until a group forms)");
+        dave_readd(t, tid);
         return;
     }
-    t->readds = 0;
+    if (!ignored) {
+        t->readds = 0;
+        t->dave_epoch++;
+        t->dave_tid = tid;
+    }
     int first = !t->dave_ready;
     t->dave_ready = 1;
     if (tid)
@@ -1337,6 +1369,8 @@ static int run_session(vthread *t)
     for (;;) {
         if (t->stop)
             return 0;
+        if (recover_audio_keys(t) != 0)
+            return -1;
         int speaking;
         uint32_t ssrc;
         uint64_t ticket;

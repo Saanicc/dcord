@@ -55,6 +55,10 @@ int sceUserServiceGetForegroundUser(int32_t *user);
 #define REQ_CAP 8
 #define RELAY_GRACE_MS 90000
 #define TICK_MS 20
+#define KEY_GRACE_MS 3000
+#define KEY_MISSING_MS 1000
+#define KEY_MISSING_PACKETS 50
+#define KEY_RECOVERIES 3
 
 // ---- pure pieces ---------------------------------------------------------------
 
@@ -246,6 +250,9 @@ typedef struct {
     char user[VAU_ID];
     uint32_t ssrc;
     int64_t heard_ms;
+    int64_t missing_since, missing_last;
+    unsigned missing_packets;
+    uint32_t missing_ssrc;
     OpusDecoder *dec;
     DAVEDecryptorHandle dave;
     vau_fifo fifo;
@@ -326,6 +333,9 @@ static char self_id[VAU_ID];
 static DAVESessionHandle session;
 static int dave_version, dave_ready, dave_dirty;
 static DAVEEncryptorHandle encryptor;
+static unsigned dave_epoch, key_recoveries;
+static int64_t key_epoch_ms, key_retry_ms;
+static int key_recovery_peer = -1; // mu: consumed by the voice thread, never called from peer_key
 static int mute = 1, deaf = 0, system_mute;
 static int mic_wanted;
 static peer peers[MAX_PEERS];
@@ -452,6 +462,8 @@ static void req_push(int speaking)
 
 static void peer_free(peer *p)
 {
+    if (key_recovery_peer == p - peers)
+        key_recovery_peer = -1;
     if (p->dave)
         daveDecryptorDestroy(p->dave);
     if (p->dec)
@@ -474,9 +486,69 @@ static void peer_key(peer *p)
     if (p->dave && r) {
         daveDecryptorTransitionToKeyRatchet(p->dave, r);
         p->keyed = 1;
+        if (p->missing_packets) {
+            key_recoveries = 0;
+            if (key_recovery_peer == p - peers)
+                key_recovery_peer = -1;
+        }
+        p->missing_since = p->missing_last = 0;
+        p->missing_packets = 0;
     }
     if (r)
         daveKeyRatchetDestroy(r);
+}
+
+// Lock held. Only authenticated, non-silence RTP can establish sustained missing audio.
+// An unknown SSRC is evidence for the still-unmapped candidates, not an identity mapping.
+static void missing_audio(peer *known, uint32_t ssrc, const uint8_t *pkt, size_t n)
+{
+    int64_t now = now_ms();
+    if (!session || dave_version <= 0 || !dave_ready || now - key_epoch_ms < KEY_GRACE_MS)
+        return;
+    uint8_t plain[VAU_MAX_PKT];
+    vau_rtp r;
+    size_t m = voice_gcm_open(key, pkt, n, plain, sizeof plain);
+    if (!m || vau_rtp_parse(plain, m, &r) || !r.len || is_silence(plain + r.off, r.len))
+        return;
+    for (int i = 0; i < MAX_PEERS; i++) {
+        peer *p = &peers[i];
+        if (!p->used || p->keyed || (known ? p != known : p->ssrc != 0))
+            continue;
+        if (!p->missing_packets || now - p->missing_last > KEY_MISSING_MS) {
+            p->missing_since = now;
+            p->missing_packets = 0;
+        }
+        p->missing_ssrc = ssrc;
+        p->missing_last = now;
+        if (p->missing_packets < KEY_MISSING_PACKETS)
+            p->missing_packets++;
+        if (p->missing_packets >= KEY_MISSING_PACKETS && now - p->missing_since >= KEY_MISSING_MS &&
+            now >= key_retry_ms && key_recoveries < KEY_RECOVERIES && key_recovery_peer < 0)
+            key_recovery_peer = i;
+    }
+}
+
+// Voice thread only. Recheck a late key before consuming the flag; no voice calls under mu.
+int vau_take_key_recovery(unsigned epoch, char user[VAU_ID], uint32_t *ssrc)
+{
+    pthread_mutex_lock(&mu);
+    int i = key_recovery_peer, got = 0;
+    key_recovery_peer = -1;
+    if (attached && session && dave_version > 0 && dave_ready && dave_epoch == epoch && i >= 0) {
+        peer *p = &peers[i];
+        if (p->used && p->missing_packets && now_ms() - p->missing_last <= KEY_MISSING_MS) {
+            peer_key(p);
+            if (!p->keyed && key_recoveries < KEY_RECOVERIES && now_ms() >= key_retry_ms) {
+                snprintf(user, VAU_ID, "%s", p->user);
+                *ssrc = p->missing_ssrc;
+                key_recoveries++;
+                key_retry_ms = now_ms() + KEY_GRACE_MS;
+                got = 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&mu);
+    return got;
 }
 
 // Lock held. The epoch moved: our encryptor and every decryptor take the new ratchets.
@@ -1416,6 +1488,7 @@ static void rx(void)
         peer *p = peer_by_ssrc(ssrc);
         size_t m = 0;
         if (!p && !(p = identify(ssrc, pkt, (size_t)n, opus, sizeof opus, &m))) {
+            missing_audio(NULL, ssrc, pkt, (size_t)n);
             st_nopeer++;
             continue;
         }
@@ -1424,6 +1497,7 @@ static void rx(void)
                 if (!p->keyed)
                     peer_key(p);
                 if (!p->keyed) {
+                    missing_audio(p, ssrc, pkt, (size_t)n);
                     st_nokey++;
                     continue;
                 }
@@ -1792,6 +1866,9 @@ void vau_attach(int fd, const uint8_t k[32], uint32_t ssrc, const char *self, in
     // No session from before (its owner may destroy it), and no frame in the clear before
     // vau_dave_state hands over this connection's.
     session = NULL;
+    key_recovery_peer = -1;
+    key_recoveries = 0;
+    key_epoch_ms = key_retry_ms = now_ms();
     dave_version = version;
     dave_ready = 0;
     udp_dead = 0;
@@ -1829,6 +1906,9 @@ void vau_detach(void)
 {
     pthread_mutex_lock(&mu);
     attached = 0;
+    key_recovery_peer = -1;
+    key_recoveries = 0;
+    key_epoch_ms = key_retry_ms = 0;
     mic_wanted_update();
     udp = -1;
     session = NULL;
@@ -1848,9 +1928,20 @@ void vau_detach(void)
     pthread_mutex_unlock(&mu);
 }
 
-void vau_dave_state(DAVESessionHandle s, int version, int ready)
+void vau_dave_state(DAVESessionHandle s, int version, int ready, unsigned epoch)
 {
     pthread_mutex_lock(&mu);
+    if (session != s || dave_epoch != epoch || dave_ready != ready || dave_version != version) {
+        // key_recoveries stays: each re-add makes a new epoch, so resetting here would loop.
+        // It resets on attach/detach and when the missing key arrives (peer_key).
+        key_recovery_peer = -1;
+        key_epoch_ms = key_retry_ms = now_ms();
+        for (int i = 0; i < MAX_PEERS; i++) {
+            peers[i].missing_since = peers[i].missing_last = 0;
+            peers[i].missing_packets = 0;
+        }
+    }
+    dave_epoch = epoch;
     session = s;
     dave_version = version;
     dave_ready = ready;
