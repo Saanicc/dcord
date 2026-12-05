@@ -242,8 +242,83 @@ int main(){
     // Tabs change display order without changing wire slots.
     on_text("3|c|o|1||0|Raid Night|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~68:A5~68:A5^AirPods;00:1B^Buds|11~11_ab~Mira~-",b);
     on_gesture(oui::Gesture::Chord,b);on_pad(kOptionsButton,0,0,b);
-    assert(settings&&tab==0&&shows("Microphone volume")&&shows("Call volume"));
+    assert(settings&&tab==0&&shows("Mic volume")&&shows("Call volume"));
     assert(shows("Headset volume")&&shows("Input")&&shows("Output")&&w(slider_knob[2])->visible);
+    // Console PUI is single-line and wider than the PC font. Check actual row rects
+    // without shrinking the text, for defaults and every finite choice/slider value.
+    {
+        const State saved=st;
+        auto chrome_fits=[&](){
+            float right=w(chip_l1)->r.x+w(chip_l1)->r.w;
+            assert(w(chip_l1)->r.x>=kDockX);
+            for(int i=0;i<kTabCount;i++){
+                const Widget* word=w(tab_word[i]);const Widget* pill=w(tab_pill[i]);
+                assert(!std::strchr(word->text,'\n')&&word->size==18);
+                assert(help_width(word->text,word->size)+12<=word->r.w);
+                assert(word->r.x>=pill->r.x&&word->r.x+word->r.w<=pill->r.x+pill->r.w);
+                assert(pill->r.x>=right+kTabGap-0.01f);
+                right=pill->r.x+pill->r.w;
+            }
+            assert(w(chip_r1)->r.x>=right+kTabGap-0.01f);
+            assert(w(chip_r1)->r.x+w(chip_r1)->r.w<=kDockX+kDockW);
+            right=kDockX;
+            for(int i=0;i<3;i++)if(w(hint_text[i])->visible){
+                const Widget* word=w(hint_text[i]);const Widget* icon=w(hint_icon[i]);
+                assert(!std::strchr(word->text,'\n')&&word->size==21);
+                assert(help_width(word->text,word->size)<=word->r.w);
+                assert(icon->r.x>=right&&word->r.x>=icon->r.x+icon->r.w);
+                assert(word->r.x+word->r.w<=kDockX+kDockW);
+                right=word->r.x+word->r.w;
+            }
+        };
+        auto fits=[&](){
+            render(b);chrome_fits();
+            for(int i=0;i<rows_in(kTabs[tab]);i++){
+                const Widget* name=w(set_name[i]);const Widget* value=w(set_value[i]);
+                for(const Widget* label:{name,value})if(label->visible){
+                    assert(!std::strchr(label->text,'\n'));
+                    assert(help_width(label->text,label->size)<=label->r.w);
+                    assert(label->valign==2&&label->r.h==36);
+                    assert(label->r.y==w(set_bg[i])->r.y+(kItemH-36)/2);
+                }
+                assert(name->size==22&&value->size==21);
+                if(value->visible)assert(name->r.x+name->r.w+16<=value->r.x+0.01f);
+            }
+            const float bottom=w(dock_end)->r.y+w(dock_end)->r.h;
+            assert(bottom<=kDockY+kDockH);
+            for(int i=0;i<3;i++){
+                assert(w(hint_icon[i])->r.y+w(hint_icon[i])->r.h<=bottom);
+                assert(w(hint_text[i])->r.y+w(hint_text[i])->r.h<=bottom);
+            }
+            for(void* note:combo_note)assert(!w(note)->visible);
+        };
+        for(tab=0;tab<kTabCount;tab++){
+            fits();
+            for(int i=0;i<rows_in(kTabs[tab]);i++){
+                const int s=setting_at(kTabs[tab],i);
+                if(s>=0){
+                    const int before=st.set[s];
+                    for(int v=kSettings[s].min;v<=kSettings[s].max;v++){st.set[s]=v;fits();}
+                    st.set[s]=before;
+                }
+            }
+        }
+        // Expanded settings use Close; help hides Select and Help. Check both states.
+        tab=1;row=0;expanded=true;render(b);chrome_fits();
+        assert(!std::strcmp(w(hint_text[1])->text,"Close"));
+        expanded=false;settings_help=true;render(b);chrome_fits();
+        settings_help=false;
+        tab=0;
+        for(int d=0;d<2;d++)st.audio[d].selected=1; // TV / Controller on both routes.
+        fits();assert(shows("TV / Controller"));
+        tab=2;st.set[kOpenCombo]=kL3|kR3;fits(); // L3 + R3 belongs in the action row.
+        assert(!std::strcmp(w(set_value[1])->text,"L3 + R3"));
+        for(const char* status:{"Buttons saved","Saving buttons...","Recording cancelled","Save failed. Retry"}){
+            combo_status=status;fits();
+        }
+        combo_status="";
+        st=saved;tab=0;render(b);
+    }
     const char* tabs[]={"Voice","Go Live","Overlay","Alerts","Headset"};
     const int voice_rows[]={1,2,kHeadsetVolume,kInput,kOutput};
     const int overlay_rows[]={kOpenMode,kSetButtons,5,3,kCardCorner,kPillCorner};
@@ -313,21 +388,21 @@ int main(){
     assert(!w(nitro_note[0])->visible);
     on_pad(kDown,0,0,b);assert(shows("Needs Nitro or a boosted server"));
     on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"set golive_quality 1")&&!expanded);
-    on_pad(kR1,0,0,b);assert(tab==2&&shows("Overlay button")&&shows("Record button combo"));
-    assert(shows("Speaker card position")&&shows("Live badge position")&&shows("Button hold time"));
+    on_pad(kR1,0,0,b);assert(tab==2&&shows("Overlay button")&&shows("Record combo"));
+    assert(shows("Card position")&&shows("Badge position")&&shows("Button hold time"));
     row=5;on_pad(kCross,0,0,b);assert(expanded&&shows("Bottom left"));
     assert(w(drop_check)->r.y==w(drop_bg)->r.y+6+48+10);
     on_pad(kDown,0,0,b);on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"set overlay_pill_corner 2"));
     row=4;on_pad(kCross,0,0,b);on_pad(kUp,0,0,b);on_pad(kCross,0,0,b);
     assert(!std::strcmp(sent,"set overlay_card_corner 0"));
     row=2;on_pad(kLeft,0,0,b);assert(!std::strcmp(sent,"set overlay_hold 2")&&hold_ms==500);
-    on_pad(kR1,0,0,b);assert(tab==3&&shows("Notifications while gaming"));
+    on_pad(kR1,0,0,b);assert(tab==3&&shows("Alerts while gaming"));
     assert(w(set_toggle[0])->visible);on_pad(kCross,0,0,b);
     assert(!std::strcmp(sent,"set notify_dm 0"));on_pad(kCross,0,0,b);
-    on_pad(kR1,0,0,b);assert(tab==4&&shows("Bluetooth call mode")&&!shows("Bluetooth"));
+    on_pad(kR1,0,0,b);assert(tab==4&&shows("Call quality")&&!shows("Bluetooth"));
     on_pad(kCross,0,0,b);assert(expanded&&shows("Low latency"));
     on_pad(kDown,0,0,b);on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"set bt_handsfree 1"));
-    on_pad(kR1,0,0,b);assert(tab==0&&shows("Microphone volume"));
+    on_pad(kR1,0,0,b);assert(tab==0&&shows("Mic volume"));
     on_pad(kCircle,0,0,b);assert(!settings&&w(tile[0])->visible);
     on_gesture(oui::Gesture::Chord,b);
     // Confirm the corner choices, then change the card independently. Legacy position is ignored.
@@ -939,7 +1014,7 @@ int main(){
     on_text("3|c|o|0||0|Raid Night|||0.5.5.1.0.3.1.1.1.0.0.1.1.10.0.1088|0~~|",b);
     assert(combo_save==2);on_tick(frame_now+1,b);assert(!std::strcmp(sent,"set overlay_open 1"));
     on_text("3|c|o|0||0|Raid Night|||0.5.5.1.0.3.1.1.1.0.0.1.1.10.1.1088|0~~|",b);
-    assert(!combo_save&&configured_mask==1088&&shows("Custom buttons saved"));
+    assert(!combo_save&&configured_mask==1088&&shows("Buttons saved"));
     fake_held=0;on_tick(frame_now+1,b);assert(!record_release&&!recorder_active);
     // Circle alone cancels without changing either preference or writing a command.
     fake_held=kCross;on_pad(kCross,0,0,b);fake_held=0;on_tick(frame_now+1,b);

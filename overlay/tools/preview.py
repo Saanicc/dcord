@@ -19,6 +19,22 @@ REGULAR = next((p for p in (
 ) if os.path.isfile(p)), "DejaVuSans.ttf")  # the preview only
 
 
+def console_width(text, size):
+    """Match discord_app.inc help_width: conservative PUI advances, one per codepoint."""
+    return size * sum(0.3 if c == " " else 0.35 if c in "ilI.,:;'!|" else
+                      1.0 if c in "mwMW@" or ord(c) >= 128 else 0.7 for c in text)
+
+
+def console_line(text, size, width):
+    # MaxLineCount=1 applies to every worker label, including authored newlines.
+    line = text.split("\n", 1)[0]
+    if console_width(line, size) <= width:
+        return line
+    while line and console_width(line + "…", size) > width:
+        line = line[:-1]
+    return line + "…"
+
+
 def tinted(img, tint):
     r, g, b, a = (int(round(v * 255)) for v in tint)
     px = img.split()
@@ -72,7 +88,7 @@ def render(txt):
             col = tuple(int(round(v * 255)) for v in map(float, ink.split(",")))
             if col[3] == 0:  # inkless labels only measure text (the console draws nothing)
                 continue
-            lines = text.split("\n")
+            lines = [console_line(text, size, box[2])]
             line_height = size * 1.1
             block_height = line_height * len(lines)
             top = box[1] + (box[3] - block_height) / 2 if valign == 2 else box[1] if valign == 0 else box[1] + box[3] - block_height
