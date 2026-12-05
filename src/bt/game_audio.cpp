@@ -398,6 +398,7 @@ class GameAudio
         gaTestTvCall(); // let tests queue both callers before the first completes
 #endif
         int rc, init;
+        unsigned transition = 0;
         {
             // One call at a time, each with the newest state: a late mute can never land after
             // the unmute at quit.
@@ -433,7 +434,7 @@ class GameAudio
                         GA_LOG("tv audio: marker removal failed");
                     lock.lock();
                     m_tvInitRetryAt = Clock::now() + std::chrono::milliseconds(m_options.tvInitRetryMs);
-                    if (!final || want)
+                    if (want)
                     {
                         if (m_tvMuted == want) m_tvMuted = !want;
 #ifdef GA_TEST
@@ -442,10 +443,9 @@ class GameAudio
                         return; // keep the transition pending, with the caller's lock held
                     }
                     lock.unlock();
-                    // Quit cannot rely on the worker retrying before process exit. The mute
-                    // service may still accept an unmute when initialization reports failure.
-                    // Attempt it now; retain the marker unless SetAllMute confirms success.
-                    GA_LOG("tv audio: final unmute despite init failure");
+                    // The mute service may accept recovery or shutdown unmute even
+                    // when initialization fails. Only SetAllMute may clear the marker.
+                    GA_LOG("tv audio: unmute despite init failure");
                 }
             }
             rc = sceAudioOutSetAllMute(want ? 1 : 0);
@@ -453,7 +453,11 @@ class GameAudio
                 GA_LOG("tv audio: marker removal failed");
             init = m_tvInit;
             lock.lock();
-            if (rc == 0) m_tvMuted = want;
+            if (rc == 0)
+            {
+                m_tvMuted = want;
+                transition = ++m_tvTransition;
+            }
             else {
                 m_tvMuted = !want; // Leave transition pending, including uncertain failed mute.
                 m_tvInitRetryAt = Clock::now() + std::chrono::milliseconds(m_options.tvInitRetryMs);
@@ -465,6 +469,7 @@ class GameAudio
         // Headset and USB state take their own locks: read the name before m_mutex.
         const std::string device = want && rc == 0 ? tvHeadsetName() : std::string();
         lock.lock();
+        if (rc == 0 && transition != m_tvTransition) return;
         if (rc == 0)
             GA_LOG(want ? "tv audio: muted (headset has game audio)" : "tv audio: unmuted");
         // Every real change is shown; an unmute only after a mute we announced (the
@@ -646,6 +651,7 @@ class GameAudio
     bool m_tvMuted = false, m_tvOff = false, m_tvMayMuted = false, m_tvWanted = false;
     bool m_tvRecover = false, m_tvAppReady = false, m_tvInitialized = false;
     int m_tvInit = 0;
+    unsigned m_tvTransition = 0;
     std::string m_tvDirectory;
     Clock::time_point m_tvRecoverAt{}, m_tvMarkerRetryAt{}, m_tvInitRetryAt{};
     Clock::time_point m_tvPlayed{}; // when a headset last played the game sound

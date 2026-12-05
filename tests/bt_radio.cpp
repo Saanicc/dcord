@@ -230,6 +230,67 @@ static void orderedBoundedRequests()
     assert((access(g_onFile.c_str(), F_OK) == 0) == enabled);
     unlink(g_onFile.c_str()); rmdir(directory); g_queue.clear(); g_shutdown = false;
 }
+static void reconnectPreference()
+{
+    char directory[] = "/tmp/w4-bt-last-XXXXXX"; assert(mkdtemp(directory));
+    g_lastFile = std::string(directory) + "/last";
+    BdAddr peer{1, 2, 3, 4, 5, 6}, loaded{};
+    bool disconnected = true;
+    assert(!loadLast(loaded, disconnected) && !disconnected); // Legacy first-bond fallback.
+    saveLast(&peer, false);
+    assert(loadLast(loaded, disconnected) && loaded == peer && !disconnected);
+    saveLast(nullptr, true);
+    assert(!loadLast(loaded, disconnected) && disconnected); // Survives a fresh load on power-on.
+    saveLast(&peer, false);
+    assert(loadLast(loaded, disconnected) && loaded == peer && !disconnected);
+    saveLast(nullptr, false);
+    assert(!loadLast(loaded, disconnected) && !disconnected);
+    rmdir(directory);
+    Snapshot snap;
+    snap.pps = 100; snap.queueMs = 50; snap.delayReport = 200;
+    snap.micFrames = 20; snap.micErrors = 3; snap.decodeUs = 4;
+    clearTelemetry(snap);
+    assert(snap.pps == 0 && snap.queueMs == 0 && snap.delayReport == -1);
+    assert(snap.micFrames == 0 && snap.micErrors == 0 && snap.decodeUs == 0);
+}
+static void conflictingConnectRetry()
+{
+    struct Stack
+    {
+        bool linked = true, keepConflict = false;
+        std::string peer = "old peer";
+        int disconnects = 0, waits = 0, pages = 0, adoptions = 0;
+        std::function<void()> onWait;
+        bool linkUp() const { return linked; }
+        std::string peerAddress() const { return peer; }
+        bool adoptIncoming() { ++adoptions; return true; }
+        void disconnect() { ++disconnects; linked = keepConflict; }
+        bool connectTo(const BdAddr&) { ++pages; return true; }
+        bool wait(const std::function<bool()>& done, unsigned ms, bool stopOnLoss)
+        {
+            assert(ms == 2000 && !stopOnLoss);
+            ++waits;
+            if (onWait) onWait();
+            return done();
+        }
+    };
+    const BdAddr target{1, 2, 3, 4, 5, 6};
+    Stack cleared;
+    assert(connectHeadset(cleared, target, 3, [] { return false; }));
+    assert(cleared.disconnects == 1 && cleared.waits == 1 && cleared.pages == 1);
+    Stack busy; busy.keepConflict = true;
+    assert(!connectHeadset(busy, target, 3, [] { return false; }));
+    assert(busy.disconnects == 3 && busy.waits == 3 && busy.pages == 0);
+    Stack incoming;
+    incoming.onWait = [&] { incoming.linked = true; incoming.peer = addressString(target); };
+    assert(connectHeadset(incoming, target, 3, [] { return false; }));
+    assert(incoming.adoptions == 1 && incoming.pages == 0 && incoming.waits == 1);
+    Stack cancelled;
+    bool pending = false;
+    cancelled.onWait = [&] { pending = true; };
+    assert(!connectHeadset(cancelled, target, 3, [&] { return pending; }));
+    assert(cancelled.waits == 1 && cancelled.pages == 0);
+}
 static void cancelledHfpRetry()
 {
     BtHfpRetry retry;
@@ -240,6 +301,6 @@ static void cancelledHfpRetry()
 }
 int main()
 {
-    corePorts(); independentCallClock(); burstyCaptureClock(); orderedBoundedRequests(); cancelledHfpRetry();
+    corePorts(); independentCallClock(); burstyCaptureClock(); orderedBoundedRequests(); reconnectPreference(); conflictingConnectRetry(); cancelledHfpRetry();
     puts("PASS: independent call clock, bursty capture without silence/trim, bounded ordered requests, cancelled HFP retry");
 }

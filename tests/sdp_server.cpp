@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <unistd.h>
 
 #include "../third_party/bluev/src/core/bluetooth/sdp_server.cpp"
@@ -73,6 +74,24 @@ int main()
     const std::uint8_t combinedAnswer[] = {7, 0x12, 0x34, 0, 17, 0, 14, 0x36, 0, 11,
                                          0x36, 0, 8, 0x09, 0, 0, 0x0a, 0, 1, 0, 1, 0};
     expect(combined, sizeof combined, combinedAnswer, sizeof combinedAnswer);
+    // Empty or nonmatching ranges still require a complete sequence header.
+    for (const auto& ranges : {std::initializer_list<std::uint8_t>{0x35,0},
+                               std::initializer_list<std::uint8_t>{0x35,3,0x09,0xff,0xff}})
+    {
+        for (int capacity : {-1, 0, 1, 2, 3})
+        {
+            std::uint8_t out[4] = {0xa5,0xa5,0xa5,0xa5};
+            int consumed = 0;
+            const int result = bluev::buildAttributes(bluev::kRecords[0], ranges.begin(), ranges.size(),
+                                                      &consumed, out, capacity);
+            assert(result == (capacity < 3 ? -1 : 3));
+            if (capacity < 3)
+            {
+                for (auto byte : out) assert(byte == 0xa5);
+            }
+            else assert(out[0] == 0x36 && out[1] == 0 && out[2] == 0 && out[3] == 0xa5);
+        }
+    }
     alarm(0);
     std::puts("sdp server ok");
 }

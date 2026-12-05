@@ -84,6 +84,30 @@ struct HfpSdpReply
         }
         return true;
     }
+    int contextualChannel() const
+    {
+        if (!continuation.empty()) return 0;
+        auto p = attributes.data(); auto n = attributes.size();
+        Element lists;
+        if (!element(p, n, lists) || lists.type != 6 || n) return 0;
+        p = lists.data; n = lists.size;
+        int result = 0;
+        while (n)
+        {
+            Element record;
+            if (!element(p, n, record)) return 0;
+            if (record.type != 6) continue;
+            auto fields = record.data; auto left = record.size;
+            while (left)
+            {
+                Element id, value;
+                if (!element(fields, left, id) || !element(fields, left, value)) break;
+                if (id.type == 1 && id.size == 2 && id.data[0] == 0 && id.data[1] == 4 && value.type == 6)
+                    scan(value.data, value.size, 0, result);
+            }
+        }
+        return result;
+    }
     int channel() const
     {
         int result = 0;

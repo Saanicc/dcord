@@ -327,8 +327,42 @@ static void fallback_cases()
     unlink(core_path);
 }
 
+// R20-3: expanded mentions can contain many unmatched Markdown link openings.
+static void readable_unmatched_links()
+{
+    using nlohmann::json;
+    const std::string name(8192, '[');
+    const json message = {{"mentions", json::array({{{"id", "2"}, {"username", name}}})}};
+    std::string content, expected;
+    for (int i = 0; i < 128; ++i)
+    {
+        content += "<@2>";
+        expected += "@" + name;
+    }
+    assert(discord::readable(content, message) == expected);
+    // A later rejected delimiter must not restart a search for every opening.
+    for (const char *suffix : {"](x)", "](ftp://example.com)", "\n](https://example.com)"})
+        assert(discord::readable(content + suffix, message) == expected + suffix);
+    // Over the scan limit links stay as written (fast); a normal-size message is stripped.
+    const json linked_message = {{"mentions", json::array({{{"id", "2"}, {"username", "[label](https://example.com)"}}})}};
+    std::string big;
+    for (int i = 0; i < 1024; ++i)
+        big += "<@2>";
+    assert(discord::readable(big, linked_message).find("](https://example.com)") != std::string::npos);
+    assert(discord::readable("<@2> <@2>", linked_message) == "@label @label");
+    assert(discord::readable("[[a](http://x)](http://y)", json::object()) == "[a](http://y)");
+    assert(discord::readable("[a[b](http://x) [c](http://y)", json::object()) == "ab [c");
+    assert(discord::readable("[](http://x)[b](http://y)", json::object()) == "[b](http://y)");
+    assert(discord::readable("[[[no link", json::object()) == "[[[no link");
+    assert(discord::readable("[label](https://example.com) [unfinished](", json::object()) ==
+           "label [unfinished](");
+    assert(discord::readable("[one](ftp://example.com) [two](https://example.com)", json::object()) ==
+           "[one](ftp://example.com) two");
+}
+
 int main()
 {
+    readable_unmatched_links();
     for (int cmd : {F_GETFL, F_SETFL})
     {
         fail_fcntl = cmd;

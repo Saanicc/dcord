@@ -143,9 +143,9 @@ void product_name(int fd, uint8_t index, char *out, size_t cap, uint64_t deadlin
     if (!index) return;
     uint8_t s[256]{};
     // No short-OK flag: first request the length, then exactly that many bytes.
-    if (control(fd, 0x80, 6, 0x0300 | index, 0x0409, s, 2, deadline_ms) || s[0] <= 2) return;
+    if (control(fd, 0x80, 6, 0x0300 | index, 0x0409, s, 2, deadline_ms) || s[0] <= 2 || (s[0] & 1) || s[1] != 3) return;
     const unsigned len = s[0];
-    if (control(fd, 0x80, 6, 0x0300 | index, 0x0409, s, (uint16_t)len, deadline_ms) || s[1] != 3) return;
+    if (control(fd, 0x80, 6, 0x0300 | index, 0x0409, s, (uint16_t)len, deadline_ms) || s[1] != 3 || s[0] != len) return;
     size_t n = 0;
     for (unsigned i = 2; i + 1 < len && n + 1 < cap; i += 2)
         out[n++] = s[i+1] || s[i] < 0x20 || s[i] > 0x7e ? '?' : (char)s[i];
@@ -587,8 +587,19 @@ class Stream {
         if (initialized && cleanup && !gone && now_ms() < cleanup_deadline) {
             usb_fs_uninit u{}; io(USB_FS_UNINIT, &u, "USB_FS_UNINIT");
         }
-        if (cleanup && !gone && now_ms() < cleanup_deadline) restore_volume(cleanup_deadline);
-        if (cleanup && !gone && now_ms() < cleanup_deadline) restore_selectors(cleanup_deadline);
+        for (unsigned attempt = 0; attempt < 3 && cleanup && !gone && now_ms() < cleanup_deadline; attempt++) {
+            restore_volume(cleanup_deadline);
+            restore_clocks(cleanup_deadline);
+            restore_selectors(cleanup_deadline);
+            if (!mute_dirty && !volume_dirty[0] && !volume_dirty[1] && !volume_dirty[2] &&
+                saved_clocks.empty() && saved_selectors.empty()) break;
+            if (attempt < 2 && now_ms() + 10 < cleanup_deadline) usleep(10000);
+        }
+        if (mute_dirty || volume_dirty[0] || volume_dirty[1] || volume_dirty[2] ||
+            !saved_clocks.empty() || !saved_selectors.empty())
+            LOG("USB audio %s: handback controls unresolved mute %d volume mask %u clocks %zu selectors %zu",
+                device.name, mute_dirty, (unsigned)volume_dirty[0] | ((unsigned)volume_dirty[1] << 1) |
+                ((unsigned)volume_dirty[2] << 2), saved_clocks.size(), saved_selectors.size());
         for (unsigned i = 0; i < formats.interface_count && cleanup && !gone && now_ms() < cleanup_deadline; i++)
             if (touched[i]) alt(i, formats.zero_alt[i]);
         int handback_fd = g_rescue.release(rescue_slot);
@@ -683,6 +694,7 @@ class Stream {
         int min = 32767, max = -32768;
     };
     uac_feature feature{};
+    bool controls_diagnosed = false;
     VolumeChannel hardware_channels[3];
     bool hardware_volume = false, hardware_known = false, hardware_muted = false, hardware_settled = false;
     bool mute_dirty = false, volume_dirty[3]{}, saved_mute_valid = false, saved_volume_valid[3]{};
@@ -692,6 +704,8 @@ class Stream {
     unsigned volume_fallback_pending = 0;
     struct SavedSelector { uint16_t index; uint8_t pin; };
     std::vector<SavedSelector> saved_selectors;
+    struct SavedClock { uint16_t index; uint32_t rate; };
+    std::vector<SavedClock> saved_clocks;
 
     static bool same_stream_format(const uac_format& a, const uac_format& b)
     {
@@ -755,10 +769,68 @@ class Stream {
         if (saved_mute_valid && saved_mute) { write_mute(saved_mute); write_vols(); }
         else { write_vols(); write_mute(saved_mute); }
     }
+    void diagnose_controls()
+    {
+        if (controls_diagnosed || stopping() || gone) return;
+        controls_diagnosed = true;
+        const auto& bytes = identity.descriptors;
+        int ac = -1;
+        uint16_t version = 0;
+        for (size_t off = 9; off < bytes.size() && !gone && !stopping(); off += bytes[off]) {
+            const uint8_t *d = bytes.data() + off;
+            if (d[1] == 4) {
+                ac = d[3] == 0 && d[5] == 1 && d[6] == 1 ? d[2] : -1;
+                version = 0;
+            } else if (ac >= 0 && d[1] == 0x24) {
+                if (d[2] == 1 && d[0] >= 5) version = uac_le16(d + 3);
+                // Raw bytes include every source ID and controls, including
+                // unsupported entities needed to diagnose a rejected path.
+                char hex[3 * 255 + 1]{};
+                for (unsigned n = 0; n < d[0]; n++) snprintf(hex + 3*n, 4, "%02x ", d[n]);
+                LOG("USB audio %s: AC %d UAC %04x subtype %u descriptor %s", device.name, ac, version, d[2], hex);
+                if ((d[2] == 2 || d[2] == 3) && d[0] >= 6) {
+                    LOG("USB audio %s: AC %d %s terminal %u type %04x source %u", device.name, ac,
+                        d[2] == 2 ? "input" : "output", d[3], uac_le16(d + 4), d[2] == 3 && d[0] >= 8 ? d[7] : 0);
+                } else if ((d[2] == 4 || d[2] == 5) && d[0] >= 5) {
+                    LOG("USB audio %s: AC %d %s unit %u pins %u", device.name, ac,
+                        d[2] == 4 ? "mixer" : "selector", d[3], d[4]);
+                    for (unsigned pin = 0; pin < d[4] && 5 + pin < d[0]; pin++)
+                        LOG("USB audio %s: AC %d unit %u pin %u source %u", device.name, ac, d[3], pin + 1, d[5 + pin]);
+                } else if (d[2] == 6 && d[0] >= 5) {
+                    LOG("USB audio %s: AC %d feature unit %u source %u", device.name, ac, d[3], d[4]);
+                }
+                if (d[2] != 6 || d[0] < 7 || (version != 0x200 && !(version >= 0x100 && version < 0x200))) continue;
+                unsigned width = version == 0x200 ? 4 : d[5];
+                unsigned start = version == 0x200 ? 5 : 6;
+                if (!width || width > 4 || d[0] < start + width + 1 || (d[0] - start - 1) % width) continue;
+                const unsigned channels = (d[0] - start - 1) / width;
+                const uint16_t index = (uint16_t)((unsigned)d[3] << 8) | (uint16_t)ac;
+                for (unsigned ch = 0; ch < channels && !gone && !stopping(); ch++) {
+                    uint32_t bits = uac_le(d + start + ch*width, width);
+                    for (unsigned cs = 1; cs <= 2 && !gone && !stopping(); cs++) {
+                        unsigned access = version == 0x200 ? (bits >> (2*(cs-1))) & 3 : (bits >> (cs-1)) & 1;
+                        if (!access || (version == 0x200 && access == 2)) continue;
+                        uint8_t value[2]{};
+                        int rc = control(fd, 0xa1, version == 0x200 ? 1 : 0x81,
+                            (uint16_t)((cs << 8) | ch), index, value, (uint16_t)cs, now_ms() + 250);
+                        int error = rc ? errno : 0;
+                        LOG("USB audio %s: AC %d FU %u source %u channel %u %s GET_CUR rc %d errno %d value %d",
+                            device.name, ac, d[3], d[4], ch, cs == 1 ? "mute" : "volume (1/256 dB)",
+                            rc, error, cs == 1 ? value[0] : (int16_t)uac_le16(value));
+                        if (rc && usb_audio_device_gone(error)) gone = true;
+                    }
+                }
+            }
+        }
+    }
     void open_volume()
     {
+        diagnose_controls();
         if (!formats.playback.present || stopping() || gone) return;
-        feature = uac_playback_feature(identity.descriptors.data(), identity.descriptors.size(), &formats.playback);
+        const char *reason;
+        feature = uac_playback_feature_reason(identity.descriptors.data(), identity.descriptors.size(), &formats.playback, &reason);
+        LOG("USB audio %s: playback terminal %u AC %u FU %u: %s", device.name,
+            formats.playback.terminal, formats.playback.control_interface, feature.id, reason);
         if (!feature.id) return;
         const bool uac2 = formats.playback.version == 0x200;
         const uint8_t get_cur = uac2 ? 1 : 0x81;
@@ -804,7 +876,7 @@ class Stream {
             }
             if (c.min > std::min(0, c.max)) return;
             if (control(fd, 0xa1, get_cur, (uint16_t)(0x0200u | ch), index, bytes, 2, deadline)) return;
-            saved_volume[ch] = (int16_t)uac_le16(bytes);
+            hardware_current[ch] = saved_volume[ch] = (int16_t)uac_le16(bytes);
             saved_volume_valid[ch] = true;
         }
         hardware_volume = true;
@@ -876,7 +948,7 @@ class Stream {
                 // No ramp from unity: every replacement buffer must be attenuated
                 // before full-scale hardware can expose it.
                 volume = {headset_volume_gain(step), 1};
-                volume_fallback_pending = USB_AUDIO_TRANSFERS;
+                volume_fallback_pending = (1u << USB_AUDIO_TRANSFERS) - 1;
             } else {
                 finish_volume_fallback();
             }
@@ -893,13 +965,43 @@ class Stream {
         // Preserve original controls for close_device(), including failed writes.
         const uint16_t index = (uint16_t)(feature.id << 8) | formats.playback.control_interface;
         const uint64_t deadline = now_ms() + 1000;
+        unsigned written = 0;
+        int stuck = 0;
+        bool failed_channel = false;
         for (unsigned ch = 0; ch < 3 && !gone && !stopping() && now_ms() < deadline; ch++) {
             if (!(feature.volume_mask & (1u << ch))) continue;
             uint8_t bytes[2];
-            put_le(bytes, (uint16_t)hardware_value(ch, 10), 2);
+            const int target = hardware_value(ch, 10);
+            put_le(bytes, (uint16_t)target, 2);
             volume_dirty[ch] = true;
-            if (control(fd, 0x21, 1, (uint16_t)(0x0200u | ch), index, bytes, 2, deadline) && usb_audio_device_gone(errno))
-                gone = true;
+            if (control(fd, 0x21, 1, (uint16_t)(0x0200u | ch), index, bytes, 2, deadline)) {
+                if (usb_audio_device_gone(errno)) gone = true;
+                stuck = hardware_current[ch];
+                failed_channel = true;
+            } else {
+                hardware_current[ch] = target;
+                written |= 1u << ch;
+            }
+        }
+        if (failed_channel) {
+            for (unsigned ch = 0; ch < 3 && !gone && !stopping() && now_ms() < deadline; ch++) {
+                if (!(written & (1u << ch))) continue;
+                bool supported = false;
+                const auto& c = hardware_channels[ch];
+                for (unsigned n = 0; n < c.count; n++) {
+                    const auto& r = c.ranges[n];
+                    supported |= stuck >= r.min && stuck <= r.max &&
+                        (!r.resolution || (stuck - r.min) % r.resolution == 0);
+                }
+                uint8_t bytes[2];
+                put_le(bytes, (uint16_t)stuck, 2);
+                if (supported && !control(fd, 0x21, 1, (uint16_t)(0x0200u | ch), index, bytes, 2, deadline))
+                    hardware_current[ch] = stuck;
+                else {
+                    if (supported && usb_audio_device_gone(errno)) gone = true;
+                    LOG("USB audio %s: fallback channel %u could not align to %.2f dB", device.name, ch, stuck / 256.0);
+                }
+            }
         }
         if (feature.mute && !gone && !stopping() && now_ms() < deadline) {
             uint8_t muted = 0;
@@ -981,20 +1083,44 @@ class Stream {
     }
     void restore_selectors(uint64_t deadline)
     {
-        while (!saved_selectors.empty() && fd >= 0 && !gone && now_ms() < deadline) {
-            auto s = saved_selectors.back();
-            saved_selectors.pop_back();
+        for (size_t n = saved_selectors.size(); n && fd >= 0 && !gone && now_ms() < deadline; n--) {
+            auto s = saved_selectors[n - 1];
             uint8_t pin = s.pin;
-            if (control(fd, 0x21, 1, 0x0100, s.index, &pin, 1, deadline) && usb_audio_device_gone(errno))
-                gone = true;
+            if (!control(fd, 0x21, 1, 0x0100, s.index, &pin, 1, deadline))
+                saved_selectors.erase(saved_selectors.begin() + n - 1);
+            else if (usb_audio_device_gone(errno)) gone = true;
         }
-        saved_selectors.clear();
+    }
+    void record_saved_clock(uint16_t index, uint32_t rate)
+    {
+        for (const auto& c : saved_clocks) if (c.index == index) return;
+        saved_clocks.push_back({index, rate});
+    }
+    void restore_clocks(uint64_t deadline)
+    {
+        for (size_t n = saved_clocks.size(); n && fd >= 0 && !gone && now_ms() < deadline; n--) {
+            auto c = saved_clocks[n - 1];
+            uint8_t rate[4]; put_le(rate, c.rate, 4);
+            if (!control(fd, 0x21, 1, 0x0100, c.index, rate, 4, deadline))
+                saved_clocks.erase(saved_clocks.begin() + n - 1);
+            else if (usb_audio_device_gone(errno)) gone = true;
+        }
     }
     bool try_clock_path(const uac_format& f, uint64_t deadline)
     {
         if (gone || stopping() || now_ms() >= deadline) return false;
         std::vector<SavedSelector> undo;
+        uint16_t changed_clock = 0;
+        uint32_t original_rate = 0;
         auto rollback = [&] {
+            if (changed_clock) {
+                uint8_t rate[4]; put_le(rate, original_rate, 4);
+                if (gone || now_ms() >= deadline) record_saved_clock(changed_clock, original_rate);
+                else if (control(fd, 0x21, 1, 0x0100, changed_clock, rate, 4, deadline)) {
+                    record_saved_clock(changed_clock, original_rate);
+                    if (usb_audio_device_gone(errno)) gone = true;
+                }
+            }
             while (!undo.empty()) {
                 auto s = undo.back();
                 undo.pop_back();
@@ -1050,17 +1176,21 @@ class Stream {
             rollback();
             return false;
         }
-        uint8_t rate[4];
-        put_le(rate, VAU_RATE, 4);
-        // A descriptor-declared read-only clock cannot accept SET_CUR. Avoid
-        // a STALL/EIO there, and verify its fixed rate with GET_CUR instead.
-        int rc = (f.clock_controls & 3) == 1 ? 0 : control(fd, 0x21, 1, 0x0100, index, rate, 4, deadline);
-        if (rc && unplug_error(errno)) { failed_ioctl("clock rate SET_CUR", errno); rollback(); return false; }
-        memset(rate, 0, sizeof rate);
+        uint8_t rate[4]{};
+        if (!ctl(0xa1, 1, 0x0100, index, rate, 4, "clock rate GET_CUR", deadline)) { rollback(); return false; }
+        original_rate = uac_le(rate, 4);
+        // Only a declared read-only clock skips SET_CUR; devices that declare no
+        // access bits were always tried and verified (working DACs rely on it).
+        if ((f.clock_controls & 3) != 1 && original_rate != VAU_RATE) {
+            changed_clock = index; // Save before SET_CUR: even a failed request may change hardware.
+            put_le(rate, VAU_RATE, 4);
+            if (!ctl(0x21, 1, 0x0100, index, rate, 4, "clock rate SET_CUR", deadline)) { rollback(); return false; }
+        }
         if (!ctl(0xa1, 1, 0x0100, index, rate, 4, "clock rate GET_CUR", deadline) || uac_le(rate, 4) != VAU_RATE) {
             rollback();
             return false;
         }
+        if (changed_clock) record_saved_clock(index, original_rate);
         for (const auto& s : undo) record_saved_selector(s.index, s.pin);
         return true;
     }
@@ -1121,8 +1251,10 @@ class Stream {
         prepare(i, silence);
         if (!start(i)) return false;
         // Count freshly prepared OUT buffers only, after successful queueing.
-        if (i < USB_AUDIO_TRANSFERS && volume_fallback_pending && !--volume_fallback_pending)
-            finish_volume_fallback();
+        if (i < USB_AUDIO_TRANSFERS && (volume_fallback_pending & (1u << i))) {
+            volume_fallback_pending &= ~(1u << i);
+            if (!volume_fallback_pending) finish_volume_fallback();
+        }
         uint64_t now = now_us();
         if (i < USB_AUDIO_TRANSFERS && now > due)
             counts.refill_us = std::max(counts.refill_us, now - due);
@@ -1407,6 +1539,31 @@ void *worker(void *)
         d.status.active = d.status.active_out = d.status.active_in = 0;
         if (d.kernel > 0) snprintf(d.status.reason, sizeof d.status.reason, "Returning to PS5");
     };
+    auto reconcile_streams = [&](const size_t picked[2]) {
+        for (auto& stream : streams) {
+            for (size_t i = 0; i < devices.size(); i++) {
+                Device& d = devices[i];
+                if (strcmp(d.status.node, stream->device.node)) continue;
+                bool output = picked[0] == i, input = picked[1] == i;
+                // Directional picks authorize a manual take, but changing those
+                // picks does not revoke it. Settings mode/saved-device still can.
+                bool retained_manual = retains_manual(stream.get());
+                auto action = lease_action(d, mode, saved_vid, saved_pid, retained_manual);
+                if (!usb_audio_keep_open(output || input, d.kernel > 0, voice_wanted(), action))
+                    stop_stream(stream.get(), d);
+                else {
+                    std::lock_guard<std::mutex> lock(g_mutex);
+                    if (!stream->stop) {
+                        stream->requested_out = output;
+                        stream->requested_in = input;
+                        d.status.active_out = output;
+                        d.status.active_in = input;
+                    }
+                }
+                break;
+            }
+        }
+    };
     auto reap_streams = [&] {
         for (auto it = streams.begin(); it != streams.end();) {
             Stream& stream = **it;
@@ -1606,7 +1763,7 @@ void *worker(void *)
                             next_policy = 0;
                         } else if (busy && existing != devices.end() && (existing->exhausted || existing->handback_failed)) {
                             schedule_pending(name, now + 30000, false);
-                        } else if (busy && existing == devices.end()) {
+                        } else if (busy) {
                             schedule_pending(name, now, true);
                         } else if (!busy) {
                             clear_pending(name);
@@ -1651,33 +1808,12 @@ void *worker(void *)
             }
             size_t picked[2];
             select_devices(now, picked);
-            for (auto& stream : streams) {
-                for (size_t i = 0; i < devices.size(); i++) {
-                    Device& d = devices[i];
-                    if (strcmp(d.status.node, stream->device.node)) continue;
-                    bool output = picked[0] == i, input = picked[1] == i;
-                    // Directional picks authorize a manual take, but changing those
-                    // picks does not revoke it. Settings mode/saved-device still can.
-                    bool retained_manual = retains_manual(stream.get());
-                    auto action = lease_action(d, mode, saved_vid, saved_pid, retained_manual);
-                    if (!usb_audio_keep_open(output || input, d.kernel > 0, voice_wanted(), action))
-                        stop_stream(stream.get(), d);
-                    else {
-                        std::lock_guard<std::mutex> lock(g_mutex);
-                        if (!stream->stop) {
-                            stream->requested_out = output;
-                            stream->requested_in = input;
-                            d.status.active_out = output;
-                            d.status.active_in = input;
-                        }
-                    }
-                    break;
-                }
-            }
+            reconcile_streams(picked);
             publish(devices);
         }
         size_t picked[2];
         select_devices(now_ms(), picked);
+        reconcile_streams(picked);
         for (unsigned direction = 0; direction < 2; direction++) {
             if (picked[direction] >= devices.size()) continue;
             Device& d = devices[picked[direction]];

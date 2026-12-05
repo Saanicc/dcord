@@ -749,6 +749,73 @@ static void test_r14_12_stream_cancel_and_wait(void)
     stream_forget_gateway();
 }
 
+// R13-2: commit and welcome failures share a three-request budget per group.
+static void assert_readd_messages(int expected)
+{
+    assert(ws_sent_count == expected);
+    for (int i = 0; i < ws_sent_count; i++) {
+        cJSON *m = cJSON_Parse(ws_sent_text[i]);
+        assert(m && num(m, "op") == 31);
+        assert(num(cJSON_GetObjectItem(m, "d"), "transition_id") == 7);
+        cJSON_Delete(m);
+    }
+}
+
+static void test_r13_2_bounded_readds(void)
+{
+    for (int code = 29; code <= 30; code++) {
+        conn *c = calloc(1, sizeof *c);
+        assert(c);
+        strcpy(c->server_id, "1000");
+        strcpy(c->user_id, "42");
+        dave_start(c, 1);
+        assert(c->dave);
+        uint8_t frame[] = {0, 1, (uint8_t)code, 0, 7};
+        ws_sent_count = 0;
+        fake_commit_fail = 1;
+        for (int i = 0; i < 32; i++) {
+            frame[2] = (uint8_t)(29 + i % 2);
+            on_binary(c, frame, sizeof frame);
+        }
+        assert_readd_messages(3);
+        assert(c->readds == 3 && !c->dave_ready);
+
+        // Either successful commit or welcome restores the budget.
+        frame[2] = (uint8_t)code;
+        frame[3] = frame[4] = 0; // immediate transition, no op 23
+        fake_commit_fail = 0;
+        on_binary(c, frame, sizeof frame);
+        assert(c->readds == 0 && c->dave_ready);
+        frame[4] = 7;
+        ws_sent_count = 0;
+        fake_commit_fail = 1;
+        for (int i = 0; i < 8; i++)
+            on_binary(c, frame, sizeof frame);
+        assert_readd_messages(3);
+        assert(c->readds == 3);
+
+        // Only epoch 1 forms a new group, matching voice's reset behavior.
+        assert(!on_text(c, "{\"op\":24,\"d\":{\"epoch\":2,\"protocol_version\":1}}"));
+        assert(c->readds == 3);
+        assert(!on_text(c, "{\"op\":24,\"d\":{\"epoch\":1,\"protocol_version\":1}}"));
+        assert(c->readds == 0 && !c->dave_ready);
+        ws_sent_count = 0;
+        on_binary(c, frame, sizeof frame);
+        assert_readd_messages(1);
+        assert(c->readds == 1);
+
+        // A locally formed group from proposals resets the same budget.
+        frame[2] = 27;
+        fake_proposals_reply = 1;
+        on_binary(c, frame, sizeof frame);
+        assert(c->readds == 0 && c->dave_ready);
+        fake_proposals_reply = fake_commit_fail = 0;
+        daveSessionDestroy(c->dave);
+        free(c);
+    }
+    ws_sent_count = 0;
+}
+
 int main(void)
 {
     test_r1_4_golive_and_getters();
@@ -756,6 +823,7 @@ int main(void)
     test_r7_7_generation_teardown();
     test_r1_17_pacing_generation();
     test_r14_12_stream_cancel_and_wait();
-    printf("PASS: stream-test (R1-4, R7-7, R1-17, R14-12)\n");
+    test_r13_2_bounded_readds();
+    printf("PASS: stream-test (R1-4, R7-7, R1-17, R14-12, R13-2)\n");
     return 0;
 }
