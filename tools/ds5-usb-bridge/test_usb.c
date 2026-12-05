@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "ds5_usb_pcm.h"
 #include "pcm_stream.h"
+#include "ds5_usb_identity.h"
+
+void ds5_usb_runtime_tests(void);
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -176,6 +179,18 @@ static void test_pcm_socket(void)
 
 int main(void)
 {
+    ds5_usb_runtime_tests();
+    // R3-3: serial comparison is exact, including UTF-16 high bytes and length.
+    ds5_usb_identity first = {.vid = {0x4c, 5}, .pid = {0xe6, 0x0c},
+        .serial = {4, 3, 'A', 0}};
+    ds5_usb_identity second = first;
+    assert(ds5_usb_identity_equal(&first, &second));
+    second.serial[3] = 1;
+    assert(!ds5_usb_identity_equal(&first, &second));
+    second = first; second.serial[0] = 0;
+    assert(!ds5_usb_identity_equal(&first, &second));
+    second = first; second.pid[0] ^= 1;
+    assert(!ds5_usb_identity_equal(&first, &second));
     test_mapping();
     test_format();
     test_pcm_fragments();

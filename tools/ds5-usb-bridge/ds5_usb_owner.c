@@ -46,6 +46,10 @@ int ds5_usb_owner_try(ds5_usb_owner *owner, const char *directory, const char *n
         close(fd);
         return busy ? 1 : -1;
     }
+    // The lock inode journals recovery intent before any marker/device mutation.
+    // Unlike the marker, this byte needs no final rewrite when handing back fails.
+    char intent = 0;
+    int retryable = pread(fd, &intent, 1, 0) == 1 && intent == 'R';
     int recover = 0;
     int marker_fd = open(owner->marker, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     if (marker_fd >= 0) {
@@ -70,8 +74,8 @@ int ds5_usb_owner_try(ds5_usb_owner *owner, const char *directory, const char *n
             (void)strtoll(timestamp, &end, 10);
             valid = valid && !errno && end != timestamp && !*end;
         }
-        // Conservative on PID reuse or a live process that lost its lock unexpectedly.
-        if (valid && pid > 0 && pid <= INT_MAX && (kill((pid_t)pid, 0) == 0 || errno != ESRCH)) {
+        // Legacy markers lack journaled intent: remain conservative on live PID reuse.
+        if (!retryable && valid && pid > 0 && pid <= INT_MAX && (kill((pid_t)pid, 0) == 0 || errno != ESRCH)) {
             close(fd);
             return 1;
         }
@@ -81,6 +85,10 @@ int ds5_usb_owner_try(ds5_usb_owner *owner, const char *directory, const char *n
         return -1;
     }
     // Durable before recovery OR takeover can touch the device.
+    if (pwrite(fd, "R", 1, 0) != 1 || fsync(fd)) {
+        close(fd);
+        return -1;
+    }
     if (mark(owner->marker, name, (long)getpid())) {
         (void)mark(owner->marker, "recovery_needed", 0);
         close(fd);
@@ -108,6 +116,8 @@ int ds5_usb_owner_release(ds5_usb_owner *owner, int verified)
     if (owner->fd < 0)
         return 0;
     int rc = verified ? unlink(owner->marker) : mark(owner->marker, "recovery_needed", 0);
+    if (verified && rc == 0 && (ftruncate(owner->fd, 0) || fsync(owner->fd)))
+        rc = -1;
     // Never unlink the lock inode. A crash leaves the marker for the next lock holder.
     close(owner->fd);
     owner->fd = -1;
