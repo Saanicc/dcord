@@ -880,12 +880,12 @@ int main(void)
         snprintf(fifo, sizeof fifo, "%s/param.json", fdir);
         assert(mkfifo(fifo, 0600) == 0);
         alarm(2);
-        status_reinstall_init(fifo, fifo);
+        status_reinstall_init(fifo, fifo, 0);
         char *sj = status_json(0, NULL);
         alarm(0);
         assert(sj && strstr(sj, "\"reinstall_needed\":false"));
         free(sj);
-        status_reinstall_init(NULL, NULL);
+        status_reinstall_init(NULL, NULL, 0);
         assert(unlink(fifo) == 0 && rmdir(fdir) == 0);
     }
     concurrent_quit();

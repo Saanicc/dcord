@@ -36,7 +36,7 @@ static time_t started;
 
 static pthread_mutex_t reinstall_lock = PTHREAD_MUTEX_INITIALIZER;
 static char registered_param[512], package_param[512];
-static int reinstall_cached, reinstall_reported;
+static int reinstall_cached, reinstall_reported, reinstall_migrated;
 static time_t reinstall_next;
 
 static int read_title(const char *path, char title[256])
@@ -78,29 +78,35 @@ static int reinstall_needed(void)
 {
     struct timespec now;
     int timed = clock_gettime(CLOCK_MONOTONIC, &now) == 0;
-    char registered[256], package[256];
-    int report = 0;
+    char registered[256] = "", package[256] = "";
+    int report = 0, migrated;
     pthread_mutex_lock(&reinstall_lock);
-    if (!*registered_param || !*package_param) {
+    if ((!*registered_param || !*package_param) && !reinstall_migrated) {
         pthread_mutex_unlock(&reinstall_lock);
         return 0;
     }
     if (!timed || now.tv_sec >= reinstall_next) {
-        reinstall_cached = read_title(registered_param, registered) && read_title(package_param, package) &&
-                           strcmp(registered, package) != 0;
+        reinstall_cached = reinstall_migrated ||
+                           (read_title(registered_param, registered) && read_title(package_param, package) &&
+                            strcmp(registered, package) != 0);
         reinstall_next = timed ? now.tv_sec + 5 : 0;
         report = reinstall_cached && !reinstall_reported;
         if (report) reinstall_reported = 1;
     }
     int needed = reinstall_cached;
+    migrated = reinstall_migrated;
     pthread_mutex_unlock(&reinstall_lock);
     // INFO also writes status_log: never hold the session-status lock here.
-    if (report)
-        log_info_printf("reinstall: registered title '%s' differs from package '%s'", registered, package);
+    if (report) {
+        if (migrated)
+            log_info_printf("reinstall: data directory migrated; re-add Dcord");
+        else
+            log_info_printf("reinstall: registered title '%s' differs from package '%s'", registered, package);
+    }
     return needed;
 }
 
-void status_reinstall_init(const char *registered, const char *package)
+void status_reinstall_init(const char *registered, const char *package, int migrated)
 {
     pthread_mutex_lock(&reinstall_lock);
     registered_param[0] = package_param[0] = 0;
@@ -109,6 +115,7 @@ void status_reinstall_init(const char *registered, const char *package)
         snprintf(package_param, sizeof package_param, "%s", package);
     }
     reinstall_cached = 0;
+    reinstall_migrated = migrated;
     reinstall_next = 0;
     pthread_mutex_unlock(&reinstall_lock);
     (void)reinstall_needed();

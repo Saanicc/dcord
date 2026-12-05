@@ -425,7 +425,7 @@ int main(void)
     // freeze comes from stale registered metadata; the check below requests reinstall.
     if (log_init(DATA_DIR "/logs", NULL) != 0)
         LOG("logs: file sink or app log copying unavailable");
-    status_reinstall_init("/user/appmeta/PPSA99072/param.json", APP_DIR "/sce_sys/param.json");
+    status_reinstall_init("/user/appmeta/PPSA99072/param.json", APP_DIR "/sce_sys/param.json", migrated & DATA_MIGRATED);
     if (migrated & DATA_MIGRATED)
         LOG("data: moved /data/ps5-discord to %s", DATA_DIR);
     if ((migrated & DATA_BOTH_EXIST) && !(migrated & DATA_COPY_FAILED))
