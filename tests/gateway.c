@@ -4,13 +4,73 @@
 // drops it only when Discord says it is not resumable, and a heartbeat that goes
 // unanswered ends the connection. Title names for "Playing" from param.json and param.sfo.
 #include <unistd.h>
+#include <time.h>
+#include "../src/playing.h"
+#include "../src/prefs.h"
+
+static int fake_clock_gettime(clockid_t clock, struct timespec *t);
+static time_t fake_time(time_t *t);
+static void fake_playing_now(char title[16], char *name, size_t cap);
+static void fake_playing_cover(const char *title, const char *token, char *out, size_t cap);
+static int fake_prefs_get(const char *key);
+
+#define clock_gettime fake_clock_gettime
+#define time fake_time
+#define playing_now fake_playing_now
+#define playing_cover fake_playing_cover
+#define prefs_get fake_prefs_get
 // docs: 1-5 s before a fresh identify; not in a test
 #define sleep(s) ((void)(s))
 #include "../src/gateway.c"
 #undef sleep
+#undef clock_gettime
+#undef time
+#undef playing_now
+#undef playing_cover
+#undef prefs_get
 
 #include <assert.h>
 #include <sys/stat.h>
+
+static int fake_clock, share_game = 1;
+static int64_t clock_ms;
+static time_t wall_time;
+static const char *game_name = "", *game_cover = "";
+
+static int fake_clock_gettime(clockid_t clock, struct timespec *t)
+{
+    if (!fake_clock)
+        return clock_gettime(clock, t);
+    assert(clock == CLOCK_MONOTONIC);
+    t->tv_sec = clock_ms / 1000;
+    t->tv_nsec = clock_ms % 1000 * 1000000;
+    return 0;
+}
+
+static time_t fake_time(time_t *t)
+{
+    time_t value = fake_clock ? wall_time : time(NULL);
+    if (t)
+        *t = value;
+    return value;
+}
+
+static void fake_playing_now(char title[16], char *name, size_t cap)
+{
+    snprintf(title, 16, "%s", "PPSA00001");
+    snprintf(name, cap, "%s", game_name);
+}
+
+static void fake_playing_cover(const char *title, const char *token, char *out, size_t cap)
+{
+    assert(strcmp(title, "PPSA00001") == 0 && token && token[0]);
+    snprintf(out, cap, "%s", game_cover);
+}
+
+static int fake_prefs_get(const char *key)
+{
+    return strcmp(key, "share_game") == 0 ? share_game : prefs_get(key);
+}
 
 // main.c's, which this test does not link.
 int core_sign_out(void)
@@ -116,6 +176,8 @@ int ws_open_cancel(ws_conn *ws, const char *url, tls_cancel_fn cancel, void *ctx
 }
 
 static int sent_self_mute;
+static int presence_sends, fail_presence;
+static cJSON *sent_presence;
 
 int ws_send(ws_conn *ws, int opcode, const void *data, size_t len)
 {
@@ -125,6 +187,12 @@ int ws_send(ws_conn *ws, int opcode, const void *data, size_t len)
     sent_op = (int)cJSON_GetNumberValue(cJSON_GetObjectItem(m, "op"));
     heartbeats += sent_op == OP_HEARTBEAT;
     cJSON *d = cJSON_GetObjectItem(m, "d");
+    if (sent_op == OP_PRESENCE) {
+        presence_sends++;
+        cJSON_Delete(sent_presence);
+        sent_presence = cJSON_Duplicate(d, 1);
+        assert(sent_presence);
+    }
     const char *sid = cJSON_GetStringValue(cJSON_GetObjectItem(d, "session_id"));
     snprintf(sent_session, sizeof sent_session, "%s", sid ? sid : "");
     if (sent_op == OP_VOICE_STATE)
@@ -132,7 +200,7 @@ int ws_send(ws_conn *ws, int opcode, const void *data, size_t len)
     cJSON *seq = cJSON_GetObjectItem(d, "seq");
     sent_seq = cJSON_IsNumber(seq) ? seq->valuedouble : -2;
     cJSON_Delete(m);
-    return 0;
+    return sent_op == OP_PRESENCE && fail_presence ? -1 : 0;
 }
 
 int ws_recv(ws_conn *ws, int timeout_ms)
@@ -165,6 +233,152 @@ void ws_close(ws_conn *ws, uint16_t code)
 static int64_t elapsed_since(int64_t t)
 {
     return now_ms() - t;
+}
+
+static void presence_ready(gateway *g, int linked)
+{
+    const char *accounts = linked ? "[{\"type\":\"playstation\",\"show_activity\":true}]" : "[]";
+    char json[512];
+    snprintf(json, sizeof json, "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"presence\","
+             "\"user\":{\"id\":\"1\"},\"connected_accounts\":%s}}", accounts);
+    assert(on_message(g, json) == 0 && g->ready);
+}
+
+static void presence_advance(int ms)
+{
+    clock_ms += ms;
+    wall_time = 1700000000 + clock_ms / 1000;
+}
+
+static int64_t presence_is(const char *name, const char *cover)
+{
+    assert(sent_presence);
+    cJSON *acts = cJSON_GetObjectItem(sent_presence, "activities");
+    assert(cJSON_IsArray(acts) && cJSON_GetArraySize(acts) == (name[0] ? 1 : 0));
+    if (!name[0])
+        return 0;
+    cJSON *a = cJSON_GetArrayItem(acts, 0);
+    assert(json_int(a, "type", -1) == 0);
+    const char *sent_name = cJSON_GetStringValue(cJSON_GetObjectItem(a, "name"));
+    assert(sent_name && strcmp(sent_name, name) == 0);
+    cJSON *assets = cJSON_GetObjectItem(a, "assets");
+    if (cover[0]) {
+        const char *image = cJSON_GetStringValue(cJSON_GetObjectItem(assets, "large_image"));
+        assert(image && strcmp(image, cover) == 0);
+    } else {
+        assert(!assets);
+    }
+    return json_int(cJSON_GetObjectItem(a, "timestamps"), "start", -1);
+}
+
+static void game_presence(void)
+{
+    fake_clock = 1;
+    for (int linked = 0; linked <= 1; linked++) {
+        gateway g = {.token = "t", .seq = -1};
+        clock_ms = 100000;
+        presence_advance(0);
+        share_game = 1;
+        game_name = "Astro Bot";
+        game_cover = "";
+        presence_sends = 0;
+
+        // Neither a new connection nor HELLO is enough to send presence.
+        assert(send_pending(&g) == 0 && presence_sends == 0);
+        assert(on_message(&g, "{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}") == 0);
+        assert(send_pending(&g) == 0 && presence_sends == 0);
+        presence_ready(&g, linked);
+        assert(send_pending(&g) == 0 && presence_sends == 1);
+        int64_t start = presence_is("Astro Bot", "");
+        assert(start == (int64_t)wall_time * 1000);
+
+        // A late cover waits for the 15 s poll, then keeps the game's start time.
+        game_cover = "mp:external/astro";
+        presence_advance(14999);
+        assert(send_pending(&g) == 0 && presence_sends == 1);
+        presence_advance(1);
+        assert(send_pending(&g) == 0 && presence_sends == 2);
+        assert(presence_is("Astro Bot", game_cover) == start);
+        presence_advance(15000);
+        assert(send_pending(&g) == 0 && presence_sends == 2); // unchanged
+
+        // Changing games starts a new timer, and stopping clears activities.
+        game_name = "PRAGMATA";
+        game_cover = "";
+        presence_advance(15000);
+        assert(send_pending(&g) == 0 && presence_sends == 3);
+        assert(presence_is(game_name, "") == (int64_t)wall_time * 1000);
+        game_name = "";
+        presence_advance(15000);
+        assert(send_pending(&g) == 0 && presence_sends == 4);
+        presence_is("", "");
+        presence_advance(15000);
+        assert(send_pending(&g) == 0 && presence_sends == 4);
+
+        game_name = "Astro Bot";
+        presence_advance(15000);
+        assert(send_pending(&g) == 0 && presence_sends == 5);
+        presence_is(game_name, "");
+        share_game = 0;
+        presence_advance(15000);
+        assert(send_pending(&g) == 0 && presence_sends == 6);
+        presence_is("", "");
+        presence_advance(15000);
+        assert(send_pending(&g) == 0 && presence_sends == 6);
+
+        // A failed send must not record the game or cover as sent.
+        share_game = 1;
+        game_cover = "mp:external/astro";
+        fail_presence = 1;
+        presence_advance(15000);
+        assert(send_pending(&g) == -1 && presence_sends == 7);
+        start = presence_is(game_name, game_cover);
+        assert(!g.game[0] && !g.cover[0]);
+        fail_presence = 0;
+        g.ready = 0; // gateway_run between connections
+        assert(on_message(&g, "{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}") == 0);
+        assert(sent_op == OP_RESUME);
+        assert(send_pending(&g) == 0 && presence_sends == 7);
+        assert(on_message(&g, "{\"op\":0,\"s\":2,\"t\":\"RESUMED\",\"d\":{}}") == 0);
+        assert(send_pending(&g) == 0 && presence_sends == 7);
+        presence_advance(14999);
+        assert(send_pending(&g) == 0 && presence_sends == 7);
+        presence_advance(1);
+        assert(send_pending(&g) == 0 && presence_sends == 8);
+        assert(presence_is(game_name, game_cover) == start);
+        assert(strcmp(g.game, game_name) == 0 && strcmp(g.cover, game_cover) == 0);
+
+        // A successful RESUME keeps presence; a fresh READY must send it again.
+        g.ready = 0;
+        presence_advance(15000);
+        assert(send_pending(&g) == 0 && presence_sends == 8);
+        assert(on_message(&g, "{\"op\":0,\"s\":3,\"t\":\"RESUMED\",\"d\":{}}") == 0);
+        assert(send_pending(&g) == 0 && presence_sends == 8);
+        drop_session(&g);
+        g.ready = 0;
+        assert(on_message(&g, "{\"op\":10,\"d\":{\"heartbeat_interval\":45000}}") == 0);
+        assert(sent_op == OP_IDENTIFY);
+        presence_advance(15000);
+        assert(send_pending(&g) == 0 && presence_sends == 8);
+        presence_ready(&g, linked);
+        assert(send_pending(&g) == 0 && presence_sends == 9);
+        assert(presence_is(game_name, game_cover) == start);
+
+        // Another account playing the same game gets its own elapsed time.
+        gateway other = {.token = "other", .seq = -1};
+        presence_advance(15000);
+        presence_ready(&other, linked);
+        assert(send_pending(&other) == 0 && presence_sends == 10);
+        assert(presence_is(game_name, game_cover) == (int64_t)wall_time * 1000);
+        assert(other.since != start);
+        presence_ready(&g, linked);
+        assert(send_pending(&g) == 0 && presence_sends == 11);
+        assert(presence_is(game_name, game_cover) == start);
+    }
+    cJSON_Delete(sent_presence);
+    sent_presence = NULL;
+    game_name = game_cover = "";
+    fake_clock = 0;
 }
 
 int main(void)
@@ -251,6 +465,7 @@ int main(void)
         rmdir(dir);
     }
 
+    game_presence();
     title_names();
     char out[512];
     assert(playing_icon_url("{\"success\":true,\"metadata\":{\"icon\":\"https://cdn.example/x.png\"}}", out, sizeof out) == 0 &&
@@ -262,6 +477,6 @@ int main(void)
     assert(playing_asset("[{\"url\":\"https://cdn.example/x.png\",\"external_asset_path\":\"external/ab/https/cdn.example/x.png\"}]", out,
                          sizeof out) == 0 && strcmp(out, "mp:external/ab/https/cdn.example/x.png") == 0);
     assert(playing_asset("[]", out, sizeof out) != 0 && playing_asset("{}", out, sizeof out) != 0);
-    puts("gateway: identify or resume on HELLO, invalid sessions, heartbeat timeout, title names, covers passed");
+    puts("gateway: identify or resume on HELLO, invalid sessions, heartbeat timeout, game presence, title names, covers passed");
     return 0;
 }
