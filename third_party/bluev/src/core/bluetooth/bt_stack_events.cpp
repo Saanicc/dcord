@@ -316,6 +316,7 @@ void BtStack::onConnectionComplete(const std::uint8_t* e)
         m_connStatus = e[0];
         if (e[0] == 0)
         { // a fresh link: clean slate
+            m_peerMac = addressString(peer);
             m_lastLinkPeer = peer;
             m_lastLinkHandle = m_handle;
             m_retired = false;

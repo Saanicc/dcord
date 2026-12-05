@@ -41,20 +41,39 @@ static void usb_message(void *user, const char *message)
     atomic_store_explicit(&g_usb_messages.write, next, memory_order_release);
 }
 
+static int usb_submit(const ds5_usb_controller *state, uint64_t received_ms)
+{
+    uint8_t report[160];
+    ds5_usb_controller fresh = usb_forward_fresh_state(state, received_ms, now_ms());
+    usb_forward_report(report, &fresh);
+    struct hid_request request = {.command = (uint32_t)g_handle, .data = report};
+    if (checked_ioctl("InsertData USB", HID_INSERT_DATA, &request) != 0)
+        return -1;
+    ++g_usb_submitted;
+    g_quiet = 1;
+    return 0;
+}
+
 static void usb_drain(void)
 {
     unsigned read = atomic_load_explicit(&g_usb_messages.read, memory_order_relaxed);
-    while (read != atomic_load_explicit(&g_usb_messages.write, memory_order_acquire)) {
+    for (unsigned count = 0; count < 32u &&
+         read != atomic_load_explicit(&g_usb_messages.write, memory_order_acquire); ++count) {
         log_line("USB: %s", g_usb_messages.lines[read]);
         read = (read + 1u) % 32u;
         atomic_store_explicit(&g_usb_messages.read, read, memory_order_release);
     }
     ds5_usb_controller state;
     uint64_t received_ms;
-    while (usb_forward_pop(&g_usb_states, &state, &received_ms)) {
+    for (unsigned count = 0; count < USB_FORWARD_QUEUE_SIZE &&
+         usb_forward_pop(&g_usb_states, &state, &received_ms); ++count) {
         g_usb_latest = state;
         ++g_usb_received;
         g_usb_last = received_ms;
+        // Startup may drain before AddDevice; once bound, submit every queued
+        // transition in order, including press/release pairs within one frame.
+        if (g_added && g_bound && running() && usb_submit(&state, received_ms))
+            break;
     }
 }
 
@@ -133,6 +152,10 @@ static int usb_forward_start(void)
     g_usb_started = 1;
     const uint64_t deadline = now_ms() + 3000;
     while (running() && now_ms() < deadline) {
+#if PROBE_USB_CALL
+        if (atomic_load(&g_core_lost))
+            return -1;
+#endif
         usb_drain();
         if (atomic_load_explicit(&g_usb_done, memory_order_acquire))
             break;
@@ -141,11 +164,19 @@ static int usb_forward_start(void)
             const uint64_t settle = now_ms() + 250;
             while (running() && now_ms() < settle) {
                 usb_drain();
+#if PROBE_USB_CALL
+                if (atomic_load(&g_core_lost))
+                    return -1;
+#endif
                 if (atomic_load_explicit(&g_usb_done, memory_order_acquire) ||
                     wait_until(now_ms() + FRAME_MS) != 0)
                     return -1;
             }
-            return running() ? 0 : -1;
+#if PROBE_USB_CALL
+            if (atomic_load(&g_core_lost))
+                return -1;
+#endif
+            return running() && !atomic_load_explicit(&g_usb_done, memory_order_acquire) ? 0 : -1;
         }
         if (wait_until(now_ms() + FRAME_MS) != 0)
             break;
@@ -165,6 +196,7 @@ static int usb_forward_run(void)
     uint64_t last_log = now_ms();
     g_quiet = 0;
     while (running() && (PROBE_USB_SERVICE || now_ms() - g_start < 18000u)) {
+        uint64_t submitted = g_usb_submitted;
         usb_drain();
 #if PROBE_USB_CALL
         if (atomic_load(&g_core_lost)) {
@@ -178,16 +210,11 @@ static int usb_forward_run(void)
             g_quiet = 0;
             return -1;
         }
-        uint8_t report[160];
-        ds5_usb_controller state = usb_forward_fresh_state(&g_usb_latest, g_usb_last, now_ms());
-        usb_forward_report(report, &state);
-        struct hid_request request = {.command = (uint32_t)g_handle, .data = report};
-        if (checked_ioctl("InsertData USB", HID_INSERT_DATA, &request) != 0) {
+        if (!running() || (submitted == g_usb_submitted && usb_submit(&g_usb_latest, g_usb_last))) {
             g_quiet = 0;
             return -1;
         }
-        ++g_usb_submitted;
-        g_quiet = 1;
+        ds5_usb_controller state = usb_forward_fresh_state(&g_usb_latest, g_usb_last, now_ms());
         if (now_ms() - last_log >= 1000u) {
             log_line("USB forwarding: received=%llu submitted=%llu buttons=0x%08x dropped=%u",
                 (unsigned long long)g_usb_received, (unsigned long long)g_usb_submitted,
@@ -226,6 +253,10 @@ static void usb_forward_stop(void)
         log_line("USB handback not verified; recovering before releasing shared owner lock");
         verified = ds5_usb_recover() == DS5_USB_OK;
     }
+    if (g_added) {
+        verified = 0; // Retain recovery marker while virtual input remains unresolved.
+        log_line("virtual pad deletion unresolved; USB recovery marker retained");
+    }
     if (ds5_usb_owner_release(&g_usb_owner, verified))
         log_line("could not update USB taken marker errno=%d", errno);
     usb_drain();
@@ -235,7 +266,7 @@ static void usb_forward_stop(void)
         (unsigned long long)g_usb_stats.playback_frames, g_usb_stats.playback_peak,
         (unsigned long long)g_usb_stats.playback_silence_frames,
         atomic_load(&g_usb_states.dropped), atomic_load(&g_usb_messages.dropped));
-    if (g_usb_result != DS5_USB_OK)
+    if (g_usb_result != DS5_USB_OK || !verified)
         g_failed = 1;
 #if PROBE_USB_CALL
     usb_call_close();
@@ -243,9 +274,10 @@ static void usb_forward_stop(void)
 #if PROBE_USB_SERVICE
     extern int32_t sceKernelSendNotificationRequest(int, void *, size_t, int);
     struct { char reserved[45]; char message[3075]; } notice = {0};
-    snprintf(notice.message, sizeof notice.message, "%s", g_usb_result == DS5_USB_OK
+    snprintf(notice.message, sizeof notice.message, "%s", g_usb_result == DS5_USB_OK && verified && !g_failed
         ? "Controller audio off. Press PS to use your controller."
-        : "Controller audio stopped. Reconnect the controller if it does not respond.");
+        : g_added ? "Controller audio stopped; virtual pad deletion failed. Restart the console before using controller audio again."
+                  : "Controller audio stopped. Reconnect the controller if it does not respond.");
     (void)sceKernelSendNotificationRequest(0, &notice, sizeof notice, 0);
 #endif
 }

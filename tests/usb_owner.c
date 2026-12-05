@@ -63,16 +63,25 @@ void usb_owner_tests(void)
     assert(f && fscanf(f, "%63s %ld %lld", name, &pid, &timestamp) == 3);
     fclose(f);
     assert(!strcmp(name, "controller") && pid == (long)getpid() && timestamp > 0);
+    // R only affects stale-marker recovery after flock succeeds. It grants no
+    // admission while the current owner still holds the lock.
+    FILE *journal = fopen(lock, "r");
+    assert(journal && fgetc(journal) == 'R' && fclose(journal) == 0);
     assert(ds5_usb_owner_try(&competitor, directory, "remote_play", owner_log, NULL) == 1);
     assert(!recoveries);
     pid_t child = fork();
     assert(child >= 0);
     if (!child) {
+        // Discard the inherited descriptor: only the parent's live lock may
+        // exclude this child's independent acquisition, even with R present.
+        assert(close(owner.fd) == 0);
         ds5_usb_owner other = DS5_USB_OWNER_INIT;
         assert(ds5_usb_owner_try(&other, directory, "remote_play", owner_log, NULL) == 1);
+        assert(!recoveries);
         _exit(0);
     }
     child_status(child);
+    assert(!recoveries);
     assert(ds5_usb_owner_release(&owner, 1) == 0);
     assert(access(marker, F_OK) != 0 && !ds5_usb_owner_busy(directory));
     assert(access(lock, F_OK) == 0); // Lock inode never removed by release.
@@ -103,19 +112,29 @@ void usb_owner_tests(void)
     assert(ds5_usb_owner_release(&owner, 1) == 0);
     assert(access(marker, F_OK) != 0);
 
+    // Failed final marker rewrite leaves the original live PID, but lock intent
+    // still authorizes recovery after release (no filesystem permissions assumed).
+    assert(ds5_usb_owner_try(&owner, directory, "controller", owner_log, NULL) == 0);
+    snprintf(owner.marker, sizeof owner.marker, "%s/missing/marker", directory);
+    assert(ds5_usb_owner_release(&owner, 0) == -1);
+    assert(!ds5_usb_owner_busy(directory));
+    assert(ds5_usb_owner_try(&owner, directory, "controller", owner_log, NULL) == 0);
+    assert(recoveries == 4);
+    assert(ds5_usb_owner_release(&owner, 1) == 0);
+
     // A live PID in a marker without flock is refused conservatively, not recovered.
     f = fopen(marker, "w");
     assert(f && fprintf(f, "controller %ld 1\n", (long)getpid()) > 0);
     assert(fclose(f) == 0);
     assert(ds5_usb_owner_try(&owner, directory, "remote_play", owner_log, NULL) == 1);
-    assert(recoveries == 3);
+    assert(recoveries == 4);
     assert(unlink(marker) == 0);
 
     // An interrupted/partial marker still requires recovery.
     f = fopen(marker, "w");
     assert(f && fclose(f) == 0);
     assert(ds5_usb_owner_try(&owner, directory, "controller", owner_log, NULL) == 0);
-    assert(recoveries == 4);
+    assert(recoveries == 5);
     assert(ds5_usb_owner_release(&owner, 1) == 0);
     // Long whitespace/numeric records cannot drive unbounded scanf work.
     const char *prefixes[] = {" ", "controller "};

@@ -178,6 +178,8 @@ void core_end_calls(void)
 void core_quit(int forget_token)
 {
     core_end_calls();
+    if (cv_shutdown(3000) != 0)
+        LOG("quit: controller audio supervisor still stopping");
     voice_mute_shutdown(); // do not exit with a queued or in-flight console release
     usb_headset_shutdown();
     hs_shutdown();

@@ -243,6 +243,7 @@ bool patternMatches(const std::uint8_t* pat, std::uint32_t len, int* consumed, u
 int buildAttributes(const Record& record, const std::uint8_t* ranges, std::uint32_t len, int* consumed,
                     std::uint8_t* out, int outcap)
 {
+    if (outcap < 3) return -1;
     std::uint32_t plen = 0;
     const std::uint32_t hdr = static_cast<std::uint32_t>(seqHeader(ranges, len, &plen));
     int pos = 3;

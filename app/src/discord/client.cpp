@@ -753,7 +753,12 @@ std::string readable(const std::string &content, const json &m, std::vector<Emoj
         i = close + 1;
     }
     // [text](https://...) reads as its text; "# ", "## ", "### " and "-# " open headings and small print.
-    for (std::size_t open = out.find('['); open != std::string::npos; open = out.find('[', open + 1))
+    // R20-3: this loop is quadratic. Discord caps messages at 4000 characters, so only
+    // fuzzed or absurd mention expansions get this big; leave those unstripped.
+    // ponytail: size guard, not a linear rewrite; revisit if real messages ever hit it.
+    constexpr std::size_t kLinkScanMax = 16384;
+    for (std::size_t open = out.size() <= kLinkScanMax ? out.find('[') : std::string::npos;
+         open != std::string::npos; open = out.find('[', open + 1))
     {
         const std::size_t mid = out.find("](", open);
         const std::size_t end = mid == std::string::npos ? mid : out.find(')', mid);

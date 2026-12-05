@@ -27,14 +27,29 @@ int main(int argc, char **argv)
         while (new_end + 4 < n && memcmp(bytes + new_end, "\0\0\0\1", 4)) new_end++;
         assert(n - new_end == (size_t)size - sps_end);
         assert(!memcmp(bytes + new_end, copy + sps_end, n - new_end));
+        memcpy(copy, bytes, n);
         size_t once = n;
         assert(!capture_h264_timing(bytes, &n, capacity, fps) && n == once);
-        // Invalid rate, no headroom and truncated/malformed SPS never overrun or succeed.
+        assert(!memcmp(bytes, copy, n));
+        // Invalid rate and capacity rejection are separate from SPS syntax rejection.
         assert(capture_h264_timing(copy, &once, capacity, 120) == -1);
-        for (size_t len = 5; len < sps_end; len++) {
+        size_t got = n;
+        assert(capture_h264_timing(bytes, &got, n - 1, fps) == -1);
+        static const uint8_t malformed[][9] = {
+            {0, 0, 0, 1, 0x67, 1, 0, 0, 0x80}, // unsupported profile
+            {0, 0, 0, 1, 0x67, 66, 0, 0, 1}, // truncated Exp-Golomb
+            {0, 0, 0, 1, 0x67, 66, 0, 0, 3}, // dangling escape
+        };
+        for (size_t i = 0; i < sizeof malformed / sizeof malformed[0]; i++) {
+            memcpy(bytes, malformed[i], sizeof malformed[i]);
+            got = sizeof malformed[i];
+            assert(capture_h264_timing(bytes, &got, capacity, fps) == -1);
+        }
+        // Prefixes through the SPS profile/level cannot contain complete syntax.
+        for (size_t len = 5; len <= 8; len++) {
             memcpy(bytes, copy, len);
-            size_t got = len;
-            assert(capture_h264_timing(bytes, &got, len, fps) == -1);
+            got = len;
+            assert(capture_h264_timing(bytes, &got, capacity, fps) == -1);
         }
         uint32_t random = 12345;
         for (unsigned i = 0; i < 2000; i++) {
