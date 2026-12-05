@@ -211,6 +211,7 @@ void crash_usb_rescue(void) { if (write(marker, "U", 1) != 1) _exit(3); }
 void crash_controller_rescue(void) { if (write(marker, "C", 1) != 1) _exit(3); }
 
 static int lifecycle_step, switching, logout_status;
+static const char *logout_token = "test-token";
 static int user_stops;
 void lifecycle_bc_stop_user_changed(void)
 {
@@ -233,7 +234,7 @@ void lifecycle_gateway_switch(int on)
 void lifecycle_chat_token(char *out, size_t cap)
 {
     assert(lifecycle_step == 1);
-    snprintf(out, cap, "test-token");
+    snprintf(out, cap, "%s", logout_token);
     lifecycle_step = 2;
 }
 http_response lifecycle_http_request(const char *method, const char *path, const char *json, const char *token)
@@ -267,6 +268,13 @@ static void user_lifecycle_cases(void)
         assert(core_sign_out() == (logout_status == 500 ? -1 : 0));
         assert(lifecycle_step == 3); // Go Live stops even if Discord logout fails
     }
+    logout_token = "";
+    for (int i = 0; i < 2; i++) {
+        lifecycle_step = 0;
+        assert(core_sign_out() == 0);
+        assert(lifecycle_step == 2); // no token: no remote logout, even on a second sign-out
+    }
+    logout_token = "test-token";
 }
 
 int main(void)
