@@ -407,6 +407,70 @@ void describe_properties(void* klass,const char* cls){
         if(n&&at>0&&at<int(sizeof line)-40)at+=std::snprintf(line+at,sizeof line-at," %s",n);}
     note("%s",line);
 }
+// Mono field offsets include the two-pointer boxed object header.
+int abi_fields(void* klass,char* out,std::size_t cap,bool color){
+    int at=0,rgba=0;void* iter=nullptr;
+    if(cap)out[0]=0;
+    for(unsigned i=0;klass&&i<64;i++){
+        void* field=fn<void*(*)(void*,void**)>(ClassFields)(klass,&iter);if(!field)break;
+        const char* name=fn<const char*(*)(void*)>(FieldName)(field);
+        void* type=fn<void*(*)(void*)>(FieldType)(field);
+        const char* type_name=type?fn<const char*(*)(void*)>(TypeName)(type):nullptr;
+        unsigned offset=fn<unsigned(*)(void*)>(FieldOffset)(field);
+        if(at>=0&&std::size_t(at)<cap){int n=std::snprintf(out+at,cap-std::size_t(at),"%s%s:%s@%u",
+            i?" ":"",name?name:"?",type_name?type_name:"?",offset);if(n>0)at+=n;}
+        if(color&&name&&type_name&&!std::strcmp(type_name,"System.Single")){
+            const char* names[]={"R","G","B","A"};
+            for(unsigned j=0;j<4;j++)if(!std::strcmp(name,names[j])&&offset==2*sizeof(void*)+j*4)rgba|=1<<j;
+        }
+    }
+    return rgba;
+}
+
+bool validate_paddata_abi(Method* get_data){
+    if(!get_data)return false;
+    void* sig=fn<void*(*)(void*)>(MethodSignature)(get_data);
+    void* ret=sig?fn<void*(*)(void*)>(SignatureReturn)(sig):nullptr;
+    void* klass=ret?fn<void*(*)(void*)>(ClassFromType)(ret):nullptr;
+    int size=-1;
+    if(klass&&request.functions[ClassValueSize])size=fn<int(*)(void*,unsigned*)>(ClassValueSize)(klass,nullptr);
+    char fields[768]{};abi_fields(klass,fields,sizeof fields,false);
+    static bool logged=false;
+    if(!logged){note("ABI GamePadData size=%d fields=[%s]",size,fields);logged=true;}
+    void* iter=nullptr;
+    void* param=sig?fn<void*(*)(void*,void**)>(SignatureParams)(sig,&iter):nullptr;
+    const char* param_name=param?fn<const char*(*)(void*)>(TypeName)(param):nullptr;
+    const char* ret_name=ret?fn<const char*(*)(void*)>(TypeName)(ret):nullptr;
+    if(!param_name||std::strcmp(param_name,"System.Int32")||!ret_name||
+       std::strcmp(ret_name,"Sce.PlayStation.Core.Input.GamePadData"))
+        note("ABI warning: GamePad.GetData param=%s return=%s",param_name?param_name:"?",ret_name?ret_name:"?");
+    static bool unverified_logged=false;
+    if(size<=0&&!unverified_logged){note("ABI GamePadData unverified (size=%d)",size);unverified_logged=true;}
+    if(!signature(get_data,false,1,kind_valuetype)||(size>0&&size!=int(sizeof(PadData)))){
+        note("REFUSED GamePad.GetData ABI size=%d fields=[%s]",size,fields);return false;}
+    return true;
+}
+
+bool validate_uicolor_abi(){
+    void* prop=class_panel?fn<void*(*)(void*,const char*)>(ClassProperty)(class_panel,"BackgroundColor"):nullptr;
+    Method* setter=prop?fn<Method*(*)(void*)>(PropertySetter)(prop):nullptr;
+    void* sig=setter?fn<void*(*)(void*)>(MethodSignature)(setter):nullptr;
+    void* iter=nullptr;void* type=sig?fn<void*(*)(void*,void**)>(SignatureParams)(sig,&iter):nullptr;
+    void* klass=type?fn<void*(*)(void*)>(ClassFromType)(type):nullptr;
+    int size=-1;
+    if(klass&&request.functions[ClassValueSize])size=fn<int(*)(void*,unsigned*)>(ClassValueSize)(klass,nullptr);
+    char fields[768]{};int rgba=abi_fields(klass,fields,sizeof fields,true);
+    static bool logged=false;
+    if(!logged){note("ABI UIColor size=%d fields=[%s]",size,fields);logged=true;}
+    if(!type||fn<int(*)(void*)>(TypeKind)(type)!=kind_valuetype||rgba!=15)
+        note("ABI warning: UIColor type or R/G/B/A field names/offsets unverified fields=[%s]",fields);
+    static bool unverified_logged=false;
+    if(size<=0&&!unverified_logged){note("ABI UIColor unverified (size=%d)",size);unverified_logged=true;}
+    if(size>0&&(size<16||size>20)){
+        note("REFUSED UIColor ABI size=%d fields=[%s]",size,fields);return false;}
+    return true;
+}
+
 void describe_types(){
     describe_property(class_panel,"Panel","BackgroundColor");
     describe_property(class_label,"Label","TextColor");
@@ -1085,6 +1149,7 @@ bool resolve_update_methods(){
         class_panel=fn<void*(*)(void*,const char*,const char*)>(ClassFromName)(pui,"Sce.PlayStation.PUI.UI2","Panel");
         class_label=fn<void*(*)(void*,const char*,const char*)>(ClassFromName)(pui,"Sce.PlayStation.PUI.UI2","Label");
         method_text_width=class_label?fn<Method*(*)(void*,const char*,int)>(MethodFromName)(class_label,"GetTextWidth",0):nullptr;
+        if(method_text_width&&!signature(method_text_width,true,0,0x0c))method_text_width=nullptr;
         class_font=fn<void*(*)(void*,const char*,const char*)>(ClassFromName)(pui,"Sce.PlayStation.PUI.UI2","UIFont");
         // Classes are validated before every MethodFromName: a null class is not a
         // safe lookup input in the real runtime, only in our fake.
@@ -1101,6 +1166,9 @@ bool resolve_update_methods(){
         class_asset=fn<void*(*)(void*,const char*,const char*)>(ClassFromName)(pui,"Sce.PlayStation.PUI","ImageAsset");
         method_asset_ctor=class_asset?method_taking(class_asset,".ctor","System.String"):nullptr;
         describe_types();
+        if(!validate_uicolor_abi())return false;
+        void* core=image("/system_ex/common_ex/lib/Sce.PlayStation.Core.dll");
+        if(!validate_paddata_abi(method(core,"Sce.PlayStation.Core.Input","GamePad","GetData",1)))return false;
         note("PICTURES image=%p asset=%p ctor=%p",class_image,class_asset,method_asset_ctor);
         Method* remove_scene=fn<Method*(*)(void*,const char*,int)>(MethodFromName)(class_scene,"RemoveFromSuperScene",0);
         if(!method_append||!font_ctor||!remove_scene||
@@ -1136,10 +1204,24 @@ void cleanup_uninstalled_hooks(){
         discard_uninstalled_hook(share_hook_store,do_munmap);
     }
 }
+void hook_failure(const Hook& hook,void* entry){
+    std::uint8_t bytes[16]{};std::memcpy(bytes,hook.before,sizeof bytes);
+    void* lo=nullptr;void* hi=nullptr;int prot=0;
+    auto at=reinterpret_cast<std::uintptr_t>(entry);
+    bool readable=entry&&fn<ProtectionQuery>(QueryProtection)(entry,&lo,&hi,&prot)==0&&
+        (prot&PROT_READ)&&reinterpret_cast<std::uintptr_t>(lo)<=at&&
+        at<=UINTPTR_MAX-16&&at+16<=reinterpret_cast<std::uintptr_t>(hi);
+    if(readable)std::memcpy(bytes,entry,sizeof bytes);
+    // If reading was refused, report only bytes already captured by prepare_hook.
+    const auto* b=bytes;
+    note("HOOKFAIL bytes=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x readable=%d prot=0x%x",
+        b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15],readable,prot);
+}
 bool prepare_update_hook(void* entry){
     auto query=fn<ProtectionQuery>(QueryProtection);
     note("HOOKSTEP prepare begin");
     if(!prepare_hook(update_hook_store,entry,reinterpret_cast<void*>(&update_hook),query,fn<MprotectCall>(TargetMprotect),fn<MmapCall>(TargetMmap),fn<MunmapCall>(TargetMunmap),hook_step)){
+        hook_failure(update_hook_store,entry);
         note("REFUSED Update alignment, permissions or relocatable prologue");return false;}
     auto length=native_patch_length(update_hook_store.before);
     note("HOOKSTEP prepared len=%zu bytes=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x tramp=%p",
@@ -1158,13 +1240,14 @@ bool prepare_update_hook(void* entry){
 bool install_pad_hook(){
     void* core=image("/system_ex/common_ex/lib/Sce.PlayStation.Core.dll");
     Method* get_data=method(core,"Sce.PlayStation.Core.Input","GamePad","GetData",1);
-    if(!get_data||!signature(get_data,false,1,kind_valuetype)){
+    if(!get_data||!validate_paddata_abi(get_data)){
         note("REFUSED GamePad.GetData missing for toggle");return false;}
     void* pad_entry=fn<void*(*)(void*)>(CompileMethod)(get_data);
     if(!pad_entry||now_ms()>=request.deadline_ms)return false;
     auto query=fn<ProtectionQuery>(QueryProtection);
     if(!prepare_hook(pad_hook_store,pad_entry,reinterpret_cast<void*>(&pad_hook),query,
                      fn<MprotectCall>(TargetMprotect),fn<MmapCall>(TargetMmap),fn<MunmapCall>(TargetMunmap))){
+        hook_failure(pad_hook_store,pad_entry);
         note("REFUSED pad hook preparation");return false;}
     pad_original.store(reinterpret_cast<PadCall>(pad_hook_store.trampoline),std::memory_order_release);
     if(!install_hook(pad_hook_store,query)){cleanup_uninstalled_hooks();note("REFUSED pad hook installation");return false;}
@@ -1175,7 +1258,7 @@ bool resolve_input_methods(){
     void* capture=image("/system_ex/common_ex/lib/Sce.Vsh.ShellUI.CaptureMenu.dll");
     Method* get_data=method(core,"Sce.PlayStation.Core.Input","GamePad","GetData",1);
     Method* on_share=method(capture,"Sce.Vsh.ShellUI.CaptureMenu","EventManager","OnShareButton",1);
-    if(!get_data||!on_share||!signature(get_data,false,1,kind_valuetype)||!signature(on_share,false,1,kind_void)){
+    if(!get_data||!on_share||!validate_paddata_abi(get_data)||!signature(on_share,false,1,kind_void)){
         note("REFUSED input methods/signature missing get=%p share=%p",get_data,on_share);return false;}
     void* pad_entry=fn<void*(*)(void*)>(CompileMethod)(get_data);
     void* share_entry=fn<void*(*)(void*)>(CompileMethod)(on_share);
@@ -1184,6 +1267,7 @@ bool resolve_input_methods(){
     auto query=fn<ProtectionQuery>(QueryProtection);
     if(!prepare_hook(pad_hook_store,pad_entry,reinterpret_cast<void*>(&pad_hook),query,fn<MprotectCall>(TargetMprotect),fn<MmapCall>(TargetMmap),fn<MunmapCall>(TargetMunmap),hook_step)||
        !prepare_hook(share_hook_store,share_entry,reinterpret_cast<void*>(&share_hook),query,fn<MprotectCall>(TargetMprotect),fn<MmapCall>(TargetMmap),fn<MunmapCall>(TargetMunmap),hook_step)){
+        hook_failure(pad_hook_store,pad_entry);hook_failure(share_hook_store,share_entry);
         cleanup_uninstalled_hooks();
         note("REFUSED input hook preparation");return false;}
     pad_original.store(reinterpret_cast<PadCall>(pad_hook_store.trampoline),std::memory_order_release);
