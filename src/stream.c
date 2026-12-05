@@ -917,11 +917,13 @@ static void on_binary(conn *c, const uint8_t *msg, size_t len)
                 LOG("stream: DAVE keeps failing, no more re-adds (nothing is sent until a group forms)");
             return;
         }
-        if (ignored)
-            return;
+        // As voice.c: an ignored commit is still acknowledged; only the re-add budget is kept.
+        const int readds = c->readds;
         if (tid)
             send_plain(c, voice_json_transition(23, tid));
         dave_ready(c);
+        if (ignored)
+            c->readds = readds;
     }
 }
 

@@ -781,12 +781,17 @@ static void test_r13_2_bounded_readds(void)
         assert_readd_messages(3);
         assert(c->readds == 3 && !c->dave_ready);
 
-        // Ignored commit must not replenish re-adds, ready media, or acknowledge transition.
+        // As voice.c: an ignored commit is acknowledged (op 23) and readies media, but does not
+        // replenish the re-add budget.
         fake_commit_fail = 0;fake_commit_ignored = 1;
         frame[2] = 29;
         on_binary(c, frame, sizeof frame);
-        assert(c->readds == 3 && !c->dave_ready);
-        assert_readd_messages(3);
+        assert(c->readds == 3 && c->dave_ready);
+        assert(ws_sent_count == 4);
+        cJSON *ack = cJSON_Parse(ws_sent_text[3]);
+        assert(ack && num(ack, "op") == 23 && num(cJSON_GetObjectItem(ack, "d"), "transition_id") == 7);
+        cJSON_Delete(ack);
+        ws_sent_count = 3;c->dave_ready = 0;
         fake_commit_ignored = 0;
 
         // Either successful commit or welcome restores the budget.
