@@ -370,27 +370,7 @@ static void *look_up(void *arg)
 {
     lookup *l = arg;
     char path[64], icon[400] = "", asset[512] = "", concept[16];
-    // First Sony's own store: the console's param file names the game's store page (PS5).
-    if (playing_concept_id(APPMETA, l->title, concept) == 0) {
-        snprintf(path, sizeof path, "/en-us/concept/%s", concept);
-        http_response s = http_get("store.playstation.com", path);
-        if (s.status == 200 && playing_store_icon(s.body, icon, sizeof icon) == 0)
-            to_asset(icon, l->token, asset, sizeof asset);
-        else
-            LOG("playing: no store icon for %s (%d)", l->title, s.status);
-        free(s.body);
-    }
-    // Else PS5 titles on prosperopatches, PS4 (CUSA) on orbispatches: the same API.
-    if (!asset[0]) {
-        const char *host = strncmp(l->title, "CUSA", 4) == 0 ? "orbispatches.com" : "prosperopatches.com";
-        snprintf(path, sizeof path, "/api/lookup?titleid=%s", l->title);
-        http_response r = http_get(host, path);
-        if (r.status == 200 && playing_icon_url(r.body, icon, sizeof icon) == 0)
-            to_asset(icon, l->token, asset, sizeof asset);
-        else
-            LOG("playing: no cover for %s (%d)", l->title, r.status);
-        free(r.body);
-    }
+    // Discord's own game list first: Sony's hosts are blocked by DNS on most jailbroken consoles.
     char name[128] = "";
     if (!asset[0] && l->title[0] && playing_title_name(APPMETA, l->title, name, sizeof name) == 0 && name[0]) {
         playing_catalog *c = calloc(1, sizeof *c); // 64 KiB: not on this thread's stack
@@ -405,6 +385,27 @@ static void *look_up(void *arg)
                 LOG("playing: not in Discord catalog: %s (%d, started=%d)", name, status, c->started);
             free(c);
         }
+    }
+    // Then PS5 titles on prosperopatches, PS4 (CUSA) on orbispatches: the same API.
+    if (!asset[0]) {
+        const char *host = strncmp(l->title, "CUSA", 4) == 0 ? "orbispatches.com" : "prosperopatches.com";
+        snprintf(path, sizeof path, "/api/lookup?titleid=%s", l->title);
+        http_response r = http_get(host, path);
+        if (r.status == 200 && playing_icon_url(r.body, icon, sizeof icon) == 0)
+            to_asset(icon, l->token, asset, sizeof asset);
+        else
+            LOG("playing: no cover for %s (%d)", l->title, r.status);
+        free(r.body);
+    }
+    // Last Sony's own store: the console's param file names the game's store page (PS5).
+    if (!asset[0] && playing_concept_id(APPMETA, l->title, concept) == 0) {
+        snprintf(path, sizeof path, "/en-us/concept/%s", concept);
+        http_response s = http_get("store.playstation.com", path);
+        if (s.status == 200 && playing_store_icon(s.body, icon, sizeof icon) == 0)
+            to_asset(icon, l->token, asset, sizeof asset);
+        else
+            LOG("playing: no store icon for %s (%d)", l->title, s.status);
+        free(s.body);
     }
     pthread_mutex_lock(&cover_lock);
     for (int i = 0; i < COVERS; i++)
