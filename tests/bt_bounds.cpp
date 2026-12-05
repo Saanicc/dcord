@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <deque>
 #include <initializer_list>
 #include <string>
@@ -27,6 +28,7 @@ static int testMsbcInit(sbc_t*, unsigned long);
 #include "../third_party/bluev/src/core/audio/a2dp_streamer.cpp"
 #include "../third_party/bluev/src/core/audio/a2dp_params.cpp"
 #undef private
+#include "../third_party/bluev/src/core/audio/pcm_fifo.cpp"
 #undef sbc_init_msbc
 
 using namespace bluev;
@@ -746,6 +748,24 @@ static void reviewedCodecRecovery(BtStack& bt)
     bt.m_scoHandle = 0;
 }
 
+static void fifoBounds()
+{
+    PcmFifo fifo;
+    fifo.push(0.5f, -0.5f);
+    fifo.pushSilence(std::numeric_limits<int>::min());
+    assert(fifo.size() == 1);
+    fifo.trimTo(std::numeric_limits<int>::min(), std::numeric_limits<int>::max());
+    assert(fifo.size() == 0);
+    fifo.pushSilence(std::numeric_limits<int>::max());
+    assert(fifo.size() == PcmFifo::kCapacityFrames);
+    fifo.trimTo(1, std::numeric_limits<int>::max());
+    assert(fifo.size() == 1 && fifo.data()[0] == 0 && fifo.data()[1] == 0);
+    fifo.trimTo(std::numeric_limits<int>::max(), -1);
+    assert(fifo.size() == 1);
+    fifo.push(0.5f, -0.5f);
+    fifo.trimTo(1, std::numeric_limits<int>::min());
+    assert(fifo.size() == 1 && fifo.data()[0] > 0 && fifo.data()[1] < 0);
+}
 int main()
 {
     Transport transport;
@@ -754,6 +774,7 @@ int main()
     Firmware firmware;
     Clock clock;
     BtStack bt(transport, bonds, usb, firmware, clock);
+    fifoBounds();
     codecAndDlci(bt);
     voiceSafety();
     repeatedSdpBound(bt);

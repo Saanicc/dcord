@@ -115,8 +115,18 @@ static void continuedSdp()
     }
 
 }
+static void sdpContextDiagnostics()
+{
+    HfpSdpReply reply;
+    reply.attributes = {0x35,14,0x35,12,0x09,0,4,0x35,7,0x35,5,0x19,0,3,8,7};
+    assert(reply.channel() == 7 && reply.contextualChannel() == 7);
+    reply.attributes[6] = 9; // Same descriptor bytes in an unrelated attribute.
+    assert(reply.channel() == 7 && reply.contextualChannel() == 0);
+    reply.attributes = {0x35,5,0x19,0,3,8,7}; // Existing lenient shape remains usable.
+    assert(reply.channel() == 7 && reply.contextualChannel() == 0);
+}
 int main()
 {
-    firmwareWalker(); privateAtomicBond(); continuedSdp();
+    firmwareWalker(); privateAtomicBond(); continuedSdp(); sdpContextDiagnostics();
     puts("PASS: firmware extensions, private atomic bonds, bounded continued SDP");
 }

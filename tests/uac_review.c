@@ -166,6 +166,57 @@ static void playback_feature_bypass(void)
     assert(uac_playback_feature(desc, sizeof desc, &dev.playback).id == 0);
 }
 
+static void playback_feature_mixer(void)
+{
+    uint8_t desc[] = {
+        9, 2, 0, 0, 2, 1, 0, 0x80, 50,
+        IFACE(0, 0, 0, 1, 0),
+        9, 0x24, 1, 0, 1, 0, 0, 1, 1,
+        12, 0x24, 2, 1, 1, 1, 0, 2, 3, 0, 0, 0,
+        12, 0x24, 2, 7, 1, 2, 0, 1, 0, 0, 0, 0,
+        10, 0x24, 6, 2, 1, 1, 3, 0, 0, 0,
+        9, 0x24, 6, 8, 7, 1, 3, 3, 0,
+        13, 0x24, 4, 6, 2, 2, 8, 2, 3, 0, 0, 0, 0,
+        10, 0x24, 6, 9, 6, 1, 3, 0, 0, 0,
+        9, 0x24, 3, 3, 2, 3, 0, 9, 0,
+        9, 0x24, 3, 4, 1, 3, 0, 8, 0,
+        IFACE(1, 0, 0, 2, 0), IFACE(1, 1, 1, 2, 0),
+        7, 0x24, 1, 1, 1, 1, 0,
+        11, 0x24, 2, 1, 2, 2, 16, 1, 0x80, 0xbb, 0,
+        9, 5, 2, 9, 192, 0, 1, 0, 0,
+    };
+    desc[2] = (uint8_t)(sizeof desc & 0xffu);
+    desc[3] = (uint8_t)(sizeof desc >> 8);
+    size_t mix = 0, fu = 0, capture = 0;
+    for (size_t off = 9; off < sizeof desc; off += desc[off]) {
+        if (desc[off + 1] != 0x24) continue;
+        if (desc[off + 2] == 4 && desc[off + 3] == 6) mix = off;
+        if (desc[off + 2] == 6 && desc[off + 3] == 2) fu = off;
+        if (desc[off + 2] == 3 && desc[off + 3] == 4) capture = off;
+    }
+    assert(mix && fu && capture);
+    struct uac_device dev;
+    assert(uac_parse(desc, sizeof desc, &dev) == 1 && dev.playback.present);
+    const char *reason;
+    // Choose playback FU 2 upstream of mixer, never mic FU 8 or mixed/sidetone FU 9.
+    struct uac_feature f = uac_playback_feature_reason(desc, sizeof desc, &dev.playback, &reason);
+    assert(f.id == 2 && !strcmp(reason, "exclusive playback FU"));
+    desc[mix + 2] = 5; // Selector: safe playback FU still upstream; do not select a pin.
+    assert(uac_playback_feature(desc, sizeof desc, &dev.playback).id == 2);
+    desc[mix + 6] = 1;
+    assert(uac_playback_feature_reason(desc, sizeof desc, &dev.playback, &reason).id == 0);
+    assert(!strcmp(reason, "ambiguous mixer/selector playback inputs"));
+    desc[mix + 6] = 8;
+    desc[mix + 2] = 4;
+    desc[fu + 6] = 0; // Only mixed FU 9 has volume: unsafe for sidetone.
+    assert(uac_playback_feature(desc, sizeof desc, &dev.playback).id == 0);
+    desc[fu + 6] = 3;
+    desc[capture + 4] = 1; desc[capture + 5] = 1;
+    desc[capture + 7] = 2; // Playback FU shared with USB capture.
+    assert(uac_playback_feature_reason(desc, sizeof desc, &dev.playback, &reason).id == 0);
+    assert(!strcmp(reason, "FU shared with USB capture"));
+}
+
 static void clock_select_fallback(void)
 {
     uint8_t desc[] = {
@@ -202,6 +253,7 @@ int main(void)
     duplicate_headers();
     clock_dag();
     playback_feature_bypass();
+    playback_feature_mixer();
     clock_select_fallback();
     return 0;
 }

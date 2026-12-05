@@ -98,6 +98,11 @@ int AvcapCapture::read(float* buffer, std::uint32_t maxBytes)
         logLine("capture: ReadAudio -> %#x", r);
         return -1;
     }
+    if (static_cast<std::uint32_t>(r) > maxBytes)
+    {
+        logLine("capture: ReadAudio length %d exceeds capacity %u", r, maxBytes);
+        return -1;
+    }
     return r;
 }
 
