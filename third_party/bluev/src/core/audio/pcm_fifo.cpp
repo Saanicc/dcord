@@ -28,6 +28,7 @@ void PcmFifo::push(float l, float r)
 
 void PcmFifo::pushSilence(int frames)
 {
+    frames = std::clamp(frames, 0, kCapacityFrames - m_size);
     while (frames-- > 0)
     {
         if (m_size < kCapacityFrames)
@@ -56,13 +57,14 @@ void PcmFifo::dropFront(int frames)
 
 void PcmFifo::trimTo(int keep, int fade)
 {
+    keep = std::clamp(keep, 0, m_size);
     const int drop = m_size - keep;
 
     if (drop <= 0)
     {
         return;
     }
-    fade = std::min(fade, keep);
+    fade = std::clamp(fade, 0, keep);
     for (int i = 0; i < fade; i++)
     {
         const std::size_t a = static_cast<std::size_t>(i) * 2, b = static_cast<std::size_t>(drop + i) * 2;

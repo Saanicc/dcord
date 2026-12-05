@@ -606,7 +606,13 @@ int HfpAg::findHandsFreeChannel()
         if (left <= 0 || !m_bt.send(m_sdpOut.theirCid, request.data(), static_cast<int>(request.size())) ||
             !m_bt.wait([this] { return !m_sdpReply.empty() || m_sdpOut.closed; }, static_cast<std::uint32_t>(left)) ||
             m_sdpReply.empty() || !reply.append(m_sdpReply, transaction)) break;
-        if (reply.continuation.empty()) { channel = reply.channel(); break; }
+        if (reply.continuation.empty())
+        {
+            channel = reply.channel();
+            if (channel && channel != reply.contextualChannel())
+                logLine("hfp: SDP RFCOMM channel %d lacks matching ProtocolDescriptorList context; accepting for compatibility", channel);
+            break;
+        }
         if (m_sdpOut.closed) break; // a final reply remains usable even if its channel closed
         if (reply.attributes.size() == previous) { if (++emptyPages > 4) break; }
         else emptyPages = 0;

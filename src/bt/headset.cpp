@@ -268,7 +268,42 @@ bool g_started = false;
 std::atomic<bool> g_shutdown{false};
 std::atomic<bool> g_shutdownDone{false};
 std::string g_onFile; // exists while Bluetooth is on: on again at the next start
-std::string g_lastFile; // address of the last headset the user connected; gone after a disconnect
+std::string g_lastFile; // last headset address, or explicit disconnect intent
+
+void clearTelemetry(Snapshot& snap)
+{
+    snap.pps = snap.queueMs = 0;
+    snap.delayReport = -1;
+    snap.micFrames = snap.micErrors = 0;
+    snap.decodeUs = 0;
+}
+
+bool loadLast(BdAddr& peer, bool& disconnected)
+{
+    disconnected = false;
+    FILE* f = std::fopen(g_lastFile.c_str(), "r");
+    if (!f) return false;
+    char text[32] = {};
+    const bool read = std::fgets(text, sizeof text, f) != nullptr;
+    std::fclose(f);
+    text[std::strcspn(text, "\r\n")] = 0;
+    disconnected = read && std::strcmp(text, "disconnected") == 0;
+    return read && parseAddress(text, peer);
+}
+
+void saveLast(const BdAddr* peer, bool disconnected)
+{
+    if (!peer && !disconnected)
+    {
+        std::remove(g_lastFile.c_str());
+        return;
+    }
+    if (FILE* f = std::fopen(g_lastFile.c_str(), "w"))
+    {
+        std::fputs(peer ? addressString(*peer).c_str() : "disconnected", f);
+        std::fclose(f);
+    }
+}
 
 struct SessionRequests
 {
@@ -299,6 +334,43 @@ SessionRequests takeSessionRequests(const BdAddr* peer)
         g_queue.pop_front();
     }
     return result;
+}
+
+// A quick refusal gets up to three tries; an unanswered page uses the caller's
+// attempt limit. A conflicting incoming ACL shares this same bounded budget.
+template <class Stack, class Pending>
+bool connectHeadset(Stack& bt, const BdAddr& addr, int attempts, Pending pending)
+{
+    for (int attempt = 0; attempt < 3; attempt++)
+    {
+        if (pending()) return false;
+        if (bt.linkUp())
+        {
+            if (bt.peerAddress() == addressString(addr)) return bt.adoptIncoming();
+            // Cleanup may preserve a new incoming ACL. Resolve it here, within
+            // this request's retry budget, rather than requeueing a busy loop.
+            bt.disconnect();
+            bt.wait([&] { return pending(); }, 2000, false);
+            if (pending()) return false;
+            if (bt.linkUp())
+            {
+                if (bt.peerAddress() == addressString(addr)) return bt.adoptIncoming();
+                continue;
+            }
+        }
+        const auto began = std::chrono::steady_clock::now();
+        if (bt.connectTo(addr))
+        {
+            return true;
+        }
+        const bool answered = std::chrono::steady_clock::now() - began < std::chrono::seconds(12);
+        if (attempt + 1 >= attempts && !answered)
+        {
+            return false;
+        }
+        bt.wait([&] { return pending() || bt.linkUp(); }, 2000, false);
+    }
+    return false;
 }
 
 class Radio
@@ -333,6 +405,11 @@ class Radio
             if (take(r))
             {
                 handle(r);
+                if (r.cmd == Cmd::PowerOff && g_shutdown.load())
+                {
+                    g_shutdownDone.store(true);
+                    return;
+                }
                 continue;
             }
             if (!m_on)
@@ -399,7 +476,6 @@ class Radio
         case Cmd::PowerOff:
             m_bt.setCancel({}); // cleanup owns its bounded teardown waits
             powerOff();
-            if (g_shutdown.load()) g_shutdownDone.store(true);
             m_bt.setCancel([] { return g_shutdown.load(); });
             break;
         case Cmd::Scan:
@@ -414,11 +490,12 @@ class Radio
         case Cmd::Connect:
             if (m_on)
             {
+                setLast(&r.addr);
                 session(&r.addr);
             }
             break;
         case Cmd::Disconnect:
-            setLast(nullptr); // no session to end, but the user does not want this headset back
+            setLast(nullptr, true); // no session to end, but the user does not want this headset back
             break;
         case Cmd::Forget:
             if (m_on)
@@ -472,25 +549,11 @@ class Radio
         publish("idle", "ready");
         // AirPods only call back the host they last used, and not after it dropped them: call
         // the paired headset. ponytail: the first pairing; the last used one when several matter.
-        BdAddr last{};
-        if (FILE* f = std::fopen(g_lastFile.c_str(), "r"))
-        {
-            char text[32] = {};
-            if (std::fgets(text, sizeof text, f))
-            {
-                text[std::strcspn(text, "\r\n")] = 0;
-                if (parseAddress(text, last))
-                {
-                    m_last = last;
-                    m_haveLast = true;
-                }
-            }
-            std::fclose(f);
-        }
+        m_haveLast = loadLast(m_last, m_disconnected);
         const std::vector<BondEntry> bonds = m_bt.bonds();
         const bool lastBonded = m_haveLast && std::any_of(bonds.begin(), bonds.end(),
                                                           [&](const BondEntry& b) { return b.peer == m_last; });
-        if (pending()) return; // PowerOff/shutdown or a new pick wins over auto-reconnect.
+        if (pending() || m_disconnected) return; // PowerOff/shutdown or a new pick wins over auto-reconnect.
         if (lastBonded)
         {
             session(&m_last, 1);
@@ -501,22 +564,12 @@ class Radio
         }
     }
 
-    void setLast(const BdAddr* peer)
+    void setLast(const BdAddr* peer, bool disconnected = false)
     {
         m_haveLast = peer != nullptr;
-        if (peer)
-        {
-            m_last = *peer;
-            if (FILE* f = std::fopen(g_lastFile.c_str(), "w"))
-            {
-                std::fputs(addressString(*peer).c_str(), f);
-                std::fclose(f);
-            }
-        }
-        else
-        {
-            std::remove(g_lastFile.c_str());
-        }
+        m_disconnected = disconnected;
+        if (peer) m_last = *peer;
+        saveLast(peer, disconnected);
     }
 
     void adapterWaiting(const char* why)
@@ -550,32 +603,9 @@ class Radio
         m_on = false;
     }
 
-    // A headset just after a session may refuse the first page (0x0d, limited resources).
-    // A headset that answers and then refuses (AirPods just after a session: 0x0d, 0x14) is
-    // worth up to three tries even when one was asked for; one in its case never answers
-    // (16 s of paging). ponytail: "answered" = failed in under 12 s.
     bool connect(const BdAddr& addr, int attempts)
     {
-        for (int attempt = 0; attempt < 3; attempt++)
-        {
-            if (attempt > 0 && pending())
-            {
-                return false; // quit or another pick waits: stop paging. ponytail: a page in progress still runs out
-            }
-            if (m_bt.linkUp()) return m_bt.peerAddress() == addressString(addr) && m_bt.adoptIncoming();
-            const auto began = std::chrono::steady_clock::now();
-            if (m_bt.connectTo(addr))
-            {
-                return true;
-            }
-            const bool answered = std::chrono::steady_clock::now() - began < std::chrono::seconds(12);
-            if (attempt + 1 >= attempts && !answered)
-            {
-                return false;
-            }
-            m_bt.wait([this] { return pending() || m_bt.linkUp(); }, 2000, false);
-        }
-        return false;
+        return connectHeadset(m_bt, addr, attempts, [] { return pending() || g_shutdown.load(); });
     }
 
     // Ready for a headset that dials in: A2DP, AVRCP and hands-free.
@@ -605,6 +635,10 @@ class Radio
         const BdAddr target = addr ? *addr : BdAddr{};
         std::string name;
         bool reconnect = false;
+        {
+            std::lock_guard<std::mutex> lock(g_mu);
+            clearTelemetry(g_snap);
+        }
         publish("connecting", addr ? "connecting" : "a paired headset is connecting");
         const bool linked = (addr ? connect(*addr, attempts) : m_bt.adoptIncoming()) &&
                             (!addr || m_bt.peerAddress() == addressString(*addr));
@@ -615,7 +649,8 @@ class Radio
         {
             const bool known = parseAddress(m_bt.peerAddress().c_str(), peer);
             name = m_bt.peerName();
-            if (known)
+            // An incoming reconnect does not revoke the user's saved disconnect intent.
+            if (known && !m_disconnected)
             {
                 setLast(&peer);
             }
@@ -724,6 +759,7 @@ class Radio
             g_snap.route.clear();
             g_snap.airpods = false;
             g_snap.mic = "off";
+            clearTelemetry(g_snap);
         }
         if (m_transport.failed())
         {
@@ -899,7 +935,7 @@ class Radio
             std::lock_guard<std::mutex> lock(g_mu);
             g_snap.bonds = bonds; // Keep the live session's state and message.
         }
-        if (requests.disconnect) setLast(nullptr);
+        if (requests.disconnect) setLast(nullptr, true);
         if (requests.stop)
         {
             m_stopSession = true;
@@ -985,7 +1021,7 @@ class Radio
     bool m_callActive = false;
     bool m_resetA2dp = false;
     BdAddr m_last{}, m_lastSessionPeer{};
-    bool m_haveLast = false, m_haveSessionPeer = false;
+    bool m_haveLast = false, m_haveSessionPeer = false, m_disconnected = false;
     int m_resetIn = 0; // ticks until the music stream is set up again (m_resetA2dp)
     std::string m_adapterName;
 };
@@ -1050,6 +1086,7 @@ extern "C" void hs_init(const char* data_dir, const char* firmware_dir)
     if (r != 0)
     {
         LOG("bt: no radio thread (%d)", r);
+        delete radio;
         return;
     }
     {
