@@ -49,6 +49,7 @@ struct Request
         update_restore, // the previous version back: as update_apply
     };
     Kind kind = Kind::open_channel;
+    unsigned account = 0; // generation of the screen snapshot that created this request
     std::string guild_id; // empty for a DM
     std::string channel_id;
     std::string content;

@@ -1303,9 +1303,25 @@ void Client::start()
         hui::sys::log("[CLIENT] could not start its threads");
 }
 
+static bool account_owned(Request::Kind kind)
+{
+    using K = Request::Kind;
+    switch (kind)
+    {
+    case K::open_channel: case K::load_older: case K::send: case K::react: case K::open_dm:
+    case K::prefetch: case K::edit: case K::remove: case K::voice_join: case K::voice_call:
+    case K::voice_answer: case K::voice_decline: case K::voice_broadcast: case K::sign_out:
+        return true;
+    default:
+        return false; // console-side work (headset, prefs, updates, quit) stays
+    }
+}
+
 void Client::submit(const Request &incoming)
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (account_owned(incoming.kind) && incoming.account != account_)
+        return;
     Request request = incoming;
     // Show a sent message at once; the gateway's echo (same nonce) replaces it.
     if (request.kind == Request::Kind::send)
@@ -1738,18 +1754,7 @@ void Client::poll_state()
         open_ = Request{};
         ++account_;
         // Requests queued under the previous account must not run as the next one.
-        std::erase_if(queue_, [](const Request &r) {
-            using K = Request::Kind;
-            switch (r.kind)
-            {
-            case K::open_channel: case K::load_older: case K::send: case K::react: case K::open_dm:
-            case K::prefetch: case K::edit: case K::remove: case K::voice_join: case K::voice_call:
-            case K::voice_answer: case K::voice_decline: case K::voice_broadcast: case K::sign_out:
-                return true;
-            default:
-                return false; // console-side work (headset, prefs, updates, quit) stays
-            }
-        });
+        std::erase_if(queue_, [](const Request &r) { return account_owned(r.kind); });
     }
     snapshot_.reinstall_needed = flag(state, "reinstall_needed", false);
     if (s == "stopped") // Discord ended the session for good: say why, not a spinner
@@ -1871,6 +1876,7 @@ void Client::poll_chat()
             {
                 Request r;
                 r.kind = Request::Kind::prefetch;
+                r.account = account_;
                 r.channel_id = c.channel_id;
                 queue_.push_back(r);
                 ++queued;

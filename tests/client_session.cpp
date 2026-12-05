@@ -208,6 +208,25 @@ int main()
         assert(client.queue_.size() == 1 && client.queue_.front().kind == discord::Request::Kind::set_pref);
         client.queue_.clear();
     }
+    discord::Request stale;
+    stale.account = first;
+    stale.kind = discord::Request::Kind::send;
+    stale.channel_id = "old-chat";
+    stale.content = "private draft";
+    client.submit(stale);
+    assert(client.queue_.empty() && !client.snapshot_.messages.count("old-chat"));
+    stale.kind = discord::Request::Kind::sign_out;
+    client.submit(stale);
+    assert(client.queue_.empty());
+    stale.kind = discord::Request::Kind::set_pref;
+    client.submit(stale);
+    assert(client.queue_.size() == 1);
+    client.queue_.clear();
+    stale.kind = discord::Request::Kind::open_channel;
+    stale.account = client.account_;
+    client.submit(stale);
+    assert(client.queue_.size() == 1);
+    client.queue_.clear();
     discord::Snapshot snapshot;
     assert(client.take(snapshot));
     assert(snapshot.connection == discord::Connection::ready);
