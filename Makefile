@@ -548,7 +548,7 @@ $(HOST_BUILD)/call-audio-test: tests/call_audio.cpp app/src/screens/voice.cpp ap
 	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -ffunction-sections -fdata-sections \
 		-Iapp/src -Wl,--gc-sections -o $@ $<
 
-$(HOST_BUILD)/app-overlay-prompt-test: tests/app_overlay_prompt.cpp app/src/screens/app.cpp app/src/screens/update.cpp app/src/screens/update.hpp app/src/discord/model.hpp app/src/discord/request.hpp
+$(HOST_BUILD)/app-overlay-prompt-test: tests/app_overlay_prompt.cpp app/src/screens/app.cpp app/src/screens/update.cpp app/src/screens/update.hpp app/src/discord/model.hpp app/src/discord/request.hpp app/src/ui/components/toast.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -ffunction-sections -fdata-sections \
 		-Iapp/src -Wl,--gc-sections -o $@ $<
