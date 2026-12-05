@@ -217,6 +217,25 @@ typedef struct {
     unsigned gen;
 } lookup;
 
+// Discord's proxy turns an image URL into an asset ("mp:external/..."). 0 when it did.
+static int to_asset(const char *icon, const char *token, char *asset, size_t cap)
+{
+    cJSON *urls = cJSON_CreateObject();
+    cJSON_AddItemToArray(cJSON_AddArrayToObject(urls, "urls"), cJSON_CreateString(icon));
+    char *body = cJSON_PrintUnformatted(urls);
+    cJSON_Delete(urls);
+    http_response a = body ? http_post_json("/applications/" PLAYING_APP_ID "/external-assets", body, token)
+                           : (http_response){.status = -1};
+    int ok = a.status == 200 && playing_asset(a.body, asset, cap) == 0;
+    if (!ok) {
+        asset[0] = 0;
+        LOG("playing: no cover from Discord (%d)", a.status);
+    }
+    free(a.body);
+    free(body);
+    return ok ? 0 : -1;
+}
+
 static void *look_up(void *arg)
 {
     lookup *l = arg;
@@ -225,35 +244,23 @@ static void *look_up(void *arg)
     if (playing_concept_id(APPMETA, l->title, concept) == 0) {
         snprintf(path, sizeof path, "/en-us/concept/%s", concept);
         http_response s = http_get("store.playstation.com", path);
-        if (s.status != 200 || playing_store_icon(s.body, icon, sizeof icon) != 0) {
+        if (s.status == 200 && playing_store_icon(s.body, icon, sizeof icon) == 0)
+            to_asset(icon, l->token, asset, sizeof asset);
+        else
             LOG("playing: no store icon for %s (%d)", l->title, s.status);
-            icon[0] = 0;
-        }
         free(s.body);
     }
     // Else PS5 titles on prosperopatches, PS4 (CUSA) on orbispatches: the same API.
-    http_response r = {0};
-    if (!icon[0]) {
+    if (!asset[0]) {
         const char *host = strncmp(l->title, "CUSA", 4) == 0 ? "orbispatches.com" : "prosperopatches.com";
         snprintf(path, sizeof path, "/api/lookup?titleid=%s", l->title);
-        r = http_get(host, path);
-        if (r.status != 200 || playing_icon_url(r.body, icon, sizeof icon) != 0)
-            icon[0] = 0;
+        http_response r = http_get(host, path);
+        if (r.status == 200 && playing_icon_url(r.body, icon, sizeof icon) == 0)
+            to_asset(icon, l->token, asset, sizeof asset);
+        else
+            LOG("playing: no cover for %s (%d)", l->title, r.status);
+        free(r.body);
     }
-    if (icon[0]) {
-        cJSON *urls = cJSON_CreateObject();
-        cJSON_AddItemToArray(cJSON_AddArrayToObject(urls, "urls"), cJSON_CreateString(icon));
-        char *body = cJSON_PrintUnformatted(urls);
-        cJSON_Delete(urls);
-        http_response a = http_post_json("/applications/" PLAYING_APP_ID "/external-assets", body, l->token);
-        if (a.status != 200 || playing_asset(a.body, asset, sizeof asset) != 0)
-            LOG("playing: no cover from Discord (%d)", a.status);
-        free(a.body);
-        free(body);
-    } else {
-        LOG("playing: no cover for %s (%d)", l->title, r.status);
-    }
-    free(r.body);
     pthread_mutex_lock(&cover_lock);
     for (int i = 0; i < COVERS; i++)
         if (covers[i].gen == l->gen && strcmp(covers[i].title, l->title) == 0)
