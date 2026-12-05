@@ -692,14 +692,25 @@ void data_recover(const char *legacy, const char *current)
     rollback_budget budget = {ROLLBACK_MAX_BYTES, ROLLBACK_MAX_ENTRIES};
     for (struct dirent *e; budget.entries && (e = readdir(source));) {
         const char *name = e->d_name;
-        if (strcmp(name, "token") && strncmp(name, "token-", 6) &&
-            strcmp(name, "prefs") && strncmp(name, "prefs-", 6)) continue;
+        // The same private set as the rollback snapshot: sign-ins, settings, BT bonds, Remote Play pairing.
+        if (!rollback_selected(name)) continue;
         budget.entries--;
         char from[1024], to[1024];
         if (!data_path(from, sizeof from, legacy, name) || !data_path(to, sizeof to, current, name)) continue;
         if (FS_CALL(lstat(to, &st)) == 0 || !path_lookup_absent()) continue;
-        if (FS_CALL(lstat(from, &st)) != 0 || !S_ISREG(st.st_mode)) continue;
-        (void)rollback_file(dirfd(source), target, name, 0600, from, to, current, &budget);
+        if (FS_CALL(lstat(from, &st)) != 0) continue;
+        if (S_ISDIR(st.st_mode) && !strcmp(name, "bt")) {
+            if (FS_CALL(mkdir(to, 0700)) != 0) continue;
+            int in = FS_CALL(openat(dirfd(source), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
+            int out = FS_CALL(openat(target, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
+            if (in >= 0 && out >= 0)
+                (void)rollback_entries(in, out, 1, 1, from, to, &budget);
+            if (in >= 0) close(in);
+            if (out >= 0) close(out);
+        } else if (S_ISREG(st.st_mode)) {
+            mode_t mode = !strcmp(name, "token") || !strncmp(name, "token-", 6) ? 0600 : st.st_mode & 0777;
+            (void)rollback_file(dirfd(source), target, name, mode, from, to, current, &budget);
+        }
     }
     closedir(source);
     close(target);

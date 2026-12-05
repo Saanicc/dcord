@@ -141,6 +141,11 @@ static void recovery(const char *root)
     put(old, "token", "legacy session");put(old, "token-1234", "user session");
     put(old, "prefs", "old prefs");put(old, "prefs-1234", "old user prefs");
     put(old, "unrelated", "do not copy");
+    put(old, "remoteplay-1234.bin", "pairing");
+    char bonds[600];
+    snprintf(bonds, sizeof bonds, "%s/bt", old);
+    assert(!mkdir(bonds, 0700));
+    put(bonds, "bonds", "headset keys");
     data_test_fail_lstat = old;data_test_fail_errno = EIO;
     int flags = data_prepare(old, current);
     data_test_fail_lstat = NULL;
@@ -149,6 +154,10 @@ static void recovery(const char *root)
     same_text(current, "token", "legacy session");same_text(current, "token-1234", "user session");
     same_text(current, "prefs", "old prefs");same_text(current, "prefs-1234", "old user prefs");
     assert(!present(current, "unrelated"));
+    same_text(current, "remoteplay-1234.bin", "pairing"); // Remote Play pairing and BT bonds too
+    char new_bonds[600];
+    snprintf(new_bonds, sizeof new_bonds, "%s/bt", current);
+    same_text(new_bonds, "bonds", "headset keys");
     put(current, "token", "new session");put(current, "prefs", "new prefs");
     data_recover(old, current);
     same_text(current, "token", "new session");same_text(current, "prefs", "new prefs");
