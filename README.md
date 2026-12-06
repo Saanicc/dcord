@@ -13,7 +13,7 @@ Text chat, voice calls, Go Live and an in-game overlay, on a jailbroken PS5.
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/LICENSE)
 ![Firmware 13.00](https://img.shields.io/badge/PS5_firmware-13.00-black)
 
-[Install](#install) · [Guides](#guides) · [Troubleshooting](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/TROUBLESHOOTING.md) · [Develop](#development) · [Roadmap](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/ROADMAP.md) · [Changelog](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/CHANGELOG.md)
+[**User guide**](https://abhi245y.github.io/dcord/) · [Install](#install) · [Troubleshooting](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/TROUBLESHOOTING.md) · [Develop](#development) · [Roadmap](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/ROADMAP.md) · [Changelog](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/CHANGELOG.md)
 
 > **New: [v0.8.2-alpha.1 pre-release](https://github.com/abhi245y/dcord/releases/tag/v0.8.2-alpha.1)** with the in-game overlay,
 > headsets and Go Live through the PS5's encoder. This page describes that pre-release.
@@ -95,6 +95,8 @@ restores the version before the last update.
 If an update won't open at all, copy a release's `PPSA99072` folder over the app by FTP.
 
 ## Guides
+
+The [**Dcord user guide**](https://abhi245y.github.io/dcord/) covers install, every feature and every setting.
 
 - [Voice calls and Go Live](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/VOICE_AND_GO_LIVE.md): audio devices, TV / Controller, headsets, mute and streaming.
 - [Troubleshooting](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/TROUBLESHOOTING.md): sign-in, voice, overlay, Go Live and updates.
