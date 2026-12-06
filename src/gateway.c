@@ -28,6 +28,7 @@
 #define GATEWAY_QUERY "/?encoding=json&v=9&compress=zlib-stream"
 // Same value the web client sent in build 641004 (docs/gateway.md).
 #define CAPABILITIES 1734653
+#define SMALL_ICON "1558215851482677328"
 
 enum { OP_DISPATCH = 0, OP_HEARTBEAT = 1, OP_IDENTIFY = 2, OP_PRESENCE = 3, OP_VOICE_STATE = 4, OP_RESUME = 6, OP_RECONNECT = 7,
        OP_INVALID_SESSION = 9, OP_HELLO = 10, OP_HEARTBEAT_ACK = 11, OP_GUILD_SUBSCRIPTIONS_BULK = 37 };
@@ -390,7 +391,15 @@ static int send_game(gateway *g)
             cJSON *assets = cJSON_AddObjectToObject(a, "assets");
             cJSON_AddStringToObject(assets, "large_image", cover);
             cJSON_AddStringToObject(assets, "large_text", name);
+            cJSON_AddStringToObject(assets, "small_image", SMALL_ICON);
+            cJSON_AddStringToObject(assets, "small_text", "Playstation 5");
         }
+
+        const char *detail = playing_detail();
+        if (!detail || !detail[0])
+            detail = "Playing on jailbroken PS5";
+
+        cJSON_AddStringToObject(a, "details", detail);
         cJSON_AddItemToArray(acts, a);
     }
     cJSON_AddFalseToObject(d, "afk");

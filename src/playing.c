@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "playing.h"
 
+#include <ctype.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <unistd.h>
+#include <errno.h>
 
 #include <cJSON.h>
 
@@ -14,6 +21,10 @@
 
 #define APPMETA "/system_data/priv/appmeta" // the console's copy of each title's param file
 #define OWN_TITLE "PPSA99072"
+#define HOMEBREW_DB "/data/ps5-discord/homebrew_metadata.json"
+#define PS5SX2_TITLE "PPSA99203"
+#define PS2_COVERS "https://raw.githubusercontent.com/xlenore/ps2-covers/main/covers/default/"
+#define PS2_STATE_MAX (96 * 1024)
 
 static char *slurp(const char *path, size_t *len)
 {
@@ -107,6 +118,133 @@ int sceSystemServiceGetAppIdOfRunningBigApp(void);
 int sceSystemServiceGetAppTitleId(int app_id, char *title_id);
 #endif
 
+static int homebrew_icon(const char *title, char *out, size_t cap)
+{
+    size_t len;
+    char *buf = slurp(HOMEBREW_DB, &len); // reads up to 64 KB, plenty for a list of icons
+    if (!buf)
+        return -1;
+    cJSON *j = cJSON_Parse(buf);
+    free(buf);
+    const char *url = cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetObjectItem(j, title), "iconUrl"));
+    int ok = url && strncmp(url, "https://", 8) == 0 && (size_t)snprintf(out, cap, "%s", url) < cap;
+    cJSON_Delete(j); // NULL-safe
+    return ok ? 0 : -1;
+}
+
+static int ps2_icon(const char *serial, char *out, size_t cap)
+{
+    for (const char *p = serial; *p; p++)
+        if (!isalnum((unsigned char)*p) && *p != '-' && *p != '_' && *p != '.')
+            return -1;
+    return (size_t)snprintf(out, cap, PS2_COVERS "%s.jpg", serial) < cap ? 0 : -1;
+}
+
+
+#ifdef __PROSPERO__
+// The console's own LAN address (network order), or 0.
+static uint32_t own_ip(void)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    uint32_t ip = 0;
+    if (fd < 0)
+        return 0;
+    struct sockaddr_in d = {0}, me = {0};
+    socklen_t len = sizeof me;
+    d.sin_family = AF_INET;
+    d.sin_port = htons(53);
+    d.sin_addr.s_addr = htonl(0x08080808); // never contacted, only used to pick the interface
+    if (connect(fd, (struct sockaddr *)&d, sizeof d) == 0 && getsockname(fd, (struct sockaddr *)&me, &len) == 0)
+        ip = me.sin_addr.s_addr;
+    close(fd);
+    return ip;
+}
+
+// GET on the loopback, plain HTTP/1.0. The body replaces buf; 0 or -1.
+static int local_get(uint32_t addr, int port, const char *path, char *buf, size_t cap)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    struct timeval tv = {2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    sa.sin_addr.s_addr = addr;
+    char req[128];
+    int n = snprintf(req, sizeof req, "GET %s HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", path);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+        LOG("playing: ps2 connect to port %d failed: %s", port, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (send(fd, req, n, 0) != n) {
+        LOG("playing: ps2 send to port %d failed: %s", port, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    size_t got = 0;
+    ssize_t r;
+    while (got < cap - 1 && (r = recv(fd, buf + got, cap - 1 - got, 0)) > 0)
+        got += (size_t)r;
+    close(fd);
+    buf[got] = 0;
+    // Take the JSON itself, whatever surrounds it (headers, or chunked framing).
+    char *start = strchr(buf, '{'), *end = strrchr(buf, '}');
+    if (!start || !end || end < start) {
+        LOG("playing: ps2 port %d: no JSON in %zu bytes", port, got);
+        return -1;
+    }
+    end[1] = 0;
+    memmove(buf, start, strlen(start) + 1);
+    return 0;
+}
+
+// The PS2 game PS5SX2 is running: 0 with its serial and title, 1 while browsing, -1 if unavailable.
+static int ps2_now(char *serial, size_t scap, char *name, size_t ncap)
+{
+    static const int ports[] = {8844, 8845};
+    uint32_t addrs[2] = {htonl(INADDR_LOOPBACK), own_ip()};
+    char *buf = malloc(PS2_STATE_MAX);
+    if (!buf)
+        return -1;
+    int result = -1;
+    for (size_t i = 0; i < sizeof ports / sizeof *ports && result != 0; i++) {
+        for (size_t k = 0; k < 2; k++) {
+            if (!addrs[k] || local_get(addrs[k], ports[i], "/api/state", buf, PS2_STATE_MAX) != 0)
+                continue;
+            cJSON *j = cJSON_Parse(buf);
+            const char *app = cJSON_GetStringValue(cJSON_GetObjectItem(j, "app"));
+            if (!app || strcmp(app, "PS5SX2") != 0) {
+                cJSON_Delete(j);
+                continue;
+            }
+            const char *mode = cJSON_GetStringValue(cJSON_GetObjectItem(j, "mode"));
+            cJSON *p = cJSON_GetObjectItem(j, "playing");
+            const char *s = cJSON_GetStringValue(cJSON_GetObjectItem(p, "serial"));
+            const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(p, "title"));
+            int ok = mode && strcmp(mode, "game") == 0 && cJSON_IsObject(p) && s && s[0] && t && t[0];
+            LOG("playing: ps2 state mode=%s serial=%s -> %s", mode ? mode : "?", s ? s : "?",
+                ok ? "game" : "not a game");
+            if (ok) {
+                snprintf(serial, scap, "%s", s);
+                snprintf(name, ncap, "%s", t);
+                result = 0;
+            } else {
+                result = 1; // answered, but nothing is playing
+            }
+            cJSON_Delete(j);
+            break; // the emulator answered; no need to try its other address
+        }
+    }
+    free(buf);
+    return result;
+}
+#endif
+
+
 int playing_title(char title[16])
 {
     int own = 0;
@@ -122,20 +260,55 @@ int playing_title(char title[16])
     return own;
 }
 
+static char detail[64];
+static int custom_activity;
+
+const char *playing_detail(void)
+{
+    return detail;
+}
+
+int playing_custom_activity(void)
+{
+    return custom_activity;
+}
+
 void playing_now(char title[16], char *name, size_t cap)
 {
     name[0] = 0;
-    playing_title(title);
+    title[0] = 0;
+    detail[0] = 0;
+    custom_activity = 0;
 #ifdef __PROSPERO__
     static char last_title[16], last_name[128];
+    playing_title(title);
     if (!title[0])
         return;
     if (strcmp(title, last_title) != 0) {
         snprintf(last_title, sizeof last_title, "%s", title);
         if (playing_title_name(APPMETA, title, last_name, sizeof last_name) != 0)
-            last_name[0] = 0; // no "Playing PPSA01325"
+            last_name[0] = 0;
     }
     snprintf(name, cap, "%s", last_name);
+
+    char homebrew[400];
+    if (homebrew_icon(title, homebrew, sizeof homebrew) == 0)
+        custom_activity = 1;
+
+    if (strcmp(title, PS5SX2_TITLE) == 0) {
+        char serial[16] = "", game[128] = "";
+        int st = ps2_now(serial, sizeof serial, game, sizeof game);
+        if (st == 0) {
+            snprintf(title, 16, "PS2:%.11s", serial);
+            snprintf(name, cap, "%s", game);
+            utf8_cut(name);
+            snprintf(detail, sizeof detail, "Playing PS2 via PS5SX2");
+            custom_activity = 1;
+        } else if (st == 1) {
+            snprintf(detail, sizeof detail, "Browsing PS2 library");
+            custom_activity = 1;
+        }
+    }
 #else
     (void)cap;
 #endif
@@ -370,24 +543,34 @@ static void *look_up(void *arg)
 {
     lookup *l = arg;
     char path[64], icon[400] = "", asset[512] = "", concept[16];
-    // Discord's own game list first: Sony's hosts are blocked by DNS on most jailbroken consoles.
-    char name[128] = "";
-    if (!asset[0] && l->title[0] && playing_title_name(APPMETA, l->title, name, sizeof name) == 0 && name[0]) {
-        playing_catalog *c = calloc(1, sizeof *c); // 64 KiB: not on this thread's stack
-        if (c) {
-            c->name = name;
-            // A matched sink deliberately stops http_get_url (which then returns -1).
-            int status = http_get_url("https://discord.com/api/v9/applications/detectable", catalog_allowed,
-                                      32ULL * 1024 * 1024, catalog_sink, c);
-            if (playing_catalog_url(c, icon, sizeof icon) == 0)
-                to_asset(icon, l->token, asset, sizeof asset);
-            else // started=0: the reply was not the list (an error page, a timeout)
-                LOG("playing: not in Discord catalog: %s (%d, started=%d)", name, status, c->started);
-            free(c);
+    int is_ps2 = strncmp(l->title, "PS2:", 4) == 0;
+
+    // Homebrew metadata and PS2 serial covers take priority over remote game databases.
+    int have_icon = is_ps2 ? ps2_icon(l->title + 4, icon, sizeof icon) == 0
+                           : homebrew_icon(l->title, icon, sizeof icon) == 0;
+    if (have_icon)
+        to_asset(icon, l->token, asset, sizeof asset);
+
+    // A PS2 serial is not a PlayStation title ID. Do not send it to the title databases.
+    if (!is_ps2 && !asset[0] && strcmp(l->title, "PPSA38500") != 0) {
+        char name[128] = "";
+        if (l->title[0] && playing_title_name(APPMETA, l->title, name, sizeof name) == 0 && name[0]) {
+            playing_catalog *c = calloc(1, sizeof *c);
+            if (c) {
+                c->name = name;
+                int status = http_get_url("https://discord.com/api/v9/applications/detectable", catalog_allowed,
+                                          32ULL * 1024 * 1024, catalog_sink, c);
+                if (playing_catalog_url(c, icon, sizeof icon) == 0)
+                    to_asset(icon, l->token, asset, sizeof asset);
+                else
+                    LOG("playing: not in Discord catalog: %s (%d, started=%d)", name, status, c->started);
+                free(c);
+            }
         }
     }
+
     // Then PS5 titles on prosperopatches, PS4 (CUSA) on orbispatches: the same API.
-    if (!asset[0]) {
+    if (!is_ps2 && !asset[0]) {
         const char *host = strncmp(l->title, "CUSA", 4) == 0 ? "orbispatches.com" : "prosperopatches.com";
         snprintf(path, sizeof path, "/api/lookup?titleid=%s", l->title);
         http_response r = http_get(host, path);
@@ -397,8 +580,9 @@ static void *look_up(void *arg)
             LOG("playing: no cover for %s (%d)", l->title, r.status);
         free(r.body);
     }
+
     // Last Sony's own store: the console's param file names the game's store page (PS5).
-    if (!asset[0] && playing_concept_id(APPMETA, l->title, concept) == 0) {
+    if (!is_ps2 && !asset[0] && playing_concept_id(APPMETA, l->title, concept) == 0) {
         snprintf(path, sizeof path, "/en-us/concept/%s", concept);
         http_response s = http_get("store.playstation.com", path);
         if (s.status == 200 && playing_store_icon(s.body, icon, sizeof icon) == 0)
@@ -407,6 +591,7 @@ static void *look_up(void *arg)
             LOG("playing: no store icon for %s (%d)", l->title, s.status);
         free(s.body);
     }
+
     pthread_mutex_lock(&cover_lock);
     for (int i = 0; i < COVERS; i++)
         if (covers[i].gen == l->gen && strcmp(covers[i].title, l->title) == 0)
