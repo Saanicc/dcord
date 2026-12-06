@@ -1,0 +1,78 @@
+# The user guide (guide/, zensical.toml) on GitHub Pages, two builds in one site:
+#   /      main's guide (stable releases)
+#   /dev/  develop's guide (pre-releases), titled "(develop)"
+# Until main has a guide, / shows develop's. Pull requests only check that their guide builds.
+name: docs
+on:
+  push:
+    branches: [main, develop]
+    paths: [guide/**, zensical.toml, .github/workflows/docs.yml]
+  pull_request:
+    paths: [guide/**, zensical.toml, .github/workflows/docs.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'pages' }}
+  cancel-in-progress: true
+jobs:
+  guide-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: 3.x
+      - run: pip install zensical==0.1.5
+      - run: zensical build --clean --strict
+  guide-build:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          path: main
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: develop
+          path: develop
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: 3.x
+      - run: pip install zensical==0.1.5
+      - name: Build the site
+        run: |
+          mkdir -p out/dev
+          # /: main's guide, or develop's (as is) until main has one.
+          root=main; [ -f main/zensical.toml ] || root=develop
+          (cd "$root" && zensical build --clean) && cp -a "$root/site/." out/
+          # /dev/: develop's guide under its own address and title.
+          cd develop
+          sed -i -e 's|^site_url = .*|site_url = "https://abhi245y.github.io/dcord/dev/"|' \
+                 -e 's|^site_name = "\(.*\)"|site_name = "\1 (develop)"|' zensical.toml
+          zensical build --clean && cp -a site/. ../out/dev/
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+        with:
+          path: out
+  guide-deploy:
+    if: github.event_name != 'pull_request'
+    needs: guide-build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
