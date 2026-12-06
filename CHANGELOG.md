@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.2-alpha.1] - 2026-12-06
+
 ### Added
 
 - **In-game overlay**: call controls, who is talking, the Go Live status, chat with a
