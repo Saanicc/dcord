@@ -708,6 +708,17 @@ void data_recover(const char *legacy, const char *current)
             if (in >= 0) close(in);
             if (out >= 0) close(out);
         } else if (S_ISREG(st.st_mode)) {
+            if (!strcmp(name, "token")) {
+                // A console user already claimed the shared sign-in (renamed to token-<user>).
+                // Bringing it back would let a different user claim the same account.
+                char owner[1024];
+                struct stat claim;
+                if (!data_path(owner, sizeof owner, current, ".legacy-token-owner")) continue;
+                if (FS_CALL(lstat(owner, &claim)) == 0 || !path_lookup_absent()) {
+                    log_info_printf("data: legacy sign-in already claimed; not recovered");
+                    continue;
+                }
+            }
             mode_t mode = !strcmp(name, "token") || !strncmp(name, "token-", 6) ? 0600 : st.st_mode & 0777;
             (void)rollback_file(dirfd(source), target, name, mode, from, to, current, &budget);
         }

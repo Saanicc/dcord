@@ -162,6 +162,12 @@ static void recovery(const char *root)
     data_recover(old, current);
     same_text(current, "token", "new session");same_text(current, "prefs", "new prefs");
     same_text(old, "token", "legacy session");
+    // Once a user claimed the shared sign-in, recovery must not bring it back for another user.
+    char claimed[600];
+    snprintf(claimed, sizeof claimed, "%s/token", current);
+    assert(!unlink(claimed));put(current, ".legacy-token-owner", "token-1234");
+    data_recover(old, current);
+    assert(!present(current, "token"));
     remove_all(current);put(root, "recover-new", "blocked path");
     assert(data_prepare(old, current) & DATA_FAILED);
     data_recover(old, current);
