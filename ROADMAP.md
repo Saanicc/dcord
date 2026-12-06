@@ -8,8 +8,9 @@ Text chat, calls, Go Live, notifications and signed updates work. Calls can use 
 Bluetooth headsets, or TV / Controller through the overlay while a game runs. Calls start
 muted and the mute matches the console's. Go Live uses the console's encoder.
 
-Firmware 13.00 is tested. 13.60 works in parts, from contributor reports; the overlay
-doesn't load there yet.
+Firmware 13.00 is tested here. Go Live picks the encoder setup at runtime, with 13.60
+support, and the overlay no longer assumes 13.00. Other 13.xx firmwares are expected to
+work; testers' reports are welcome.
 
 Release history: [CHANGELOG.md](CHANGELOG.md).
 
@@ -17,13 +18,18 @@ Release history: [CHANGELOG.md](CHANGELOG.md).
 
 ### Delivered
 
-- Integrated overlay with call controls, settings, Chat, Mentions and a keyboard.
-- TV / Controller voice through SceShellUI, with app/relay microphone handover.
+- Integrated overlay with call controls, one-line settings, Chat, expandable Mentions and
+  a keyboard. Chat has a picker with Auto, a position cue and R2 to jump to the latest.
+- TV / Controller voice while a game runs, with microphone handover from the app.
 - USB headset and DAC support, Bluetooth headsets, and separate Input/Output picks.
 - Automatic device selection, microphone gain and sensitivity, and game-audio mixing.
 - Two-way console mute sync, muted call starts and console unmute after leaving.
 - Hardware-encoder Go Live with bitrate choices, packet retransmission and recovery.
-- Login log privacy and bounded overlay logs.
+- Runtime encoder setup and overlay loading beyond 13.00, including 13.60 support.
+- Game icons on Discord and game status with a linked PlayStation account.
+- Recovery when a call member's encryption key never arrives.
+- A Quitting Dcord toast, safer account switching and data-folder recovery.
+- Login log privacy and bounded logs in `/data/dcord/logs`, with no overlay copy on USB.
 
 ### Remaining acceptance
 
@@ -35,7 +41,8 @@ These are release checks, not a claim that every device and game has passed.
 - Stream for 30 minutes. Stop and start repeatedly without a reboot.
   Check game launches, display changes, supported quality profiles and A/V sync.
 - Check network loss and recovery. Report clearly when a stream must be restarted.
-- Verify capture cleanup, including encoder STOP results and failed-helper recovery.
+- Verify capture cleanup after failed starts and stops, including helper recovery.
+- Test Go Live, overlay and voice on more 13.xx firmwares; record exact versions and logs.
 - Run a two-hour session without a crash, growing memory use or lost gateway session.
 - Check unread/mention state against the official client after a long session.
 - Package from a fresh build with the core, overlay, helper, firmware and licenses.
@@ -43,6 +50,7 @@ These are release checks, not a claim that every device and game has passed.
 
 ## Beta hardening
 
+- Give Go Live its own memory allocation instead of borrowing Remote Play scratch memory.
 - Set memory and frame-time budgets at 1080p and 4K.
 - Test repeated network loss, failed sign-in and the browser captcha fallback.
 - Improve failure messages and keep install, audio and recovery guides current.
@@ -53,10 +61,16 @@ These are release checks, not a claim that every device and game has passed.
 
 ## Future features
 
-- Push to talk and per-user call volume.
-- Uploads and threads.
+- Chat in other languages.
+- The overlay running alongside other overlays, such as the one from Onion HEN.
+- Per-user call volume and mute, and push to talk.
+- Camera support, and other people's cameras in a call, shown in the overlay.
+- YouTube in a picture-in-picture window while a game runs.
+- Integration with Spot5.
+- Videos sent in chat play as a stream, without a download.
+- Sending files from the PS5's storage and saving received files to it; threads.
 - Finish text-size and accessibility work across all screens.
-- Broader firmware support after component checks and console validation.
+- Support beyond 13.xx after component checks and console validation.
 
 Scope and acceptance criteria should be agreed before assigning a release version.
 

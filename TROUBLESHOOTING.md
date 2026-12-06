@@ -6,6 +6,7 @@ in any bug report.
 - [The app does not start](#the-app-does-not-start)
 - [Signing in](#signing-in)
 - [Connection](#connection)
+- [Game status](#game-status)
 - [Voice](#voice)
 - [Go Live](#go-live)
 - [Notifications](#notifications)
@@ -38,6 +39,11 @@ them to end and for capture cleanup to finish.
 Settings, Account, **Quit Dcord** stops it; open the app again and it starts its own. Without the
 app, a reboot also stops it.
 
+**A data-folder error appears in the log.** Dcord starts even if `/data/dcord` could
+not be prepared. It tries to recover saved sign-ins, settings and Bluetooth and Remote Play
+pairings from `/data/ps5-discord` when the new folder is accessible. Current files are kept.
+If it repeats, check free space and folder permissions, and share `/data/dcord/logs/`.
+
 ## Signing in
 
 **The QR code does not work, or Discord asks for a captcha.** The app cannot show Discord's
@@ -52,7 +58,8 @@ security check, or "Log out all devices"). Quit the app, open it again and sign 
 the user who is on screen. Switch to your PS5 user, or sign in with your own account there.
 
 **Signing out.** Settings, Account, **Sign out** ends the session with Discord too and goes
-back to the QR code.
+back to the QR code. If it fails, the message says whether Discord or the Dcord core
+could not be reached. Try again once the connection is back.
 
 ## Connection
 
@@ -64,6 +71,17 @@ once instead of waiting.
 `gateway.discord.gg`, `cdn.discordapp.com`, `media.discordapp.net` and, for voice,
 Discord's voice servers. Updates need `api.github.com`, `github.com` and
 `release-assets.githubusercontent.com`. Blocking PlayStation servers is fine.
+
+## Game status
+
+**The game shows without its icon.** Dcord tries Discord's own game list, then
+prosperopatches (or orbispatches for PS4), then Sony's store. A name may not match the list,
+a site may be unreachable, or Discord may refuse the image. Sony hosts are often blocked
+on jailbroken consoles; keeping them blocked is fine. Report the game name and title ID
+with `/data/dcord/logs/` if the icon stays missing.
+
+**No game status.** Check Settings, Privacy, **Share game activity**. A linked PlayStation
+account does not stop Dcord from sharing the game.
 
 ## Voice
 
@@ -84,6 +102,9 @@ picked the wrong device, pick yours by name.
 play. If the PS5 shows **Overlay not loaded**, use Settings, Overlay, **Reload overlay**
 (the home screen restarts). Until then it works only with the app on screen.
 
+**One person stays silent after you join.** Dcord tries to recover a missing encryption
+key. If they stay silent, leave and rejoin, then report it with `/data/dcord/logs/`.
+
 **A USB headset or DAC doesn't show up.** Check the cable and Settings, Headsets,
 **USB headset**. A mic-only device can be Input but not Output.
 
@@ -102,6 +123,14 @@ How it works: [the Go Live guide](VOICE_AND_GO_LIVE.md#go-live).
 
 **Go Live doesn't start.** Join a call first, and start with 720p at 30 fps (higher needs
 Nitro or a boosted server).
+
+**Firmware other than 13.00.** Only 13.00 is tested here. Go Live chooses the encoder setup
+at runtime, and the overlay does not assume 13.00. Other 13.xx firmwares are expected to
+work; reports from testers are welcome. Send the exact firmware, app version, game, display
+mode, Go Live quality, what worked or failed, and `/data/dcord/logs/`.
+
+**The first Go Live on 13.60 is slow to start.** It can take a few seconds longer while
+Dcord finds the encoder setup. The working setup is saved for later starts.
 
 **It stops when a game starts.** The stream usually survives the screen change. If it
 ends, note the game, display mode, quality and the message in the room, and report it.
@@ -152,21 +181,15 @@ installing is safe; it also drops the Roll back.
 
 ## Logs
 
-| Logs to share | Where |
-|---|---|
-| Core, overlay and Go Live | Copy `/data/dcord/logs/` (including previous logs). |
-| App (while running) | `/mnt/sandbox/PPSA99072_000/download0/spt/app.log` and `app.prev.log`. |
+Share only `/data/dcord/logs/`, including previous logs. Core logs are `core.log` and
+`core.prev.log`. Overlay logs are `overlay-loader.log` and `overlay-worker.log`, with
+`.prev.log` backups; Go Live logs are `capture.log` and `capture.prev.log`. The app's own
+log is in its sandbox while it runs: `/mnt/sandbox/PPSA99072_000/download0/spt/app.log`.
 
-Never share files outside `/data/dcord/logs/` (or the app's own `app.log` / `app.prev.log`).
-The private directory `/data/dcord/` contains sign-in tokens, preferences, Bluetooth bonds
-and runtime files. Logs exclude sign-in tokens, login QR codes and message text, but can
-include names and IDs; review those before sharing.
-
-The core keeps `core.log` and `core.prev.log`, rotating at 1 MiB. Overlay logs are
-`overlay-loader.log` and `overlay-worker.log`, with `.prev.log` backups; Go Live logs are
-`capture.log` and `capture.prev.log`. The app writes `app.log` and `app.prev.log` in its
-sandbox (`/mnt/sandbox/PPSA99072_000/download0/spt/`); sandbox log copying into
-`/data/dcord/logs/` is disabled. Kernel log lines still start with `[discord]`.
+Never share other files from `/data/dcord/`. The private directory `/data/dcord/`
+contains sign-in tokens, preferences, Bluetooth bonds and runtime files. Logs exclude
+sign-in tokens, login QR codes and message text, but can include names and IDs; review
+those before sharing. Logs rotate at 1 MiB. Kernel log lines still start with `[discord]`.
 
 Core file logging uses a bounded background queue. If it is busy or full, a file
 copy may be dropped so logging does not hold up calls; kernel logging continues.
@@ -185,7 +208,10 @@ If both real directories already exist, Dcord uses `/data/dcord` and leaves the 
 one untouched. The snapshot is one-time: later sign-ins and settings changes do not
 sync between directories. Rolled-back versions can save new sign-ins in their real
 directory; updating again keeps Dcord's canonical data without merging either copy.
-Copy failures are non-fatal and logged; Dcord continues with `/data/dcord`.
+Copy failures are non-fatal and logged. If preparing the data folder fails, Dcord still
+starts and tries to recover missing sign-ins, preferences, Bluetooth bonds and Remote Play
+pairings from `/data/ps5-discord`. Recovery needs an accessible `/data/dcord`; it does not
+replace files already there or keep the two folders in sync.
 
 One-time cleanup moves old capture logs into `logs/` without overwriting existing
 logs, removes obsolete probe output and merged old-name app assets, and records
