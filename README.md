@@ -1,155 +1,182 @@
-# ps5-discord
+<div align="center">
 
-Native Unofficial Discord client for PS5. A native app (title PPSA99072) draws the UI; a
-background core payload, which the app starts itself, holds the Discord session.
+<img src="https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/app/sce_sys/icon0.png" alt="Dcord icon" width="128">
 
-Status: alpha. [0.6.0-alpha.2](https://github.com/abhi245y/ps5-discord/releases/tag/v0.6.0-alpha.2)
-is the latest release: text chat, voice calls, Go Live, notifications and updates from inside
-the app. Something not working? See [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+# Dcord
 
-![Home](screenshots/02-home.jpg)
+**A native Discord client for the PlayStation 5.**
+
+Text chat, voice calls, Go Live and an in-game overlay, on a jailbroken PS5.
+
+[![Release](https://img.shields.io/github/v/release/abhi245y/dcord?include_prereleases&label=release)](https://github.com/abhi245y/dcord/releases)
+[![Tests](https://github.com/abhi245y/dcord/actions/workflows/test.yml/badge.svg)](https://github.com/abhi245y/dcord/actions/workflows/test.yml)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/LICENSE)
+![Firmware 13.00](https://img.shields.io/badge/PS5_firmware-13.00-black)
+
+[Install](#install) · [Guides](#guides) · [Troubleshooting](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/TROUBLESHOOTING.md) · [Develop](#development) · [Roadmap](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/ROADMAP.md) · [Changelog](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/CHANGELOG.md)
+
+> **New: [v0.8.2-alpha.1 pre-release](https://github.com/abhi245y/dcord/releases/tag/v0.8.2-alpha.1)** with the in-game overlay,
+> headsets and Go Live through the PS5's encoder. This page describes that pre-release.
+> The newest code is on the [`develop`](https://github.com/abhi245y/dcord/tree/develop) branch.
+
+![Home](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/02-home.jpg)
+
+</div>
+
+## Features
+
+- [x] **Chat**: servers, channels and DMs. Send, reply, react, edit and delete. Colour emoji,
+      server emoji, stickers and image previews.
+- [x] **Sign in with a QR code** from the Discord mobile app, with a browser sign-in as a fallback.
+      Each PS5 user has their own Discord account.
+- [x] **Voice calls** in servers and DMs, with Discord's end-to-end encryption (DAVE).
+- [x] **Voice while you play**: the **TV / Controller** audio option keeps your call going in games,
+      with the controller on USB or Bluetooth.
+- [x] **Headsets**: USB headsets and DACs, and Bluetooth headsets through a USB Bluetooth adapter.
+      The game sound and the call follow the device you pick.
+- [x] **Mute that matches the console**: calls start muted, and the app's Mute, the controller's
+      mute button and the PS menu's mic toggle are always in sync.
+- [x] **Go Live**: stream your game into the call through the console's own encoder.
+- [x] **In-game overlay**: call controls, who is talking, chat and settings, on top of any game.
+- [x] **Notifications** for DMs and mentions, and **"Playing"** status with the game's icon.
+- [x] **Self-updating**: signed updates from this repo's releases, with roll back.
+
+Planned (see the [roadmap](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/ROADMAP.md)):
+
+- [ ] Chat in other languages.
+- [ ] The overlay running alongside other overlays, such as the one from Onion HEN.
+- [ ] Per-user call volume and mute.
+- [ ] Camera support, and seeing other people's cameras in a call, in the overlay.
+- [ ] YouTube in a picture-in-picture window while you play.
+- [ ] Integration with Spot5.
+- [ ] Videos sent in chat play as a stream, without downloading them.
+- [ ] Sending files from the PS5's storage, and saving received files to it.
 
 ## Screenshots
 
 | | |
 |---|---|
-| ![Sign in with the QR code](screenshots/01-sign-in.jpg) Sign in by scanning a QR code | ![Friends](screenshots/03-friends.jpg) Friends |
-| ![Servers](screenshots/04-servers.jpg) Servers | ![A server](screenshots/05-server.jpg) A server: voice rooms and text channels |
-| ![Chat](screenshots/06-chat.jpg) Chat with emoji and reactions | ![Chat while in a call](screenshots/13-chat-in-call.jpg) Chat while you are in a call |
-| ![Emoji picker](screenshots/07-emoji-picker.jpg) The emoji picker | ![Stickers](screenshots/08-stickers.jpg) Stickers |
-| ![A sticker sent](screenshots/09-sticker-sent.jpg) A sticker in the chat | ![Voice room](screenshots/10-voice-room.jpg) A voice call, with Go Live |
-| ![Notification](screenshots/11-notification.jpg) A message banner | ![Settings](screenshots/12-settings.jpg) Settings |
+| ![Sign in with the QR code](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/01-sign-in.jpg) Sign in by scanning a QR code | ![Friends](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/03-friends.jpg) Friends |
+| ![Servers](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/04-servers.jpg) Servers | ![A server](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/05-server.jpg) A server: voice rooms and text channels |
+| ![Chat](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/06-chat.jpg) Chat with emoji and reactions | ![Chat while in a call](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/13-chat-in-call.jpg) Chat while you are in a call |
+| ![Emoji picker](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/07-emoji-picker.jpg) The emoji picker | ![Stickers](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/08-stickers.jpg) Stickers |
+| ![A sticker sent](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/09-sticker-sent.jpg) A sticker in the chat | ![Voice room](https://raw.githubusercontent.com/abhi245y/dcord/a8f945d44d1b46768e1a0e43559cee27bb782cf3/screenshots/10-voice-room.jpg) A voice call, with Go Live |
+| ![Notification](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/11-notification.jpg) A message banner | ![Settings](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/12-settings.jpg) Settings |
+| ![Overlay call panel](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/14-overlay-call.jpg) The overlay: call controls in a game | ![Overlay chat](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/15-overlay-chat.jpg) The overlay: chat with the keyboard |
+| ![Speaker card](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/16-overlay-speaker.jpg) Who is talking, while you play | ![Overlay settings](https://raw.githubusercontent.com/abhi245y/dcord/v0.8.2-alpha.1/screenshots/17-overlay-settings.jpg) Overlay settings, in the game |
 
-Guides: [voice calls and Go Live](VOICE_AND_GO_LIVE.md), [troubleshooting](TROUBLESHOOTING.md).
+## Install
 
-## What works
+### Requirements
 
-- **QR code login**: no password or token typing, scan with the Discord mobile app
-- **Home** with **friends online**, **live voice rooms** and **recent chats**; Friends, Servers, Mentions tabs
-- **Server pages, channel chat and DMs**: read, send, reply, react, edit and delete your own
-- The **PS5 system keyboard** on Triangle (the app's own keyboard as a fallback)
-- **Avatars, server icons, banners, image previews** (full screen from a message's menu), many scripts
-- **Colour emoji** as Discord draws them, an **emoji picker** (L3 in a chat), **reactions** with any
-  emoji, server emoji, and **stickers** (animated ones too)
-- **Voice**: server voice channels and **DM calls**, with Discord's end-to-end encryption (DAVE),
-  mute and deafen. The call stays up while a game covers the app.
-- **Go Live**: stream the game you are playing into the call (1280x720 H.264 at 30 fps and the
-  game's sound, end-to-end encrypted). The picture comes from a Remote Play session with the
-  console itself; the DualSense, plugged in by USB, plays the game through it and is your
-  headset (its mic and its speaker or headphones) while you are live.
-- **Notifications**: banners for DMs and mentions in the app, and the PS5's own alerts while the
-  app is not in front (home screen, a game). Discord's mutes are followed; quiet hours and
-  per-kind switches in Settings, Notifications.
-- **"Playing" on Discord**: the game in front on the PS5 shows on your profile with its cover.
-  Settings, Privacy turns it off.
-- **One Discord sign-in per console user**: switch users on the PS5 and the app follows.
-- **Updates**: Settings, About, Updates checks this project's GitHub releases, downloads a signed
-  one in the background and installs it when you restart the app. Previous version, Roll back
-  puts the version before it back.
+- A jailbroken PS5, with **kstuff**, **ShadowMount** and **elfldr**
+  (port 9021) running. 
+- An FTP server on the console to copy the app over.
+- Firmware 13.00 is tested. Other 13.xx firmwares are expected to work; please report
+  how it goes.
 
-## Build
+### Steps
 
-Builds on Linux with clang (no llvm-devel needed).
+1. Download `dcord-app-v0.8.2-alpha.1.zip` from the [v0.8.2-alpha.1 pre-release](https://github.com/abhi245y/dcord/releases/tag/v0.8.2-alpha.1).
+2. Copy its `PPSA99072` folder to `/data/homebrew/` on the console.
+3. With kstuff and ShadowMount running, the app appears on the home screen. Open it.
+4. Scan the QR code with the Discord mobile app (**Settings → Scan QR Code**).
+   If that fails, choose **Try browser login** and sign in on Discord's website.
 
-```sh
-make deps                        # pinned ps5-payload-sdk, mbedTLS, zlib, cJSON, qrcodegen, SQLite
-make dave                        # OpenSSL + mlspp + libdave into .deps/dave (slow; needs full perl)
-make                             # build/ps5-discord.elf
-make test                        # host self-checks
-cd app && make                   # app folder in app/dist/PPSA99072, core bundled (build it first)
-make deploy PS5_HOST=<ps5-ip>    # stop the running copy, send a development core (CORE_LAN=1) to elfldr (9021)
-make stop PS5_HOST=<ps5-ip>
-```
-
-`make deploy` always sends a development core, which also answers `make stop` and
-`/api/state` from the LAN; the core inside a release (`make release`) answers only the app.
-
-`make host` builds the same core for Linux (state in the current directory) for
-testing against Discord without the console.
-
-**Voice needs libdave.** Since March 2026 Discord refuses voice calls (all but stage
-channels) from clients without DAVE end-to-end encryption. `make deps` does not fetch
-it: run `make dave` once per machine. Without `.deps/dave` the build still succeeds and
-the tests still pass, but it links a no-DAVE stub and every voice join fails (close code
-4017). Before any release or a build on a fresh machine, run `make dave` and check the
-"building the no-DAVE stub" warning does not appear.
-
-## Use
-
-1. Copy the `PPSA99072` folder from the app zip to `/data/homebrew/` on the console (FTP).
-2. Run kstuff and ShadowMount so the folder shows up as a title, then launch it from the
-   home screen. The app starts the core itself through elfldr (port 9021), so elfldr must
-   be running.
-3. Scan the QR code it shows: Discord app, Settings, Scan QR Code.
-4. If QR login fails, press Cross on **Try browser login**. Sign in on Discord's website,
-   complete any verification, then close the browser to return. The core imports and
-   validates the active console user's browser session automatically, including an
-   existing signed-in session. Closed the browser too soon? Cross opens it again; Square
-   cancels and returns to QR login.
-5. The sign-in is kept in `/data/ps5-discord/token-<console user>`, encrypted with a key
-   tied to your console; later runs skip the QR. Each console user signs in to their own
-   Discord account.
+Your sign-in is saved encrypted on the console, so you only do this once per PS5 user.
 
 ### Updating
 
-From 0.5.0-alpha.1 on, the app updates itself:
+Open **Settings → About → Updates → Check**. When a new version is found, press **Update**
+to start downloading and unpacking in the background, then press **Restart now** when it is
+ready (the app closes; open it again to use the new version). **Previous version → Roll back**
+restores the version before the last update.
 
-1. Settings (Options on Home), About, Updates, **Check**. A release build also checks once
-   when it starts and shows an offer only when there is one.
-2. **Update** downloads it in the background (the app keeps working), then **Restart now**
-   closes the app; the files are swapped once it is closed. A call or Go Live ends first.
-3. Open the app again. Until the next update, Settings, About, **Previous version, Roll
-   back** puts the version before it back the same way.
+If an update won't open at all, copy a release's `PPSA99072` folder over the app by FTP.
 
+## Guides
 
-Browser login is experimental. It waits up to ten minutes, reads
-WebKit storage without modifying it, and saves the validated session atomically
-with owner-only permissions. No watchdog is used. Tested with a real human
-verification challenge.
+- [Voice calls and Go Live](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/VOICE_AND_GO_LIVE.md): audio devices, TV / Controller, headsets, mute and streaming.
+- [Troubleshooting](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/TROUBLESHOOTING.md): sign-in, voice, overlay, Go Live and updates.
+- [Roadmap](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/ROADMAP.md) and [Changelog](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/CHANGELOG.md).
 
-## Known limitations
+## Development
 
-- The core's control API (port 9041) answers only the app on the console (127.0.0.1);
-  a development build (`CORE_LAN=1`) also lets the LAN read its status and stop it with the
-  key. The app proves itself with a key the core writes at each start to
-  `/data/homebrew/PPSA99072/control.key`; `GET /api/state` (version and sign-in state) needs
-  none. The file is readable by any user (the app runs as another user than the core), so
-  another payload, homebrew app or anyone on the console's FTP server can read it: the key
-  keeps out the browser and the LAN, not other homebrew.
-- Updates come only as releases on this project's GitHub page, signed with the project's
-  offline keys; the core installs nothing else. A check sends the console's IP address to
-  api.github.com. A version you rolled back is not offered at launch again (Check in
-  Settings still offers it). Someone holding the GitHub account could put back an older
-  signed release that is still newer than a console's version. Nothing rolls back by
-  itself: if a new version does not open at all, copy a release zip's PPSA99072 folder over
-  the app by FTP ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#updates)).
-- Third-party clients break Discord's ToS and can get an account banned.
-- Go Live needs the DualSense on USB (a Bluetooth controller is dropped by Remote Play) and a
-  Remote Play pairing, made once in Settings, Voice & audio. Above 720p30 needs Nitro or a
-  boosted server. After a Go Live, replug the controller before the next one (the app asks).
-- During a game the mic is only available through Go Live (the console refuses payloads the
-  mic); outside it, voice needs the app on screen.
+### How it fits together
 
-## Target
+| Part | Folder | What it does |
+|---|---|---|
+| App | [`app/`](https://github.com/abhi245y/dcord/tree/v0.8.2-alpha.1/app/) | The native PS5 app (title `PPSA99072`) that draws the UI. |
+| Core | [`src/`](https://github.com/abhi245y/dcord/tree/v0.8.2-alpha.1/src/) | A background payload the app starts. Holds the Discord session, voice, audio devices and updates. |
+| Overlay | [`overlay/`](https://github.com/abhi245y/dcord/tree/v0.8.2-alpha.1/overlay/) | Runs inside the PS5 system UI: the in-game overlay and the TV / Controller call audio. |
+| Capture | [`capture/`](https://github.com/abhi245y/dcord/tree/v0.8.2-alpha.1/capture/) | The Go Live helper that reads the console's hardware video encoder. |
+| Tools | [`tools/`](https://github.com/abhi245y/dcord/tree/v0.8.2-alpha.1/tools/) | Dependency builds (DAVE, FFmpeg), release signing, and helpers used by tests. |
+| Vendored code | [`third_party/`](https://github.com/abhi245y/dcord/tree/v0.8.2-alpha.1/third_party/) | Bluetooth stack, Remote Play client and codecs, with their licences. |
 
-- Console firmware 13.00 (never install or trigger >= 14.00)
+### Build
 
-## Workflow
+Builds on Linux with clang.
 
-- `main` stays releasable; work goes on `feat/*` and `fix/*` branches off `develop`, and
-  `develop` goes to `main` once it is tested on the console. A release is built and signed
-  from a `release/vX.Y.Z` branch cut from `main`.
-- Versioning, release channels and milestones: [ROADMAP.md](ROADMAP.md). Changes: [CHANGELOG.md](CHANGELOG.md).
+```sh
+make deps                        # pinned PS5 payload SDK and libraries
+make dave                        # Discord's E2EE library (once per machine, slow)
+make ffmpeg                      # FFmpeg AAC decoder for AirPods mic (once per machine)
+make                             # core and capture helper
+make -C overlay                  # overlay (needs PS5_PAYLOAD_SDK set)
+cd app && make                   # app folder in app/dist/PPSA99072, with the core bundled
+```
 
+The core payload is `build/dcord.elf`. Release assets are `dcord-app-vVERSION.zip`
+and `dcord-core-vVERSION.elf`. The app bundles `assets/dcord.elf` plus an identical
+`assets/ps5-discord.elf` compatibility copy: updaters through v0.6.0-alpha.2 require
+the old entry. Release signing checks both copies match. The app accepts both core
+names and both `dcord.prev.elf` and `ps5-discord.prev.elf` fallback names. New updaters
+keep the installed core as `dcord.prev.elf`, also keeping the legacy fallback name
+when the target package includes the legacy core. Rollback restores the whole old
+assets directory. Update manifest magic and signature namespace stay unchanged.
+
+> [!IMPORTANT]
+> Voice needs `make dave`, and AirPods mic decoding needs `make ffmpeg`. Without `make dave`
+> the build still passes, but links a stub and every voice call fails; without `make ffmpeg`
+> AirPods play audio but their mic does not decode. Check the build doesn't warn about a
+> missing libdave or FFmpeg (`make release` requires both).
+
+### Test
+
+```sh
+make test                        # core host tests
+make -C overlay test             # overlay host tests
+```
+
+### Run on a console
+
+```sh
+make deploy PS5_HOST=<ps5-ip>    # stop the running core and send a development build to elfldr
+make stop PS5_HOST=<ps5-ip>
+```
+
+Copy `app/dist/PPSA99072` to the console for app changes. LAN access to `/api/state` and `make stop` requires
+`CORE_LAN=1`, enabled by `make deploy`. Ordinary development builds default to
+`CORE_LAN=0` and answer only the app, as release builds do.
+
+### Contributing
+
+Branch from `develop` (`feat/*` or `fix/*`) and open pull requests against `develop`.
+`main` only gets tested releases. Please test on a console and say which firmware you used.
+
+## Security
+
+- The core's control API listens on the console only. The app proves itself with a key in
+  `/data/homebrew/PPSA99072/control.key`, which other homebrew on the console can read.
+- Updates install only from this repo's releases, signed with the project's offline keys.
+- Share only `/data/dcord/logs/`; never share files outside it. Private sign-in tokens,
+  preferences and Bluetooth bonds live in `/data/dcord/`. A one-time real-directory
+  rollback snapshot in `/data/ps5-discord/` also holds private data; it is never synced
+  with later Dcord changes. Logs exclude your sign-in token, login QR code and message
+  text, but may include names and IDs.
 
 ## License
 
-ps5-discord is free software under the GNU Affero General Public License, version 3 or
-later ([LICENSE](LICENSE)). The app builds on the ps5-homebrew-ui kit by BlackBearReloaded;
-those files keep their GPL-3.0-or-later headers ([app/LICENSE.GPL-3.0](app/LICENSE.GPL-3.0),
-[app/THIRD_PARTY_NOTICES.md](app/THIRD_PARTY_NOTICES.md)) and are combined with the AGPL code
-under GPLv3 section 13. The app's About page links to this source.
-
-The core includes the Remote Play client from chiaki-ng (`third_party/`, see
-[third_party/README.md](third_party/README.md)), which is AGPL-3.0-only, so the core as built
-is distributed under AGPL-3.0-only as a whole.
+[AGPL-3.0-or-later](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/LICENSE). The app toolkit files keep their GPL-3.0-or-later headers, and
+the core includes AGPL-3.0-only code from chiaki-ng, so the core as built is AGPL-3.0-only.
+See [third_party/README.md](https://github.com/abhi245y/dcord/blob/v0.8.2-alpha.1/third_party/README.md) for details.
