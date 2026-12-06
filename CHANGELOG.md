@@ -28,6 +28,8 @@ All notable changes to this project are documented here. The format follows
   back under the new name. Sign-in and settings are kept.
 - All app data lives in `/data/dcord`, and core, overlay and Go Live logs live in
   `/data/dcord/logs`, ready to share. The overlay no longer writes a log copy to USB.
+  The one-time rollback snapshot in `/data/ps5-discord` also keeps private data, such as
+  sign-in tokens and Bluetooth bonds.
 - Go Live picks the encoder setup at runtime, and the overlay no longer assumes firmware
   13.00, including FW 13.60 support (#21). Only 13.00 is tested here; other 13.xx
   firmwares are expected to work. Reports from testers are welcome.
