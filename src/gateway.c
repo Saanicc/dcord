@@ -443,12 +443,15 @@ static int send_pending(gateway *g)
 
 // Why the gateway cannot be reached, for the app's connecting screen. A failed name
 // lookup almost always means the console's DNS is down (e.g. nanoDNS not started).
+static int diagnostic_cancel(void *ctx)
+{
+    (void)ctx;
+    return gateway_switching();
+}
+
 static void note_unreachable(void)
 {
-    struct addrinfo hints = {.ai_socktype = SOCK_STREAM}, *ai = NULL;
-    int dns_ok = getaddrinfo("gateway.discord.gg", "443", &hints, &ai) == 0;
-    if (ai)
-        freeaddrinfo(ai);
+    int dns_ok = tls_resolve("gateway.discord.gg", "443", tls_now_ms() + 1000, diagnostic_cancel, NULL) > 0;
     // Short: the app shows it on one line. No address at all is almost always no network.
     status_note(dns_ok ? "Can't reach Discord." : "No internet connection.");
 }

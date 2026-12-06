@@ -801,7 +801,9 @@ class DiscordApp final : public app::Concept
             quit_toast_shown_ = true;
             toasts_.push(hui::ui::StatusKind::info, "Quitting Dcord", "This takes a few seconds.");
         }
-        context_.submit(request);
+        discord::Request owned = request;
+        owned.account = context_.snapshot.account;
+        context_.submit(owned);
     }
 
     void draw_toasts(app::Frame &frame) const

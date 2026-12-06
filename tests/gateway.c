@@ -8,12 +8,14 @@
 #include "../src/playing.h"
 #include "../src/prefs.h"
 
+static int fake_tls_resolve(const char *host, const char *port, int64_t deadline, int (*cancel)(void *), void *ctx);
 static int fake_clock_gettime(clockid_t clock, struct timespec *t);
 static time_t fake_time(time_t *t);
 static void fake_playing_now(char title[16], char *name, size_t cap);
 static void fake_playing_cover(const char *title, const char *token, char *out, size_t cap);
 static int fake_prefs_get(const char *key);
 
+#define tls_resolve fake_tls_resolve
 #define clock_gettime fake_clock_gettime
 #define time fake_time
 #define playing_now fake_playing_now
@@ -22,6 +24,7 @@ static int fake_prefs_get(const char *key);
 // docs: 1-5 s before a fresh identify; not in a test
 #define sleep(s) ((void)(s))
 #include "../src/gateway.c"
+#undef tls_resolve
 #undef sleep
 #undef clock_gettime
 #undef time
@@ -32,6 +35,27 @@ static int fake_prefs_get(const char *key);
 #include <assert.h>
 #include <sys/stat.h>
 
+static int diagnostic_result;
+static int fake_tls_resolve(const char *host, const char *port, int64_t deadline, int (*cancel)(void *), void *ctx)
+{
+    assert(!strcmp(host, "gateway.discord.gg") && !strcmp(port, "443"));
+    assert(deadline > tls_now_ms() && deadline <= tls_now_ms() + 1000);
+    assert(cancel && cancel(ctx) == gateway_switching());
+    return diagnostic_result;
+}
+static void diagnostic_notes(void)
+{
+    for (int ok = 0; ok < 2; ok++) {
+        diagnostic_result = ok ? 1 : -1;
+        note_unreachable();
+        char *text = status_json(0, NULL);
+        cJSON *state = cJSON_Parse(text);
+        assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(state, "note")),
+                       ok ? "Can't reach Discord." : "No internet connection."));
+        cJSON_Delete(state);
+        free(text);
+    }
+}
 static int fake_clock, share_game = 1;
 static int64_t clock_ms;
 static time_t wall_time;
@@ -357,7 +381,8 @@ static void game_presence(void)
 {
     fake_clock = 1;
     for (int linked = 0; linked <= 1; linked++) {
-        gateway g = {.token = "t", .seq = -1};
+        diagnostic_notes();
+    gateway g = {.token = "t", .seq = -1};
         clock_ms = 100000;
         presence_advance(0);
         share_game = 1;

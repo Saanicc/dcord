@@ -2223,7 +2223,12 @@ void on_chat(const char* feed,Builder& b){
     overlay::hook_diag::stage(overlay::hook_diag::chat_feed,3); // chat parse
     if(!parse_chat(feed,chat))return;
     const bool account_changed=was_account>0&&chat.account_epoch>0&&was_account!=chat.account_epoch;
-    if(account_changed){close_reader(b,true);close_picker();clear_pending_chat();latest_pending=false;}
+    if(account_changed){
+        close_reader(b,true);close_picker();clear_pending_chat();latest_pending=false;
+        kb=false;kb_text[0]=0;kb_len=kb_chars=kb_caret=0;kb_channel[0]=kb_title[0]=0;
+        for(KbDraft& d:kb_drafts)d=KbDraft{};
+        kb_draft_clock=0;
+    }
     else if(picker){
         if(chat.targets_loaded&&chat.target_rev!=picker_rev){picker_wait=picker_failed=false;picker_retry_at=picker_deadline=0;}
         else if(!picker_wait&&!picker_failed&&!chat.targets_loaded)close_picker();

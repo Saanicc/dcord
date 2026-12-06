@@ -234,6 +234,20 @@ static void test_r12_7_http_overall_deadline(void)
     status = http_get_url("https://example.com/file", allow_all, 1024, sink_count, &sink_bytes);
     assert(status == 200 && sink_bytes == 20);
 
+    int saved_large = http_download_large_timeout_ms;
+    int saved_idle = http_download_idle_timeout_ms;
+    // Twenty seconds per byte takes longer than the old ten-minute deadline.
+    fake_clock_ms = 1000;fake_step_ms = 20000;fake_reply_pos = 0;sink_bytes = 0;
+    status = http_get_url("https://example.com/file", allow_all, 3u << 20, sink_count, &sink_bytes);
+    assert(status == 200 && sink_bytes == 20 && fake_clock_ms > 601000);
+    http_download_idle_timeout_ms = 500;
+    fake_clock_ms = 1000;fake_step_ms = 600;fake_reply_pos = 0;
+    assert(http_get_url("https://example.com/file", allow_all, 3u << 20, sink_count, &sink_bytes) == -1);
+    http_download_large_timeout_ms = 1500;
+    fake_clock_ms = 1000;fake_step_ms = 100;fake_reply_pos = 0;
+    assert(http_get_url("https://example.com/file", allow_all, 3u << 20, sink_count, &sink_bytes) == -1);
+    http_download_large_timeout_ms = saved_large;
+    http_download_idle_timeout_ms = saved_idle;
     fake_tls_active = 0;
     http_exchange_timeout_ms = saved_ex;
     http_download_small_timeout_ms = saved_dl;

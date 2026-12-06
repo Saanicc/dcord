@@ -19,6 +19,8 @@ typedef struct {
     void *cancel_ctx;
 } tls_conn;
 
+// DNS only: positive address count, or a negative TLS error; deadline/cancel stay bounded.
+int tls_resolve(const char *host, const char *port, int64_t deadline_ms, tls_cancel_fn cancel, void *ctx);
 int tls_global_init(void); // once per process; 0 on success
 // Process CSPRNG (seeded by tls_global_init), mbedTLS f_rng signature.
 int tls_random(void *unused, unsigned char *out, size_t len);

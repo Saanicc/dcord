@@ -119,13 +119,13 @@ static void import_view(sl_inject *c, const struct view *v)
     client->stage[sizeof client->stage - 1] = 0; c->stage = client->stage;
 }
 
-int64_t sl_broker_request(sl_inject *view, enum sl_rpc_op op, intptr_t address, void *bytes,
-                          size_t len, const uint64_t args[6], int save_fp, const char *name)
+static int64_t broker_request(sl_inject *view, enum sl_rpc_op op, intptr_t address, void *bytes,
+                              size_t len, const uint64_t args[6], int save_fp, const char *name, int cleanup)
 {
     sl_broker *b = client;
     if (!b || !b->shared || b->failed || len > SL_RPC_BYTES || (len && !bytes)) return SL_CALL_ERROR;
     if (name && strlen(name) >= sizeof ((struct request *)0)->name) return SL_CALL_ERROR;
-    if (b->cancelled && b->cancelled()) { errno = ECANCELED; return SL_CALL_ERROR; }
+    if (!cleanup && b->cancelled && b->cancelled()) { errno = ECANCELED; return SL_CALL_ERROR; }
     struct sl_rpc *s = b->shared;
     struct request r = {.sequence = ++b->sequence, .op = op, .address = (uintptr_t)address,
                         .len = len, .save_fp = save_fp};
@@ -155,6 +155,18 @@ int64_t sl_broker_request(sl_inject *view, enum sl_rpc_op op, intptr_t address, 
     errno = s->error;
     if (s->result == 0 && (op == SL_RPC_READ || op == SL_RPC_CODE) && len) memcpy(bytes, s->bytes, len);
     return s->result;
+}
+
+int64_t sl_broker_request(sl_inject *view, enum sl_rpc_op op, intptr_t address, void *bytes,
+                          size_t len, const uint64_t args[6], int save_fp, const char *name)
+{
+    return broker_request(view, op, address, bytes, len, args, save_fp, name, 0);
+}
+
+int sl_broker_read_cleanup(sl_inject *view, intptr_t address, void *bytes, size_t len)
+{
+    if (!client) return sl_inject_read_at(view, address, bytes, len);
+    return broker_request(view, SL_RPC_READ, address, bytes, len, NULL, 0, NULL, 1) == 0 ? 0 : -1;
 }
 
 int sl_broker_poll(sl_broker *b, int timeout_ms)

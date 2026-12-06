@@ -1100,6 +1100,17 @@ int main(){
         on_chat("H\tc\t222\t#beta\tGuild\t\t0\t\t4\n",b);
         on_pad(kTriangle,0,0,b);assert(kb&&!std::strcmp(kb_channel,"222")&&!std::strcmp(kb_text,"hello beta"));
     }
+    // Account switches erase active compose state and all saved channel drafts.
+    {
+        reset();used=0;assert(build(b));on_text("3|c|o|1||0|Call||||||",b);
+        on_chat("H\tc\t111\t#alpha\tGuild\t\t0\t\t1\nA\t1\n",b);
+        oui::app::open_kb("111","#alpha",b);kb_type("private draft");kb_save_draft(kb_channel);
+        assert(kb&&kb_len&&kb_draft_clock);
+        on_chat("H\tc\t111\t#alpha\tGuild\t\t0\t\t2\nA\t2\n",b);
+        assert(!kb&&!kb_text[0]&&!kb_len&&!kb_chars&&!kb_caret&&!kb_channel[0]&&!kb_title[0]&&!kb_draft_clock);
+        for(const KbDraft& d:kb_drafts)assert(!d.channel[0]);
+        oui::app::open_kb("111","#alpha",b);assert(!kb_text[0]&&!kb_len);
+    }
     // R20-16: full reader, clamp, collapse, refresh/reorder and removal.
     {
         reset();used=0;assert(build(b));

@@ -25,6 +25,11 @@ static void check_jump(const std::uint8_t* code,const void* to){
     assert(code[0]==0x48&&code[1]==0xb8&&code[10]==0xff&&code[11]==0xe0);
     std::uintptr_t address=0;std::memcpy(&address,code+2,8);assert(address==reinterpret_cast<std::uintptr_t>(to));
 }
+static void check_preserving_jump(const std::uint8_t* code,const void* to){
+    assert(code[0]==0xff&&code[1]==0x25);
+    for(int i=2;i<6;i++)assert(!code[i]);
+    std::uintptr_t address=0;std::memcpy(&address,code+6,8);assert(address==reinterpret_cast<std::uintptr_t>(to));
+}
 int main(){
     Request r;r.pid=123;r.epoch=456;r.build=789;r.token=1;r.deadline_ms=15000;
     for(auto& f:r.functions)f=0x100000;
@@ -73,9 +78,16 @@ int main(){
             assert(mapped_prot==original_prot);check_jump(prepared.after,reinterpret_cast<void*>(&replacement));
             for(std::size_t i=12;i<length;i++)assert(prepared.after[i]==0x90);
             for(std::size_t i=length;i<16;i++)assert(prepared.after[i]==prepared.before[i]);
-            check_jump(static_cast<std::uint8_t*>(prepared.trampoline)+length,code+length);
+            check_preserving_jump(static_cast<std::uint8_t*>(prepared.trampoline)+length,code+length);
             assert(!munmap(prepared.trampoline,prepared.page_size));
         }
+        assert(!host_mprotect(mapped,mapped_size,PROT_READ|PROT_WRITE));
+        std::memset(code,0x90,32);code[0]=0x31;code[1]=0xc0; // xor eax,eax
+        code[12]=0x83;code[13]=0xc0;code[14]=0x07;code[15]=0xc3; // add eax,7; ret
+        assert(!host_mprotect(mapped,mapped_size,original_prot));
+        Hook rax;assert(prepare_hook(rax,mapped,reinterpret_cast<void*>(&replacement),query,host_mprotect,host_mmap,host_munmap));
+        assert(reinterpret_cast<int(*)()>(rax.trampoline)()==7);
+        assert(!munmap(rax.trampoline,rax.page_size));
         assert(!host_mprotect(mapped,mapped_size,PROT_READ|PROT_WRITE));std::memset(code,0x90,16);code[11]=0xc3;
         assert(!host_mprotect(mapped,mapped_size,original_prot));
         Hook invalid;assert(!prepare_hook(invalid,mapped,reinterpret_cast<void*>(&replacement),query,host_mprotect,host_mmap,host_munmap));

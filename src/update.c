@@ -120,11 +120,19 @@ static int journal_write(const char *state, const char *version, const char *ext
     return ok && rename(tmp, path) == 0 && sync_dir(work) == 0 ? 0 : -1;
 }
 
+// 0: valid journal; 1: confirmed absent; -1: unreadable or malformed, preserve backups.
 static int journal_read(char state[16], char version[64], char extra[64])
 {
     char path[300], line[160];
     snprintf(path, sizeof path, "%s/journal", work);
-    if (read_line(path, line, sizeof line) != 0 || sscanf(line, "%15s %63s %63s", state, version, extra) != 3)
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return errno == ENOENT ? 1 : -1;
+    int ok = fgets(line, sizeof line, f) != NULL;
+    if (ferror(f)) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    char trailing;
+    if (!ok || !strchr(line, '\n') || sscanf(line, "%15s %63s %63s %c", state, version, extra, &trailing) != 3)
         return -1;
     return 0;
 }
@@ -1111,8 +1119,11 @@ void update_init(const char *app, const char *work_dir, const char *bad)
     snprintf(bad_file, sizeof bad_file, "%s", bad);
     restore_failures = 0;
     char state[16], version[64], extra[64];
-    if (journal_read(state, version, extra) != 0) {
-        remove_tree(work); // a download a power cut ended
+    int journal = journal_read(state, version, extra);
+    if (journal > 0) {
+        remove_tree(work); // a download a power cut ended, with no rollback journal
+    } else if (journal < 0) {
+        LOG("update: unreadable or malformed journal; keeping %s for recovery", work);
     } else if (strcmp(state, "restored") == 0) {
         remove_tree(work); // Restore committed; only interrupted cleanup remains.
     } else if (strcmp(state, "swapping") == 0) {

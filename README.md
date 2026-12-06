@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="app/sce_sys/icon0.png" alt="Dcord icon" width="128">
+
 # Dcord
 
 **A native Discord client for the PlayStation 5.**
@@ -19,21 +21,32 @@ Text chat, voice calls, Go Live and an in-game overlay, on a jailbroken PS5.
 
 ## Features
 
-- **Chat**: servers, channels and DMs. Send, reply, react, edit and delete. Colour emoji,
-  server emoji, stickers and image previews.
-- **Sign in with a QR code** from the Discord mobile app, with a browser sign-in as a fallback.
-  Each PS5 user has their own Discord account.
-- **Voice calls** in servers and DMs, with Discord's end-to-end encryption (DAVE).
-- **Voice while you play**: the **TV / Controller** audio option keeps your call going in games,
-  with the controller on USB or Bluetooth.
-- **Headsets**: USB headsets and DACs, and Bluetooth headsets through a USB Bluetooth adapter.
-  The game sound and the call follow the device you pick.
-- **Mute that matches the console**: calls start muted, and the app's Mute, the controller's
-  mute button and the PS menu's mic toggle are always in sync.
-- **Go Live**: stream your game into the call through the console's own encoder.
-- **In-game overlay**: call controls, who is talking, chat and settings, on top of any game.
-- **Notifications** for DMs and mentions, and **"Playing"** status from the game you're in.
-- **Self-updating**: signed updates from this repo's releases, with roll back.
+- [x] **Chat**: servers, channels and DMs. Send, reply, react, edit and delete. Colour emoji,
+      server emoji, stickers and image previews.
+- [x] **Sign in with a QR code** from the Discord mobile app, with a browser sign-in as a fallback.
+      Each PS5 user has their own Discord account.
+- [x] **Voice calls** in servers and DMs, with Discord's end-to-end encryption (DAVE).
+- [x] **Voice while you play**: the **TV / Controller** audio option keeps your call going in games,
+      with the controller on USB or Bluetooth.
+- [x] **Headsets**: USB headsets and DACs, and Bluetooth headsets through a USB Bluetooth adapter.
+      The game sound and the call follow the device you pick.
+- [x] **Mute that matches the console**: calls start muted, and the app's Mute, the controller's
+      mute button and the PS menu's mic toggle are always in sync.
+- [x] **Go Live**: stream your game into the call through the console's own encoder.
+- [x] **In-game overlay**: call controls, who is talking, chat and settings, on top of any game.
+- [x] **Notifications** for DMs and mentions, and **"Playing"** status with the game's icon.
+- [x] **Self-updating**: signed updates from this repo's releases, with roll back.
+
+Planned (see the [roadmap](ROADMAP.md)):
+
+- [ ] Chat in other languages.
+- [ ] The overlay running alongside other overlays, such as the one from Onion HEN.
+- [ ] Per-user call volume and mute.
+- [ ] Camera support, and seeing other people's cameras in a call, in the overlay.
+- [ ] YouTube in a picture-in-picture window while you play.
+- [ ] Integration with Spot5.
+- [ ] Videos sent in chat play as a stream, without downloading them.
+- [ ] Sending files from the PS5's storage, and saving received files to it.
 
 ## Screenshots
 
@@ -45,6 +58,8 @@ Text chat, voice calls, Go Live and an in-game overlay, on a jailbroken PS5.
 | ![Emoji picker](screenshots/07-emoji-picker.jpg) The emoji picker | ![Stickers](screenshots/08-stickers.jpg) Stickers |
 | ![A sticker sent](screenshots/09-sticker-sent.jpg) A sticker in the chat | ![Voice room](screenshots/10-voice-room.jpg) A voice call, with Go Live |
 | ![Notification](screenshots/11-notification.jpg) A message banner | ![Settings](screenshots/12-settings.jpg) Settings |
+| ![Overlay call panel](screenshots/14-overlay-call.jpg) The overlay: call controls in a game | ![Overlay chat](screenshots/15-overlay-chat.jpg) The overlay: chat with the keyboard |
+| ![Speaker card](screenshots/16-overlay-speaker.jpg) Who is talking, while you play | ![Overlay settings](screenshots/17-overlay-settings.jpg) Overlay settings, in the game |
 
 ## Install
 
@@ -53,6 +68,8 @@ Text chat, voice calls, Go Live and an in-game overlay, on a jailbroken PS5.
 - A jailbroken PS5, with **kstuff**, **ShadowMount** and **elfldr**
   (port 9021) running. 
 - An FTP server on the console to copy the app over.
+- Firmware 13.00 is tested. Other 13.xx firmwares are expected to work; please report
+  how it goes.
 
 ### Steps
 
@@ -153,14 +170,6 @@ Branch from `develop` (`feat/*` or `fix/*`) and open pull requests against `deve
   rollback snapshot in `/data/ps5-discord/` also holds private data; it is never synced
   with later Dcord changes. Logs exclude your sign-in token, login QR code and message
   text, but may include names and IDs.
-
-## Credits
-
-- [**Booskazed**](https://github.com/Booskazed): the in-game voice idea (#11), Go Live fixes
-  and the sentence-start fix (#9, #10).
-- [**ps5-homebrew-ui**](app/THIRD_PARTY_NOTICES.md) by BlackBearReloaded: the app toolkit.
-- [**chiaki-ng**](third_party/README.md), **bluev**, **libdave** and the other libraries listed
-  in [third_party/README.md](third_party/README.md) and [app/THIRD_PARTY_NOTICES.md](app/THIRD_PARTY_NOTICES.md).
 
 ## License
 

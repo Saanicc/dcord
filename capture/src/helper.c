@@ -779,9 +779,9 @@ static int64_t open_adaptive(struct capture *c, intptr_t base, uint32_t *mode, c
 static int take_handle(struct capture *c, intptr_t base)
 {
     c->video_unknown = 1;
-    if (sl_inject_read_at(&c->ctx, base, &c->video, 8) || !c->video) {
+    if (sl_broker_read_cleanup(&c->ctx, base, &c->video, 8) || !c->video) {
         c->video = 0;
-        if (sl_inject_read_at(&c->ctx, base, &c->video, 8) || !c->video) {
+        if (sl_broker_read_cleanup(&c->ctx, base, &c->video, 8) || !c->video) {
             c->cleanup_failed = 1; return -1;
         }
     }

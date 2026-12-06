@@ -24,5 +24,6 @@ int sl_broker_poll(sl_broker *b, int timeout_ms); // one whole operation, 0 idle
 int sl_broker_recover(sl_broker *b); // worker must be reaped first; same private context and tracer
 int sl_broker_close(sl_broker *b); // refuses to discard an attached target
 int sl_broker_client(void);
+int sl_broker_read_cleanup(sl_inject *view, intptr_t address, void *bytes, size_t len);
 int64_t sl_broker_request(sl_inject *view, enum sl_rpc_op op, intptr_t address, void *bytes,
                           size_t len, const uint64_t args[6], int save_fp, const char *name);

@@ -36,17 +36,17 @@ extern "C" {extern const unsigned char overlay_worker_blob[];extern const unsign
 int overlay_abort_requested=0;
 int sceKernelGetAppInfo(pid_t,void*);}
 using namespace overlay;
-// elfldr deploys every payload as payload.elf, so each mode keeps its own USB
-// xlog to keep runs attributable (workspace payload discipline).
+// elfldr deploys every payload as payload.elf; the start line names the mode so
+// runs in overlay-loader.log stay attributable. No copy goes to external drives.
 static constexpr const char* mode_names[]{"resolve","observe","widget","input","restart","service","audioprobe"};
-static FILE* logfile=nullptr,*usblog=nullptr;
-static char logpath[256],usbpath[96];
+static FILE* logfile=nullptr;
+static char logpath[256];
 static pthread_mutex_t log_lock=PTHREAD_MUTEX_INITIALIZER;
 static void note(const char* fmt,...){
     char line[512];va_list ap;va_start(ap,fmt);std::vsnprintf(line,sizeof line,fmt,ap);va_end(ap);
     pthread_mutex_lock(&log_lock);
-    logfile=rotate_log(logfile,logpath);usblog=rotate_log(usblog,usbpath);
-    FILE* outputs[]={stderr,logfile,usblog};for(auto f:outputs)if(f){std::fprintf(f,"[overlay-loader pid=%d ms=%llu] %s\n",getpid(),(unsigned long long)now_ms(),line);std::fflush(f);}
+    logfile=rotate_log(logfile,logpath);
+    FILE* outputs[]={stderr,logfile};for(auto f:outputs)if(f){std::fprintf(f,"[overlay-loader pid=%d ms=%llu] %s\n",getpid(),(unsigned long long)now_ms(),line);std::fflush(f);}
     pthread_mutex_unlock(&log_lock);
 }
 static bool target(Request& r){
@@ -239,18 +239,17 @@ int main(){
     if(mkdir(parent_dir,0700)&&errno!=EEXIST)return 1;
     if(mkdir(parent_logs,0700)&&errno!=EEXIST)return 1;
     char p[256];path(p,sizeof p,parent_dir,"parent.lock");int lock=open(p,O_CREAT|O_RDWR,0600);
-    std::snprintf(usbpath,sizeof usbpath,"/mnt/usb0/dcord-overlay-%s.log",mode_names[OVERLAY_MODE]);
+    path(logpath,sizeof logpath,parent_logs,"overlay-loader.log");
 #if OVERLAY_MODE!=4 // restart works with a service running: its worker dies with ShellUI, its loader then stops
     if(lock<0||flock(lock,LOCK_EX|LOCK_NB)){
 #if OVERLAY_MODE==6
-        usblog=std::fopen(usbpath,"a");
+        logfile=std::fopen(logpath,"a");
         note("REFUSED: parent.lock busy/unavailable; turn visual overlay off before audio probe");
-        if(usblog)std::fclose(usblog);
+        if(logfile)std::fclose(logfile);
 #endif
         return 1;}
 #endif
-    path(logpath,sizeof logpath,parent_logs,"overlay-loader.log");logfile=std::fopen(logpath,"a");
-    usblog=std::fopen(usbpath,"a");
+    logfile=std::fopen(logpath,"a");
 #if OVERLAY_MODE!=4
     // Old workers use different runtime files and locks. Never run two engines at once;
     // leave their files untouched. Restart mode may reload ShellUI to retire the old worker.
@@ -296,6 +295,6 @@ int main(){
         auto elapsed=now_ms()-began;if(!signaled&&(overlay_cancelled()||elapsed>=(OVERLAY_MODE==6?160000:80000))){kill(child,SIGTERM);signaled=true;}
         if(elapsed>=(OVERLAY_MODE==6?170000:90000)){kill(child,SIGKILL);while(waitpid(child,&status,0)<0&&errno==EINTR){}break;}usleep(50000);}
 #endif
-    note("worker status=0x%x",status);close(lock);if(logfile)std::fclose(logfile);if(usblog)std::fclose(usblog);
+    note("worker status=0x%x",status);close(lock);if(logfile)std::fclose(logfile);
     return WIFEXITED(status)?WEXITSTATUS(status):1;
 }

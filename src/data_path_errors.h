@@ -8,8 +8,8 @@ static inline int data_path_absent_error(int error)
     return error == ENOENT || error == EPERM;
 }
 
-// Only for existence probes of names verified to report EINVAL when missing.
+// Only for existence probes of names verified to report EINVAL or no errno when missing.
 static inline int data_path_lookup_absent_error(int error)
 {
-    return data_path_absent_error(error) || error == EINVAL;
+    return data_path_absent_error(error) || error == EINVAL || error == 0;
 }

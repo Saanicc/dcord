@@ -37,6 +37,10 @@ inline void absolute_jump(std::uint8_t* out,const void* to){
     auto address=reinterpret_cast<std::uintptr_t>(to);std::memcpy(out+2,&address,8);
     out[10]=0xff;out[11]=0xe0;
 }
+inline void preserving_jump(std::uint8_t* out,const void* to){
+    out[0]=0xff;out[1]=0x25;std::memset(out+2,0,4);
+    auto address=reinterpret_cast<std::uintptr_t>(to);std::memcpy(out+6,&address,8);
+}
 inline std::size_t native_patch_length(const std::uint8_t* code){
     if(!code)return 0;std::size_t length=0;
     while(length<12){
@@ -77,12 +81,12 @@ inline bool prepare_hook(Hook& h,void* target,void* replacement,ProtectionQuery 
     if(step)step("restore begin");
     if(!restore_hook_protection(h))return false;
     if(step)step("decode begin");
-    auto length=native_patch_length(h.before);if(length<12||length>16)return false;
+    auto length=native_patch_length(h.before);if(length<12||length>16||length+14>std::size_t(size))return false;
     if(step)step("decode done");
     void* trampoline=do_mmap(nullptr,std::size_t(size),PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     if(!trampoline||trampoline==reinterpret_cast<void*>(-1))return false;
     if(step)step("mmap done");
-    std::memcpy(trampoline,h.before,length);absolute_jump(static_cast<std::uint8_t*>(trampoline)+length,static_cast<std::uint8_t*>(target)+length);
+    std::memcpy(trampoline,h.before,length);preserving_jump(static_cast<std::uint8_t*>(trampoline)+length,static_cast<std::uint8_t*>(target)+length);
     if(step)step("trampoline protect begin");
     if(mprotect(trampoline,std::size_t(size),PROT_READ|PROT_EXEC)){do_munmap(trampoline,std::size_t(size));return false;}
     std::memcpy(h.after,h.before,16);absolute_jump(h.after,replacement);for(std::size_t i=12;i<length;i++)h.after[i]=0x90;

@@ -718,6 +718,33 @@ static void wave3_start_race(void)
     u.state = "none";
 }
 
+static void journal_startup_errors(void)
+{
+    char journal[400], backup[400];
+    snprintf(journal, sizeof journal, "%s/journal", work);
+    snprintf(backup, sizeof backup, "%s/previous/eboot.bin", work);
+    for (int fault = 0; fault < 4; fault++) {
+        folders("0.5.0", "0.6.0", 0);
+        char previous[400];snprintf(previous, sizeof previous, "%s/previous", work);
+        assert(!mkdir(previous, 0700));put_file(backup, "rollback boot");
+        if (fault == 1) put_file(journal, "torn journal\n");
+        if (fault == 2) assert(!mkdir(journal, 0700)); // fgets fails with EISDIR
+        if (fault == 3) assert(!symlink("journal", journal)); // open fails with ELOOP
+        pid_t child = fork();assert(child >= 0);
+        if (!child) {
+            char app[256], dir[256], bad[256];
+            snprintf(app, sizeof app, "%s", app_dir);
+            snprintf(dir, sizeof dir, "%s", work);
+            snprintf(bad, sizeof bad, "%s", bad_file);
+            update_init(app, dir, bad);
+            assert(fault ? has(backup, "rollback boot") : !exists(work));
+            _exit(0);
+        }
+        int result;assert(waitpid(child, &result, 0) == child && WIFEXITED(result) && !WEXITSTATUS(result));
+    }
+    remove_tree(work);
+}
+
 static void journals(void)
 {
     folders("0.4.0", "0.5.0", 0);
@@ -1233,6 +1260,7 @@ int main(void)
     wave4_recovery();
     wave3_bad_mirror();
     wave3_start_race();
+    journal_startup_errors();
     journals();
     copy_failures();
     restore_failure();

@@ -10,20 +10,32 @@ All notable changes to this project are documented here. The format follows
 
 - **In-game overlay**: call controls, who is talking, the Go Live status, chat with a
   keyboard, mentions and settings, on top of any game. Opens by holding Options, or with a
-  button combo you record in the overlay.
+  button combo you record in the overlay. Mentions expand for reading; a chat picker with
+  **Auto**, a chat position cue and R2 to jump to the latest message help you find your place.
 - **Voice while you play**: the **TV / Controller** audio option keeps the call going in
-  games, with the controller on USB or Bluetooth. Thanks to Booskazed for the idea (#11).
+  games, with the controller on USB or Bluetooth.
 - **Bluetooth headsets** through a USB Bluetooth adapter, with mic and volume control.
 - **USB headsets and DACs**, including mic-only devices and separate Input and Output.
 - **Go Live through the console's encoder**, with game sound and quality and bitrate settings.
 - Mic sensitivity, headphone volume and game-audio mixing settings.
+- A **Quitting Dcord** toast while the app closes, and a one-time reminder that closing
+  the app with the PS button leaves Dcord running for alerts.
 
 ### Changed
 
 - The app is now called Dcord; the repository moved to [github.com/abhi245y/dcord](https://github.com/abhi245y/dcord).
   After updating, the app asks once to delete it from the home screen so ShadowMount adds it
   back under the new name. Sign-in and settings are kept.
-- All app data lives in `/data/dcord`, and core, overlay and Go Live logs live in `/data/dcord/logs`, ready to share.
+- All app data lives in `/data/dcord`, and core, overlay and Go Live logs live in
+  `/data/dcord/logs`, ready to share. The overlay no longer writes a log copy to USB.
+  The one-time rollback snapshot in `/data/ps5-discord` also keeps private data, such as
+  sign-in tokens and Bluetooth bonds.
+- Go Live picks the encoder setup at runtime, and the overlay no longer assumes firmware
+  13.00, including FW 13.60 support (#21). Only 13.00 is tested here; other 13.xx
+  firmwares are expected to work. Reports from testers are welcome.
+- Game status uses the game's icon from Discord's own game list first, then prosperopatches
+  (or orbispatches for PS4), then Sony's store. Sony hosts are often blocked on jailbroken
+  consoles.
 - The overlay is on by default.
 - Calls start muted. The app's Mute, the controller's mute button and the PS menu's mic
   toggle stay in sync, and leaving a call unmutes the console.
@@ -33,7 +45,7 @@ All notable changes to this project are documented here. The format follows
 - Settings are regrouped and renamed: Account, Voice, Headsets, Go Live, Overlay,
   Notifications, Sounds and controls, Privacy and About. Rows show only their value; a help
   pane explains the highlighted setting, and choices open as dropdowns. In the overlay,
-  Triangle shows help.
+  Triangle shows help, and shorter one-line labels and values fit the panel.
 
 ### Fixed
 
@@ -42,11 +54,30 @@ All notable changes to this project are documented here. The format follows
 - In-app message banners show again on consoles whose clock has drifted from Discord's.
 - Go Live keeps running through the screen change when a game starts, and no longer stops
   on a brief encoder error or a watchdog timing bug. A second Go Live can start without a
-  restart. These fixes come from Booskazed's fork.
-- The start of a sentence is no longer cut off after a pause (#9). Thanks to Booskazed (#10).
+  restart. It pauses while the display is in a mode it cannot capture and resumes after.
+  Slow encoder calls no longer end the stream.
+- The headset mic on the DualSense jack is used when present (#8), and the start of a
+  sentence is no longer cut off after a pause (#9).
+- Calls recover when a member's encryption key never arrives, instead of leaving that
+  person silent until you rejoin (#42).
+- Game status is shared even with a linked PlayStation account (#53).
 - Call voices never play from the controller's speaker, which caused echo.
 - No more short dropouts in TV / Controller audio.
-- Bluetooth and USB headsets reconnect and play more reliably.
+- Bluetooth and USB headsets reconnect and play more reliably. The mic meter follows
+  the selected Input.
+- Overlay messages go to the chat shown on screen.
+- Switching PS5 users clears overlay typing and drafts, and actions from the old account
+  cannot run on the new one. Signing out forgets the correct account's saved sign-in.
+- Dcord starts even if its data folder could not be prepared. It tries to recover saved
+  sign-ins, settings and pairings from `/data/ps5-discord` without replacing current files.
+- The rename reminder also appears after the data folder moves. An unreadable update record
+  no longer deletes the previous version's backup.
+- Slow update downloads can continue past ten minutes while data is still arriving. Busy
+  DNS lookups no longer fail at once, and a stalled lookup no longer holds up reconnects.
+- Quit still works during a failed sign-out, and sign-out errors say what failed (#14).
+- Go Live cleans up when stopped during startup, avoids repeated encryption recovery loops
+  that could stall viewers, and survives brief gaps in detecting the active PS5 user.
+- The overlay avoids a possible home-screen crash on firmwares other than 13.00.
 - Logs no longer contain the login QR code or Discord's responses, and the overlay's logs
   no longer grow without limit.
 
@@ -54,6 +85,11 @@ All notable changes to this project are documented here. The format follows
 
 - Remote Play Go Live and USB controller audio. Go Live uses the console's encoder, and
   TV / Controller replaces USB controller audio.
+
+Thanks to [Booskazed](https://github.com/Booskazed) for the headset mic on the DualSense
+jack and voice start after a pause (#8, #9, #10), the in-game voice idea (#11), Go Live
+fixes, the missing-key diagnosis (#42) and linked-account game status (#53); and to
+[ousset123465-create](https://github.com/ousset123465-create) for FW 13.60 support (#21).
 
 ## [0.6.0-alpha.2] - 2026-10-31
 

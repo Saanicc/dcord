@@ -1688,28 +1688,30 @@ static void test_reinstall(void)
     assert(file && fputs(current, file) >= 0 && fclose(file) == 0);
     file = fopen(registered, "wb");
     assert(file && fputs("{\"localizedParameters\":{\"en-US\":{\"titleName\":\"ps5-discord\"}}}", file) >= 0 && fclose(file) == 0);
-    status_reinstall_init(registered, package);
+    status_reinstall_init(registered, package, 0);
     assert_reinstall(1);
     // Startup/reinitialization refreshes changed registration metadata.
     file = fopen(registered, "wb");
     assert(file && fputs(current, file) >= 0 && fclose(file) == 0);
-    status_reinstall_init(registered, package);
+    status_reinstall_init(registered, package, 0);
     assert_reinstall(0);
+    status_reinstall_init(registered, package, 1);
+    assert_reinstall(1); // old updater already replaced both registered title copies
     assert(unlink(registered) == 0);
-    status_reinstall_init(registered, package);
+    status_reinstall_init(registered, package, 0);
     assert_reinstall(0); // missing appmeta never nags
     file = fopen(registered, "wb");
     assert(file && fputs("invalid JSON", file) >= 0 && fclose(file) == 0);
-    status_reinstall_init(registered, package);
+    status_reinstall_init(registered, package, 0);
     assert_reinstall(0);
-    status_reinstall_init(directory, package); // unreadable as a regular JSON file
+    status_reinstall_init(directory, package, 0); // unreadable as a regular JSON file
     assert_reinstall(0);
     file = fopen(registered, "wb");
     assert(file && fputs(current, file) >= 0 && fclose(file) == 0);
     assert(unlink(package) == 0);
-    status_reinstall_init(registered, package);
+    status_reinstall_init(registered, package, 0);
     assert_reinstall(0); // unknown package title also cannot establish a mismatch
-    status_reinstall_init(NULL, NULL);
+    status_reinstall_init(NULL, NULL, 0);
     assert(unlink(registered) == 0 && rmdir(directory) == 0);
 }
 

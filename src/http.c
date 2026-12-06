@@ -13,10 +13,12 @@
 #define HTTP_MAX_REPLY (16 << 20)
 
 // Overall monotonic transaction deadlines so slow trickling peers cannot hold
-// worker threads indefinitely under per-I/O timeouts.
+// worker threads indefinitely under per-I/O timeouts. Large downloads renew an
+// idle deadline on progress, with a separate absolute cap.
 static int http_exchange_timeout_ms = 30000;
 static int http_download_small_timeout_ms = 60000;
-static int http_download_large_timeout_ms = 600000;
+static int http_download_idle_timeout_ms = 60000;
+static int http_download_large_timeout_ms = 2 * 60 * 60 * 1000;
 
 // Sends head (and body) over a fresh TLS connection to host and reads the
 // whole reply (HTTP/1.0: no chunking, ends at close).
@@ -138,7 +140,7 @@ int http_split_url(const char *url, char host[256], char path[3072])
 
 // One GET: the head is read into buf, then the body goes to sink. 3xx: Location in loc.
 static int get_once(const char *host, const char *path, unsigned long long limit, http_sink sink, void *user,
-                    char *loc, size_t loc_cap, int64_t deadline)
+                    char *loc, size_t loc_cap, int64_t deadline, int idle_ms)
 {
     if (tls_now_ms() >= deadline)
         return -1;
@@ -147,8 +149,11 @@ static int get_once(const char *host, const char *path, unsigned long long limit
                      host, USER_AGENT);
     if (n <= 0 || (size_t)n >= sizeof head)
         return -1;
+    int64_t read_deadline = deadline;
+    if (idle_ms && tls_now_ms() + idle_ms < read_deadline)
+        read_deadline = tls_now_ms() + idle_ms;
     tls_conn c;
-    if (tls_connect_deadline(&c, host, "443", deadline) != 0 || tls_write_all(&c, head, (size_t)n) != 0) {
+    if (tls_connect_deadline(&c, host, "443", read_deadline) != 0 || tls_write_all(&c, head, (size_t)n) != 0) {
         tls_close(&c);
         return -1;
     }
@@ -169,6 +174,11 @@ static int get_once(const char *host, const char *path, unsigned long long limit
         }
         if (r == 0)
             break;
+        if (idle_ms) {
+            read_deadline = tls_now_ms() + idle_ms;
+            if (read_deadline > deadline) read_deadline = deadline;
+            tls_set_deadline(&c, read_deadline);
+        }
         len += (size_t)r;
         buf[len] = 0;
         if (!end) {
@@ -221,7 +231,8 @@ int http_get_url(const char *url, int (*allowed)(const char *host), unsigned lon
             LOG("http: refused %s", host);
             return -1;
         }
-        int status = get_once(host, path, limit, sink, user, loc, sizeof loc, deadline);
+        int status = get_once(host, path, limit, sink, user, loc, sizeof loc, deadline,
+                              limit <= (2u << 20) ? 0 : http_download_idle_timeout_ms);
         if (status < 300 || status >= 400)
             return status;
     }

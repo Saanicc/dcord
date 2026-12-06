@@ -233,7 +233,7 @@ struct DAVEEncryptorHandle_s {
 static struct DAVECommitResultHandle_s { int failed; } commit_ok = {0}, commit_bad = {1};
 static struct DAVEWelcomeResultHandle_s { int unused; } welcome_ok = {0};
 static int fake_proposals_reply;
-static int fake_commit_fail;
+static int fake_commit_fail, fake_commit_ignored;
 
 uint16_t daveMaxSupportedProtocolVersion(void) { return 1; }
 void daveFree(void *ptr) { free(ptr); }
@@ -306,6 +306,7 @@ DAVEKeyRatchetHandle daveSessionGetKeyRatchet(DAVESessionHandle session, const c
 }
 void daveKeyRatchetDestroy(DAVEKeyRatchetHandle keyRatchet) { (void)keyRatchet; }
 bool daveCommitResultIsFailed(DAVECommitResultHandle commitResult) { return !commitResult || commitResult->failed; }
+bool daveCommitResultIsIgnored(DAVECommitResultHandle r) { return r && fake_commit_ignored; }
 void daveCommitResultDestroy(DAVECommitResultHandle commitResult) { (void)commitResult; }
 void daveWelcomeResultDestroy(DAVEWelcomeResultHandle welcomeResult) { (void)welcomeResult; }
 
@@ -779,6 +780,19 @@ static void test_r13_2_bounded_readds(void)
         }
         assert_readd_messages(3);
         assert(c->readds == 3 && !c->dave_ready);
+
+        // As voice.c: an ignored commit is acknowledged (op 23) and readies media, but does not
+        // replenish the re-add budget.
+        fake_commit_fail = 0;fake_commit_ignored = 1;
+        frame[2] = 29;
+        on_binary(c, frame, sizeof frame);
+        assert(c->readds == 3 && c->dave_ready);
+        assert(ws_sent_count == 4);
+        cJSON *ack = cJSON_Parse(ws_sent_text[3]);
+        assert(ack && num(ack, "op") == 23 && num(cJSON_GetObjectItem(ack, "d"), "transition_id") == 7);
+        cJSON_Delete(ack);
+        ws_sent_count = 3;c->dave_ready = 0;
+        fake_commit_ignored = 0;
 
         // Either successful commit or welcome restores the budget.
         frame[2] = (uint8_t)code;

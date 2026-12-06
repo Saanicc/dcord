@@ -23,6 +23,7 @@ static tls_dns_slot dns_slots[4] = {
     {.wake = PTHREAD_COND_INITIALIZER},
     {.wake = PTHREAD_COND_INITIALIZER},
 };
+static pthread_cond_t dns_available = PTHREAD_COND_INITIALIZER;
 static int dns_saturation_logged;
 static void tls_dns_lookup(tls_dns_job *job);
 
@@ -49,6 +50,7 @@ static void *dns_loop(void *ctx)
         if (job->abandoned) {
             slot->job = NULL;
             free(job);
+            pthread_cond_broadcast(&dns_available);
         }
         pthread_cond_broadcast(&slot->wake);
     }
@@ -80,18 +82,39 @@ static int resolve_timed(const char *host, const char *port, struct sockaddr_sto
     if (tls_now_ms() >= end) return MBEDTLS_ERR_SSL_TIMEOUT;
     pthread_mutex_lock(&dns_lock);
     tls_dns_slot *slot = NULL;
-    for (int pass = 0; pass < 2 && !slot; pass++)
-        for (int i = 0; i < 4; i++)
-            if (!dns_slots[i].job && dns_slots[i].started == (pass == 0)) {
-                slot = &dns_slots[i];
-                break;
-            }
-    if (!slot) {
-        int report = !dns_saturation_logged;
-        dns_saturation_logged = 1;
+    while (!slot) {
         pthread_mutex_unlock(&dns_lock);
-        if (report) LOG("tls: all 4 DNS resolver slots busy");
-        return MBEDTLS_ERR_NET_UNKNOWN_HOST;
+        int stopped = cancel && cancel(ctx);
+        int64_t remaining = end - tls_now_ms();
+        pthread_mutex_lock(&dns_lock);
+        if (stopped || remaining <= 0) {
+            pthread_mutex_unlock(&dns_lock);
+            return stopped ? MBEDTLS_ERR_NET_CONNECT_FAILED : MBEDTLS_ERR_SSL_TIMEOUT;
+        }
+        for (int pass = 0; pass < 2 && !slot; pass++)
+            for (int i = 0; i < 4; i++)
+                if (!dns_slots[i].job && dns_slots[i].started == (pass == 0)) {
+                    slot = &dns_slots[i];
+                    break;
+                }
+        if (slot) break;
+        if (!dns_saturation_logged) {
+            dns_saturation_logged = 1;
+            pthread_mutex_unlock(&dns_lock); // never log while holding the global DNS lock
+            LOG("tls: all 4 DNS resolver slots busy");
+            pthread_mutex_lock(&dns_lock);
+            continue; // a slot may have freed meanwhile: look again
+        }
+        if (remaining > 100) remaining = 100;
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += remaining / 1000;
+        until.tv_nsec += (long)(remaining % 1000) * 1000000L;
+        if (until.tv_nsec >= 1000000000L) {
+            until.tv_sec++;
+            until.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&dns_available, &dns_lock, &until);
     }
     tls_dns_job *job = calloc(1, sizeof *job);
     if (!job || (!slot->started && dns_start(slot) != 0)) {
@@ -112,6 +135,7 @@ static int resolve_timed(const char *host, const char *port, struct sockaddr_sto
             if (job->done) {
                 slot->job = NULL;
                 free(job);
+                pthread_cond_broadcast(&dns_available);
             } else {
                 job->abandoned = 1;
             }
@@ -124,6 +148,7 @@ static int resolve_timed(const char *host, const char *port, struct sockaddr_sto
             memcpy(lens, job->lens, sizeof job->lens);
             slot->job = NULL;
             free(job);
+            pthread_cond_broadcast(&dns_available);
             pthread_mutex_unlock(&dns_lock);
             return n ? n : MBEDTLS_ERR_NET_UNKNOWN_HOST;
         }

@@ -56,6 +56,7 @@ int sceKernelSetProcessName(const char *name);
 // The session is kept encrypted to this console (browser_storage.c session_save).
 // One per console user (token-<user>): each signs in to their own Discord account, and the
 // core runs the account of the user on screen.
+static char signout_name[32]; // pinned by core_sign_out, consumed by core_quit
 static char token_name[32] = "token"; // the main thread's; others read it through token_path
 static pthread_mutex_t name_lock = PTHREAD_MUTEX_INITIALIZER; // core_quit runs on a request thread
 static _Atomic int32_t session_user = -1;
@@ -69,11 +70,11 @@ static void token_path(char *out, size_t cap)
 
 // Signing out (or a rejected token) also removes the rollback copy in the old folder, so no
 // second copy of the sign-in stays behind (data_paths.c copies it there for older versions).
-static void forget_token_files(void)
+static void forget_token_files(const char *saved_name)
 {
     char path[64], name[32];
     pthread_mutex_lock(&name_lock);
-    snprintf(name, sizeof name, "%s", token_name);
+    snprintf(name, sizeof name, "%s", saved_name ? saved_name : token_name);
     pthread_mutex_unlock(&name_lock);
     data_token_forget_legacy(DATA_DIR, "/data/ps5-discord", name);
     snprintf(path, sizeof path, "%s/%s", DATA_DIR, name);
@@ -129,9 +130,12 @@ static int login(char *token, size_t cap)
 // alive but unknown here.
 int core_sign_out(void)
 {
-    stream_golive(0, NULL); // restore capture before logout can tear down the session
     char token[256];
+    pthread_mutex_lock(&name_lock);
+    snprintf(signout_name, sizeof signout_name, "%s", token_name);
     chat_token(token, sizeof token);
+    pthread_mutex_unlock(&name_lock);
+    stream_golive(0, NULL); // restore capture before logout can tear down the session
     if (!token[0]) // already signed out: only the local files need forgetting
         return 0;
     http_response r = http_post_json("/auth/logout", "{\"provider\":null,\"voip_provider\":null}", token);
@@ -189,7 +193,7 @@ void core_quit(int forget_token)
     ga_tv_unmute(1);
     overlay_shutdown();
     if (forget_token)
-        forget_token_files();
+        forget_token_files(signout_name);
     log_flush(500);
     _exit(0);
 }
@@ -216,10 +220,15 @@ static void use_user(int32_t user)
 
 static void check_user(int32_t user)
 {
+    static unsigned unknown_ticks;
+    if (user >= 0)
+        unknown_ticks = 0;
+    else if (unknown_ticks < 3 && ++unknown_ticks < 3)
+        return;
     if ((user >= 0 && user == session_user) || gateway_switching())
         return;
     // Stop capture immediately, before waiting for the old account's gateway to end.
-    // Unknown foreground can mean console sign-out; stop Go Live but keep the account
+    // Three unknown ticks can mean console sign-out; stop Go Live but keep the account
     // until a real foreground user is known.
     bc_stop_user_changed();
     stream_golive(0, NULL);
@@ -413,15 +422,15 @@ int main(void)
 #ifdef __PROSPERO__
     int migrated = data_prepare("/data/ps5-discord", DATA_DIR);
     if (migrated & DATA_FAILED) {
-        LOG("data: cannot prepare %s; leaving existing data untouched", DATA_DIR);
-        close(control);
-        return 1;
+        LOG("data: cannot prepare %s; continuing with rollback disabled", DATA_DIR);
+        data_recover("/data/ps5-discord", DATA_DIR);
+        migrated |= DATA_COPY_FAILED;
     }
     // Keep sandbox log copying disabled. The confirmed rename-related launcher
     // freeze comes from stale registered metadata; the check below requests reinstall.
     if (log_init(DATA_DIR "/logs", NULL) != 0)
         LOG("logs: file sink or app log copying unavailable");
-    status_reinstall_init("/user/appmeta/PPSA99072/param.json", APP_DIR "/sce_sys/param.json");
+    status_reinstall_init("/user/appmeta/PPSA99072/param.json", APP_DIR "/sce_sys/param.json", migrated & DATA_MIGRATED);
     if (migrated & DATA_MIGRATED)
         LOG("data: moved /data/ps5-discord to %s", DATA_DIR);
     if ((migrated & DATA_BOTH_EXIST) && !(migrated & DATA_COPY_FAILED))
@@ -473,7 +482,9 @@ int main(void)
         gateway_switch(0);
         int code = GATEWAY_SWITCH;
         if (read_token(token, sizeof token) == 0 || login(token, sizeof token) == 0) {
+            pthread_mutex_lock(&name_lock);
             chat_set_token(token);
+            pthread_mutex_unlock(&name_lock);
             code = gateway_run(token);
         }
         if (code == GATEWAY_SWITCH) { // the user on screen changed: their account next
@@ -512,6 +523,6 @@ int main(void)
         app_alert("Dcord", "Signed out. Open the app to sign in again.", NULL, 1);
         voice_account_reset();
         overlay_account_reset();
-        forget_token_files();
+        forget_token_files(NULL);
     }
 }

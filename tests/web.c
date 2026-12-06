@@ -709,7 +709,15 @@ static void quit_drain_and_signout(const char *key)
         atomic_store(&quitting, 0);
     }
 
-    // 2. Signout claims teardown before core_sign_out; concurrent quit cannot steal teardown.
+    // Same gate used when control_loop loses its listening port during sign-out.
+    assert(web_begin_signout());
+    assert(!web_begin_quit());
+    assert(web_finish_signout(0) && atomic_load(&quitting) == QUIT_ACTIVE);
+    atomic_store(&quitting, QUIT_NONE);
+    assert(web_begin_signout());
+    assert(!web_finish_signout(0) && atomic_load(&quitting) == QUIT_NONE);
+
+    // 2. Signout retains teardown ownership; a concurrent quit survives logout failure.
     for (int succeed = 0; succeed <= 1; succeed++) {
         int sv_so[2], sv_q[2];
         assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_so) == 0);
@@ -757,9 +765,10 @@ static void quit_drain_and_signout(const char *key)
         assert(sn > 0);
         sresp[sn] = 0;
         if (!succeed) {
-            close(sv_so[0]);
-            assert(strstr(sresp, "502 Bad Gateway") && atomic_load(&quit_calls) == 0);
-            assert(atomic_load(&quitting) == QUIT_NONE);
+            assert(strstr(sresp, "503 Service Unavailable") && atomic_load(&quit_calls) == 1);
+            assert(atomic_load(&quitting) == QUIT_ACTIVE && atomic_load(&last_forget_token) == 0);
+            atomic_store(&quit_calls, 0);
+            atomic_store(&quitting, 0);
         } else {
             assert(strstr(sresp, "200 OK") && atomic_load(&quit_calls) == 1 && atomic_load(&last_forget_token) == 1);
             atomic_store(&quit_calls, 0);
@@ -880,12 +889,12 @@ int main(void)
         snprintf(fifo, sizeof fifo, "%s/param.json", fdir);
         assert(mkfifo(fifo, 0600) == 0);
         alarm(2);
-        status_reinstall_init(fifo, fifo);
+        status_reinstall_init(fifo, fifo, 0);
         char *sj = status_json(0, NULL);
         alarm(0);
         assert(sj && strstr(sj, "\"reinstall_needed\":false"));
         free(sj);
-        status_reinstall_init(NULL, NULL);
+        status_reinstall_init(NULL, NULL, 0);
         assert(unlink(fifo) == 0 && rmdir(fdir) == 0);
     }
     concurrent_quit();

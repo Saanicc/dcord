@@ -51,6 +51,7 @@ static ssize_t log_test_write(int fd, const void *data, size_t size)
 
 extern int data_test_leave_errno;
 extern int data_test_missing_eperm;
+extern int data_test_missing_root_error;
 extern int data_test_missing_guard_einval;
 extern int data_test_missing_tv_einval;
 extern unsigned data_test_missing_guard_hits;
@@ -129,6 +130,49 @@ static mode_t permissions(const char *dir, const char *name)
     struct stat st;
     assert(stat(path, &st) == 0);
     return st.st_mode & 0777;
+}
+
+static void recovery(const char *root)
+{
+    char old[400], current[400];
+    snprintf(old, sizeof old, "%s/recover-old", root);
+    snprintf(current, sizeof current, "%s/recover-new", root);
+    assert(!mkdir(old, 0700));
+    put(old, "token", "legacy session");put(old, "token-1234", "user session");
+    put(old, "prefs", "old prefs");put(old, "prefs-1234", "old user prefs");
+    put(old, "unrelated", "do not copy");
+    put(old, "remoteplay-1234.bin", "pairing");
+    char bonds[600];
+    snprintf(bonds, sizeof bonds, "%s/bt", old);
+    assert(!mkdir(bonds, 0700));
+    put(bonds, "bonds", "headset keys");
+    data_test_fail_lstat = old;data_test_fail_errno = EIO;
+    int flags = data_prepare(old, current);
+    data_test_fail_lstat = NULL;
+    assert((flags & DATA_FAILED) && !data_rollback_ready(flags));
+    data_recover(old, current);
+    same_text(current, "token", "legacy session");same_text(current, "token-1234", "user session");
+    same_text(current, "prefs", "old prefs");same_text(current, "prefs-1234", "old user prefs");
+    assert(!present(current, "unrelated"));
+    same_text(current, "remoteplay-1234.bin", "pairing"); // Remote Play pairing and BT bonds too
+    char new_bonds[600];
+    snprintf(new_bonds, sizeof new_bonds, "%s/bt", current);
+    same_text(new_bonds, "bonds", "headset keys");
+    put(current, "token", "new session");put(current, "prefs", "new prefs");
+    data_recover(old, current);
+    same_text(current, "token", "new session");same_text(current, "prefs", "new prefs");
+    same_text(old, "token", "legacy session");
+    // Once a user claimed the shared sign-in, recovery must not bring it back for another user.
+    char claimed[600];
+    snprintf(claimed, sizeof claimed, "%s/token", current);
+    assert(!unlink(claimed));put(current, ".legacy-token-owner", "token-1234");
+    data_recover(old, current);
+    assert(!present(current, "token"));
+    remove_all(current);put(root, "recover-new", "blocked path");
+    assert(data_prepare(old, current) & DATA_FAILED);
+    data_recover(old, current);
+    same_text(root, "recover-new", "blocked path");
+    assert(!unlink(current));remove_all(old);
 }
 
 static void migration(const char *root)
@@ -909,7 +953,11 @@ int main(void)
     data_test_unsupported_at_calls = 0;
     token_owner_and_copy_limits(directory);
     tv_marker(directory);
+    recovery(directory);
     migration(directory);
+    data_test_missing_root_error = 1;migration(directory);
+    data_test_missing_root_error = 2;migration(directory);
+    data_test_missing_root_error = 0;
     unknown_errors(directory);
     data_test_leave_errno = 1;
     unknown_errors(directory);

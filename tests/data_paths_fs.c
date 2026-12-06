@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 int data_test_missing_eperm;
+int data_test_missing_root_error;
 int data_test_missing_guard_einval;
 int data_test_missing_tv_einval;
 unsigned data_test_missing_guard_hits;
@@ -82,6 +83,11 @@ int __wrap_lstat(const char *path, struct stat *st)
     int result = __real_lstat(path, st);
     const char *name = strrchr(path, '/');
     name = name ? name + 1 : path;
+    if (result < 0 && errno == ENOENT && data_test_missing_root_error &&
+        (!strcmp(name, "old") || !strcmp(name, "new"))) {
+        errno = data_test_missing_root_error == 1 ? EINVAL : 0;
+        return -1;
+    }
     if (result < 0 && errno == ENOENT && data_test_missing_guard_einval &&
         (!strcmp(name, "vpad-probe.lock") || !strcmp(name, "ds5-usb.lock"))) {
         errno = EINVAL;
