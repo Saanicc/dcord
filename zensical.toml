@@ -1,0 +1,79 @@
+[project]
+site_name = "Dcord guide"
+site_url = "https://abhi245y.github.io/dcord/"
+site_description = "How to install and use Dcord, the native Discord client for the PS5."
+repo_url = "https://github.com/abhi245y/dcord"
+repo_name = "abhi245y/dcord"
+edit_uri = "edit/develop/guide/"
+docs_dir = "guide"
+site_dir = "site"
+copyright = "Dcord is free software under the AGPL-3.0. Not affiliated with Discord or Sony."
+
+nav = [
+  { "Home" = "index.md" },
+  { "Getting started" = [
+    "start/install.md",
+    "start/sign-in.md",
+    "start/updating.md",
+    "start/from-0.6.md",
+  ] },
+  { "Guides" = [
+    "guides/chat.md",
+    "guides/calls.md",
+    "guides/audio.md",
+    "guides/headsets.md",
+    "guides/overlay.md",
+    "guides/go-live.md",
+    "guides/notifications.md",
+    "guides/users-and-accounts.md",
+    "guides/running-and-quitting.md",
+  ] },
+  { "Settings" = "settings/index.md" },
+  { "Help" = [
+    "help/troubleshooting.md",
+    "help/faq.md",
+    "help/logs-and-bugs.md",
+  ] },
+  { "Releases" = "https://github.com/abhi245y/dcord/releases" },
+]
+
+[project.theme]
+language = "en"
+logo = "assets/icon.png"
+favicon = "assets/icon.png"
+features = [
+  "navigation.instant",
+  "navigation.tabs",
+  "navigation.sections",
+  "navigation.indexes",
+  "navigation.top",
+  "navigation.path",
+  "toc.follow",
+  "search.highlight",
+  "content.action.edit",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+primary = "deep orange"
+accent = "deep orange"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+primary = "deep orange"
+accent = "deep orange"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to dark mode"
+
+[project.markdown_extensions.admonition]
+[project.markdown_extensions.attr_list]
+[project.markdown_extensions.md_in_html]
+[project.markdown_extensions.tables]
+[project.markdown_extensions.toc]
+permalink = true
+[project.markdown_extensions."pymdownx.details"]
+[project.markdown_extensions."pymdownx.superfences"]
