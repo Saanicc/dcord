@@ -1,148 +1,115 @@
 # dcord-capture.elf
 
-The helper payload for Go Live's only active capture backend: the console hardware encoder.
-It borrows the H.264 encoder (Avcap2) through calls inside SceRemotePlay and sends video
-over a loopback socket to the core (`../src/capture_bc.c`; protocol in
-`../src/capture_proto.h`). It starts no
-Remote Play client session, takes no controller and changes no display setting. The game's sound
-is captured by the core itself (`../src/bt/game_audio.cpp`).
+Go Live's hardware H.264 capture helper calls libSceAvcap2 directly from its own
+process. It sends video over a loopback socket to the core
+(`../src/capture_bc.c`, protocol `../src/capture_proto.h`). It starts no Remote
+Play client session, takes no controller and changes no display setting. The
+core captures game sound separately (`../src/bt/game_audio.cpp`).
 
-It is a separate process to isolate capture failures from the core and keep the GPL-3.0-only
-code below out of the AGPL core binary. Socket closure requests cleanup, including during setup.
-The supervisor owns tracing and the restoration journal. The worker requests whole injector
-operations through a private inherited socketpair and a bounded shared transfer arena. A worker
-crash or watchdog kill leaves the tracer and recovery state alive; failed restoration retains
-ownership and retries instead of resuming the target with unverified state.
+## License and credits
 
-## License
+GPL-3.0-only ([LICENSE](LICENSE)). The sequence, record layouts and
+ResourceArbitrator NIDs come from
+[ProsperoSunshine](https://github.com/Darkatek7/ProsperoSunshine), GPL-3.0-only,
+commit `c324e5d`, via the locally hardware-tested direct-open probe. The probe's
+record builder matched upstream byte for byte across 176 cases.
 
-GPL-3.0-only ([LICENSE](LICENSE)). `src/inject.[ch]` derive from
-[MiladRTX/Glint](https://github.com/MiladRTX/Glint), commit
-`e555d237f40901814949dd6132891ea870b5460a`, with local transport safety changes.
-The predecessor encoder experiment, ps5-encoder-poc, supplied the initial
-hardware-tested sequence under the same license. That is historical provenance,
-not a separate build dependency. Its probe sources and research notes are not
-part of this checkout. The current protocol shared with the core is
-`../src/capture_proto.h` (MIT).
+Booskazed's fork contributed the retained no-picture recovery and watchdog
+heartbeat timing fixes. Glint's mode guard remains: exactly output mode `0x40`
+pauses capture. The old Glint injector and Booskazed ABI/stream-buffer code are
+removed. The shared core protocol remains MIT licensed.
 
-Logs live in `/data/dcord/logs/capture.log`, with the previous session in
-`capture.prev.log`. Share only `/data/dcord/logs/`; connection tokens and locks
-remain private under `/data/dcord/`.
+## Lifecycle
 
-## Shape
+The worker loads libSceIpmi, libSceAvcap2 and libSceResourceArbitrator once. It
+resolves arbitrator NIDs and checks their offsets against the verified 13.00
+and 10.20 tables; conflicting resolutions fail. Firmware comes from
+`kernel_get_fw_version()`, falling back to a size-checked `kern.sdk_version`.
 
-* `main`: a single-instance lock (`/data/dcord/capture.lock`), then a fork. The parent is a
-  supervisor with an idle watchdog: 15 s without progress asks the worker to clean up, 25 s
-  kills only the worker. Supervisor and worker each use a 2 MiB thread stack. The supervisor
-  reaps the worker before recovery, restores the pinned LWP registers, XSAVE x87/SSE/AVX state, return slot, trap bytes,
-  scratch writes and page protection with readback checks, clears owned queued stops, then detaches. It keeps the lock and
-  retries if any restoration fails. Observed target death is terminal. There is no total duration.
-* The worker (2 MiB thread stack) reads `/data/dcord/capture.conn` (port and token the core
-  wrote, mode 0600), connects to the core on 127.0.0.1, presents the token, waits for
-  `CAP_START`, then runs the capture sequence: Initialize, wait for a stable output mode, own
-  ResourceArbitrator callback, EnableScanInEncode, OpenVideo, bitrate (before Start, never
-  changed), Start, real SPS/PPS, keyframe, read. Each injector operation executes entirely in
-  the supervisor; the worker never becomes the target's tracer.
-* Socket closed either way (or `CAP_STOP`): Stop, Close, free, arbitrator STOP, ClearCallback, Terminate, scratch
-  restored, detach, exit. Setup polls STOP/EOF between calls and header retries and has a shared
-  absolute startup deadline. A successful OpenVideo with an unreadable handle reports uncertain
-  ownership and failed cleanup instead of claiming success. Cleanup errors are reported to the
-  core even after Stop, so the app can warn that a console restart may be needed. Original
-  scratch bytes are saved on the first write to each range; unrelated bytes are never replayed
-  from an old whole-page snapshot. Temporary tracing credentials are journaled and verified too.
-* Encoder release: cleanup requests ResourceArbitrator ChangeState STOP on every firmware.
-  The return value is logged only. A failed write or nonzero STOP result does not itself
-  mark cleanup failed. Return values still need validation on 13.00; other cleanup failures
-  retain their existing failure reporting.
-* Recovery: ReadVideo error 0x81950002 means no picture is available yet. Wait 1 ms and
-  re-read it instead of immediately ending the stream. If it persists until the picture
-  deadline, bounded recovery can take over after a session has delivered frames.
-  Error 0x81950009 can also trigger recovery. Poll the output mode for three equal,
-  nonzero readings, 100 ms apart, with a 5 s budget. Clean up, open a fresh session,
-  read SPS/PPS again and request an IDR. Each recovered session that delivers frames
-  can recover again, up to four reopens per minute. Unknown errors, bad frame sizes,
-  quarantined transport or failed cleanup do not take this path.
-* Watchdog timing: read the heartbeat before reading the current clock. This prevents a
-  fresh heartbeat from appearing to be a wrapped timeout. The watchdog, no-picture retry
-  and encoder STOP release fixes came from Booskazed's fork.
-* Mode guard: output mode 0x40 (the one Glint treats as 120 Hz) is refused at startup and polled
-  once a second while streaming. Up to two API query misses are tolerated; transport failures
-  remain fatal. Other mode changes are logged while reads continue, preserving
-  the validated recovery path when a transition precedes ReadVideo failure.
-* The encoder's SPS VUI may advertise twice the capture rate. `src/h264_timing.c` normalizes
-  existing progressive timing to 30 or 60 fps, including SPS repeated in access units. Other
-  NAL bytes stay unchanged. Malformed SPS, missing timing and HRD are refused explicitly.
-  Tests include SPS/PPS fixtures for both validated profiles. Saved HDR-TV recordings decode to identical images before/after normalization: 242 frames
-  at 720p30 and 482 at 1080p60, checked with FFmpeg/OpenH264. Decoded output uses 30/60 fps;
-  Fedora's parser-only `ffprobe r_frame_rate` reports twice that even for FFmpeg's reference
-  `h264_metadata=tick_rate=60:fixed_frame_rate_flag=1` output. Live RTP/Discord negotiation
-  and A/V sync still require console acceptance.
-* The core uses bounded nonblocking loader uploads and one command writer. Eight concurrent
-  HELLO candidates have independent deadlines; rejections never exhaust a global session budget.
-  Complete PROFILE, HEADERS and IDR are required before going live. Independent first-picture,
-  progress and recovery deadlines in `../src/capture_proto.h` bound an authenticated silent peer.
+Each session initializes Avcap2 and waits for a usable display mode without
+holding resource 180. Then it waits up to 800 ms for the resource to leave the
+active list, registers its callback, requests RUNNING and waits up to six seconds
+for a grant. It opens the requested
+720p/1080p H.264 record, starts, reads real SPS/PPS, requests an IDR and reads
+frames into local memory. The first layout retries busy opens every 40 ms for
+up to four seconds at either resolution, within the absolute startup deadline,
+refreshing the display mode between calls. A blocked mode
+during a busy retry releases the session before waiting to resume.
+
+Cleanup runs Stop, Close, Terminate, arbitrator STOP and unregister, according
+to the stages reached. STOP is attempted even if RUNNING failed. A negative
+result (any nonzero one from unregister) reports `Capture cleanup failed.` to the core. Cleanup continues
+through later stages after an error. HDMI mode before/after remains diagnostic.
+
+Mode zero and exactly `0x40` pause indefinitely in CAP_RECOVERING, with heartbeats
+and cancellation. Three equal usable samples resume capture. Other mode changes
+keep picture reads running; up to two mode-query misses are tolerated. Persistent
+empty reads (`0x81950002`), `0x81950009`, and resource revocation can reopen a
+session that delivered frames, within the existing four-reopens-per-minute
+budget. Every reopen acquires a fresh resource and sends fresh headers. Unknown
+read errors, invalid frames and cleanup failures end capture.
+
+The encoder's progressive SPS timing is normalized to the requested 30/60 fps,
+including repeated SPS in frames. Frame delivery still waits for the first IDR.
+The socket protocol, picture guard, frame-gap statistics and keyframe commands
+are unchanged.
+
+## Record layouts
+
+The built-in shifts are -32 below 10.00, -24 on 10.x, +8 on 13.40–13.99, and zero
+otherwise. Negative shifts omit inner headers and use QP fields in place of rate
+fields. `/data/dcord/capture-layout` stores a firmware-specific successful shift;
+only regular files of exactly the expected size with a valid shift are accepted.
+
+OpenVideo errors `0x81950001`, `0x80c70010`, or Start error `0x80c78000` can begin
+layout discovery. Persistent `0x81950008` also permits discovery on unverified
+firmwares. On measured 13.00 and 10.20 (including patch versions), that code
+reports a busy encoder after the retry budget; it does not try other layouts. The cached shift precedes the firmware
+table, followed by remaining candidates in a fixed order. At most 12 layout
+candidates are opened per Go Live; the first candidate's normal busy repeats
+count against its retry budget separately. Discovery stays within the startup
+deadline. Following upstream `firmware_probe.cpp`, each candidate gets a fresh
+session: failed attempts are closed/terminated and release their RA request and
+registration before another candidate begins. Only OpenVideo, Start and valid
+SPS/PPS together let a candidate stream. The shift is saved only after its first
+IDR arrives at a real size (3000 bytes or more), so a record the service accepted
+but that gives no picture is never remembered; a discovered shift then asks the
+user to share the log. `0xffffffff` stops discovery immediately: only a
+console restart frees that stuck capture path.
+
+## Process and logs
+
+The helper keeps the single-instance lock and runs capture on a worker thread in
+the loader's original process. It does not fork: the SDK's kernel helpers must
+stay in that process. A watchdog thread watches the heartbeat and requests
+graceful cleanup after 15 seconds idle. After 25 seconds idle, or ten seconds
+after a cleanup request, it logs the call in progress and exits the entire
+process. SIGTERM and SIGINT also request cleanup with the same grace bound.
+There is no total-duration limit. Main joins both threads before releasing the
+lock. Logging uses a mutex and a fresh file per write, with a cross-process file
+lock for rotation. Watchdog logs are best effort: held logger locks cannot delay
+its exit deadline. Socket sends cancel when cleanup is requested. Both threads
+use 2 MiB stacks. Forced exit cannot prove encoder
+cleanup completed; no tracing, borrowed process state or restoration loop exists.
+
+Logs rotate at `/data/dcord/logs/capture.log` and `capture.prev.log`. Share only
+`/data/dcord/logs/`; connection tokens and locks remain private under
+`/data/dcord/`.
 
 ## Build and test
 
-From `capture/`, with the SDK already installed:
+From `capture/`, with the SDK installed:
 
     PS5_PAYLOAD_SDK=../.deps/ps5-payload-sdk make all
     make test CC=clang
+    make test CC=gcc
 
-Root `make all` builds this helper, root `make test` runs its sanitizer suites, and app packaging
-rebuilds it and requires both ELF and license. Root `make clean` removes its build output too.
-`make deploy` still sends only the core; update the packaged app assets to update the helper.
-These commands do not deploy to a console. Release acceptance includes a 1080p60 session,
-a 30-minute mode-polling soak, a display-mode change,
-Stop followed by restart, and confirmation that elfldr discards a reset/truncated upload.
+Host tests fill the same Avcap2/RA API struct with fakes; no console is needed.
+They cover profiles, protocol, mode pauses, recovery, resource ownership,
+teardown, firmware records, layout discovery/cache, log rotation and the real
+thread watchdog. H.264 tests keep the validated header fixtures.
 
-## Recovery boundary and host evidence
-
-`make test` includes the real injector and broker against a fake FreeBSD kernel. Cases cover
-partial/failed installs, successful-but-ineffective restoration, stop/trap races, target exit,
-credential rollback failures, two-LWP stop switching, asynchronous-signal requeue, AVX state,
-strict held-state retry, malformed requests and real forked workers
-exiting before/during/after RPCs. No test performs real ptrace or accesses a console.
-
-Worker-crash recovery restores borrowed CPU/memory state. It cannot roll back an interrupted
-encoder/library function or prove Stop/Close/Terminate ran after a forced kill; logs explicitly
-state that service cleanup is unconfirmed and a console restart may be needed. The supervisor
-itself must remain alive: killing it, kernel failure or machine loss is outside this recovery
-contract. Do not use a blanket payload killer on a supervisor retaining an attached target.
-
-Scratch is still a borrowed writable range from the validated capture design. Limiting cleanup
-to written bytes avoids clobbering unrelated live data, but exclusive use of those exact ranges
-remains a hardware assumption. Moving scratch to a private remote allocation is separate work
-requiring console validation. Native FreeBSD register/signal behavior and the full capture flow
-also need a controlled console smoke test before release.
-
-Register operations use the actual LWP ID returned by PT_LWPINFO, never the process's changing
-reporting-thread alias. Register restoration additionally requires that LWP itself to report a
-stop: another thread stopping the process does not prove an injected syscall has returned.
-Owned stops target the borrowed LWP. A different reporting thread's original signal is forwarded
-in-kernel while the supervisor waits boundedly for the borrowed LWP's own boundary.
-Even that LWP can report a stop from inside an interruptible kernel sleep. A stop whose RIP
-immediately follows SYSCALL or INT 0x80 is resumed and interrupted again, with the targeted stop
-posted after resume. Registers are borrowed/restored only after leaving that ambiguous boundary;
-a deadline or failed instruction read retains the tracer while owned state remains. This also
-applies during attach; a failed capability check releases a clean target without reading code.
-The acquisition deadline is checked on every iteration, including already-ready stops.
-
-A verified aborted call permits explicit cleanup RPCs while ordinary capture calls remain
-quarantined. Plain asynchronous signals on the borrowed LWP are requeued after cleanup; queued,
-timer, AIO and other kernel notification payloads keep the original kernel stop and are delivered
-by detach with the same signal, preserving siginfo. This latter path cannot make more remote calls before
-detach, so encoder cleanup is unconfirmed. Missing signal information retains the tracer until
-a retry can classify that same stop, with retry logs limited to one per 30 seconds.
-XSAVE must be available with a bounded x87/SSE/AVX
-layout; unsupported layouts fail before call mutation. These checks need console confirmation.
-If a payload-bearing signal coincides with an ambiguous syscall boundary while owned state
-remains, recovery holds rather than consuming its kernel siginfo or restoring registers before
-syscall return. That stop cannot advance during retries, so this liveness limit may require a
-console restart; the host test verifies persistent ownership rather than claiming recovery.
-On the console the opcode read at a stopped system thread fails (execute-only code, seen
-2026-11-09). With nothing of ours installed the stop is then borrowed unchecked, as in the predecessor design;
-a stop on our own trap needs no read. A call that hangs inside the target still needs the read
-to restore, so it holds the tracer: that case may require a console restart.
-Once the journal and scratch are clean, detach requires only a collected stop
-and the original signal metadata, without a syscall-boundary check or process resume.
+Root builds and app packaging include the helper ELF and license. Root deploy
+still sends only the core; updating the helper requires the packaged app assets.
+Console acceptance remains a separate step, including 1080p60, mode changes,
+Stop/restart, and a long mode-polling session with game audio.
