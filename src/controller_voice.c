@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Core manages call lifetime and saved preference; supervised worker owns USB.
 #include "controller_voice.h"
+#include "app_path.h"
 #include "prefs.h"
 #include "voice.h"
 #include "voice_audio.h"
@@ -87,7 +88,6 @@ int cv_shutdown(unsigned timeout_ms)
 #include <time.h>
 #include <unistd.h>
 
-#define WORKER "/data/homebrew/PPSA99072/assets/controller-audio.elf"
 #define WORKER_LOCK "/data/dcord/vpad-probe.lock"
 #define WORKER_MAX_BYTES (16u * 1024u * 1024u)
 
@@ -123,7 +123,7 @@ static int launch_worker(void)
 {
     if (atomic_load(&shutdown_requested))
         return LAUNCH_UNSENT;
-    int worker_fd = open(WORKER, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    int worker_fd = open(app_asset("controller-audio.elf"), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (worker_fd < 0) {
         LOG("controller audio: worker asset unavailable (%d)", errno);
         return LAUNCH_UNSENT;

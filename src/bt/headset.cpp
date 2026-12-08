@@ -3,6 +3,7 @@
 // (third_party/bluev). A session: connect (or adopt a headset that dialled in), A2DP with
 // the game's sound plus the call, and on AirPods their own mic stream during calls.
 #include "headset.h"
+#include "app_path.h"
 
 #include <algorithm>
 #include <atomic>
@@ -372,6 +373,23 @@ bool connectHeadset(Stack& bt, const BdAddr& addr, int attempts, Pending pending
     }
     return false;
 }
+
+// Resolve each console firmware read, including after reinstall or a late app mount.
+#ifdef __PROSPERO__
+class AppFirmwareStore final : public bluev::IFirmwareStore
+{
+  public:
+    explicit AppFirmwareStore(std::string) {}
+    bool read(const std::string& name, std::vector<std::uint8_t>& out) override
+    {
+        bluev::FileFirmwareStore files(app_file("firmware"));
+        return files.read(name, out);
+    }
+    std::string location() const override { return app_file("firmware"); }
+};
+#else
+using AppFirmwareStore = bluev::FileFirmwareStore;
+#endif
 
 class Radio
 {
@@ -1002,7 +1020,7 @@ class Radio
     SystemClock m_clock;
     Ps5UsbDirectory m_usb;
     FileBondStore m_bonds;
-    FileFirmwareStore m_firmware;
+    AppFirmwareStore m_firmware;
     UsbHciTransport m_transport;
     BtStack m_bt;
     A2dpSession m_a2dp;

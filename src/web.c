@@ -19,6 +19,7 @@
 
 #include <cJSON.h>
 
+#include "app_path.h"
 #include "chat.h"
 #include "core_key.h"
 #include "gateway.h"
@@ -1245,7 +1246,15 @@ static void handle(int c, int local)
         reply(c, "202 Accepted", "application/json", "{\"ok\":true}", 11);
     } else if (post && strcmp(path, "/api/update/start") == 0) {
         char why[96], out[160];
-        if (update_start(why, sizeof why) == 0) {
+        int refused = 0;
+#ifdef __PROSPERO__
+        // The updater swaps files only in /data/homebrew (main.c update_init).
+        if (app_path_resolved() && strcmp(app_dir(), "/data/homebrew/PPSA99072") != 0) {
+            snprintf(why, sizeof why, "In-app updates need the app in /data/homebrew");
+            refused = 1;
+        }
+#endif
+        if (!refused && update_start(why, sizeof why) == 0) {
             reply(c, "202 Accepted", "application/json", "{\"ok\":true}", 11);
         } else {
             int n = snprintf(out, sizeof out, "{\"error\":\"%s\"}", why); // fixed texts, no quotes

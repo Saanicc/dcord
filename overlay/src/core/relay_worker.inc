@@ -143,7 +143,10 @@ struct RelayWorker {
         const auto deadline=now_ms()+2000;
         reset_link(); // No previous connection's ACK or generation can escape.
         char key[64];std::size_t got=0;
-        if(!read_regular("/user/data/homebrew/PPSA99072/control.key",key,sizeof key,got,false)||got!=sizeof key)return false;
+        if(!read_regular("/user/data/dcord/overlay/control.key",key,sizeof key,got,false)||got!=sizeof key){
+            got=0;
+            if(!read_regular("/user/data/homebrew/PPSA99072/control.key",key,sizeof key,got,false)||got!=sizeof key)return false;
+        }
         fd=fn<int(*)(int,int,int)>(RelaySocket)(AF_INET,SOCK_STREAM,0);if(fd<0)return false;
         const int one=1;
         auto option=fn<int(*)(int,int,int,const void*,socklen_t)>(RelaySetSockOpt);

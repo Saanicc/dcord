@@ -4,6 +4,7 @@
 // service is) and serves its socket. A crashed or wedged helper never takes the core down; a
 // crashed core closes the socket, which makes the helper clean up and leave SceRemotePlay.
 #include "capture_bc.h"
+#include "app_path.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -27,7 +28,6 @@
 #include "log.h"
 #include "tls.h"
 
-#define APP_ASSETS "/data/homebrew/PPSA99072/assets"
 #define HELLO_SLOTS 8
 #define HELLO_MS 500
 #define COMMAND_MS 1000
@@ -69,7 +69,7 @@ void capture_set_media_timeouts(int first_ms, int progress_ms, int recover_ms)
 // The helper payload from the app's assets to elfldr (as overlay.c's send_elf).
 static int send_helper(const capture_params *p, uint64_t deadline)
 {
-    const char *path = APP_ASSETS "/" CAP_ELF_NAME;
+    const char *path = app_asset(CAP_ELF_NAME);
     // No fallback to an old discord-capture.elf: it reads its connection file from the old
     // data folder and would only time out.
     FILE *f = fopen(path, "rb");
