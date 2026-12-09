@@ -1,6 +1,7 @@
 #include "web.h"
 #include "json_num.h"
 
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <limits.h>
@@ -1248,8 +1249,12 @@ static void handle(int c, int local)
         char why[96], out[160];
         int refused = 0;
 #ifdef __PROSPERO__
-        // The updater swaps files only in /data/homebrew (main.c update_init).
-        if (app_path_resolved() && strcmp(app_dir(), "/data/homebrew/PPSA99072") != 0) {
+        // The updater swaps files only in /data/homebrew (main.c update_init). ShadowMount shows
+        // that folder at /system_ex/app, so compare the files themselves, not the path.
+        struct stat mine, home;
+        if (app_path_resolved() && strcmp(app_dir(), "/data/homebrew/PPSA99072") != 0 &&
+            (stat(app_file("sce_sys/param.json"), &mine) || stat("/data/homebrew/PPSA99072/sce_sys/param.json", &home) ||
+             mine.st_ino != home.st_ino || mine.st_size != home.st_size || mine.st_mtime != home.st_mtime)) {
             snprintf(why, sizeof why, "In-app updates need the app in /data/homebrew");
             refused = 1;
         }

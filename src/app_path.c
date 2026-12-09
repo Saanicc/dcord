@@ -46,6 +46,23 @@ int app_path_mount_source(const char *source, size_t field_cap, char *out, size_
     return 1;
 }
 
+// ShadowMount exposes the app at /system_ex/app/<title>, itself a mount of the real folder
+// (/data/homebrew/..., a USB folder): follow mounts while their source is a valid app folder.
+int app_path_follow(char *path, size_t cap, const char *const *on, const char *const *from, int n,
+                    size_t field_cap, int (*fn)(const char *, struct stat *))
+{
+    int hops = 0;
+    for (; hops < 4; ++hops) {
+        int i = 0;
+        while (i < n && strcmp(on[i], path)) ++i;
+        char next[APP_PATH_CAP];
+        if (i == n || !app_path_mount_source(from[i], field_cap, next, sizeof next, fn) ||
+            !strcmp(next, path) || !app_path_valid(next, fn) || strlen(next) >= cap) break;
+        memcpy(path, next, strlen(next) + 1);
+    }
+    return hops;
+}
+
 int app_path_candidate(unsigned i, char *out, size_t cap)
 {
     int n;
@@ -114,6 +131,18 @@ int app_path_refresh(void)
                                        candidate, sizeof candidate, stat)) continue;
             ++checked;
             if (app_path_valid(candidate, stat)) { snprintf(found, sizeof found, "%s", candidate); break; }
+        }
+        if (found[0]) {
+            const char **on = calloc((size_t)count, sizeof *on), **from = calloc((size_t)count, sizeof *from);
+            int n = 0;
+            for (int i = 0; on && from && i < got && i < count; ++i) {
+                if (strnlen(mounts[i].f_mntonname, MNAMELEN) >= MNAMELEN - 1) continue;
+                on[n] = mounts[i].f_mntonname;
+                from[n++] = mounts[i].f_mntfromname;
+            }
+            if (on && from) app_path_follow(found, sizeof found, on, from, n, MNAMELEN, stat);
+            free(on);
+            free(from);
         }
         free(mounts);
     }

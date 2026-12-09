@@ -10,8 +10,9 @@
 static int fake_stat(const char *path, struct stat *st)
 {
     memset(st, 0, sizeof *st);
-    if (!strcmp(path, "/install") || !strcmp(path, "/install/assets") || !strcmp(path, "/data/custom")) st->st_mode = S_IFDIR;
-    else if (!strcmp(path, "/install/sce_sys/param.json")) st->st_mode = S_IFREG;
+    if (!strcmp(path, "/install") || !strcmp(path, "/install/assets") || !strcmp(path, "/data/custom") ||
+        !strcmp(path, "/sx") || !strcmp(path, "/sx/assets")) st->st_mode = S_IFDIR;
+    else if (!strcmp(path, "/install/sce_sys/param.json") || !strcmp(path, "/sx/sce_sys/param.json")) st->st_mode = S_IFREG;
     else return -1;
     return 0;
 }
@@ -40,6 +41,14 @@ int main(void)
     assert(app_path_valid("/install", fake_stat));
     assert(!app_path_valid("/missing", fake_stat));
     assert(!app_path_valid("/install/assets", fake_stat));
+    // ShadowMount: /app0 -> /sx (a mount) -> /install (real folder); an image source stops the walk.
+    const char *on[] = {"/mnt/sandbox/PPSA99072_000/app0", "/sx", "/install"};
+    const char *from[] = {"/sx", "/install", "/dev/lvd2"};
+    snprintf(path, sizeof path, "/sx");
+    assert(app_path_follow(path, sizeof path, on, from, 3, 88, fake_stat) == 1 && !strcmp(path, "/install"));
+    const char *loop_on[] = {"/sx"}, *loop_from[] = {"/sx"};
+    snprintf(path, sizeof path, "/sx");
+    assert(app_path_follow(path, sizeof path, loop_on, loop_from, 1, 88, fake_stat) == 0 && !strcmp(path, "/sx"));
 
     char dir[] = "/tmp/dcord-key-XXXXXX";
     assert(mkdtemp(dir));

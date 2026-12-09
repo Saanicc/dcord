@@ -9,6 +9,9 @@ extern "C" {
 int app_path_mount_match(const char *mount);
 int app_path_mount_source(const char *source, size_t field_cap, char *out, size_t cap,
                           int (*stat_fn)(const char *, struct stat *));
+// Follows mounts of path (on[i] -> from[i]) while the source is a valid app folder; hops taken.
+int app_path_follow(char *path, size_t cap, const char *const *on, const char *const *from, int n,
+                    size_t field_cap, int (*stat_fn)(const char *, struct stat *));
 int app_path_candidate(unsigned index, char *out, size_t cap);
 int app_path_valid(const char *path, int (*stat_fn)(const char *, struct stat *));
 int app_path_refresh(void); // monotonic, at most once per two seconds
