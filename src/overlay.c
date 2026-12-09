@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "overlay.h"
+#include "app_path.h"
 
 #include <cJSON.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -37,7 +39,6 @@
 
 // The overlay engine's data folder (overlay/src/core/protocol.hpp parent_dir).
 #define OVERLAY_DIR "/data/dcord/overlay"
-#define APP_ASSETS "/data/homebrew/PPSA99072/assets" // the app's /app0/assets
 #define IDLE_LINE "3|x|o|0||0||||||" // state x: the core quit (the overlay goes inert)
 // overlay/src/core/protocol.hpp Command, written by the overlay (Builder::send).
 typedef struct {
@@ -862,11 +863,29 @@ static int avatar_count;
 static chat_person extra_want[EXTRA_PEOPLE];
 static int extra_count;
 
+// Only avatar_thread performs artwork I/O. Launch waits for a complete sync, up to 30 s.
+static void sync_runtime_assets(void);
+static atomic_int runtime_assets_ready;
+static int launch_assets_ready(void)
+{
+    static atomic_uint_fast64_t waiting_since;
+    static atomic_int warned;
+    if (atomic_load(&runtime_assets_ready)) return 1;
+    uint_fast64_t now = mono_ms(), start = 0;
+    atomic_compare_exchange_strong(&waiting_since, &start, now);
+    start = atomic_load(&waiting_since);
+    if (now < start || now - start < 30000) return 0;
+    if (!atomic_exchange(&warned, 1))
+        LOG("overlay: artwork unavailable after 30 s; allowing launch");
+    return 1;
+}
+
 static void *avatar_thread(void *arg)
 {
     (void)arg;
     static chat_person people[MAX_PEOPLE], extra[EXTRA_PEOPLE];
     while (!feed_wait_ms(0)) {
+        sync_runtime_assets();
         pthread_mutex_lock(&avatar_mu);
         const int count = avatar_count, more = extra_count;
         memcpy(people, avatar_want, sizeof people);
@@ -2108,6 +2127,59 @@ static void stop_service(void)
     (void)stop_service_at(OVERLAY_DIR);
 }
 
+// ShellUI can read /user/data/dcord even when the install mount is not visible.
+// Copy artwork atomically; refresh changed files after app updates without restarting workers.
+static void sync_runtime_assets(void)
+{
+    static uint64_t next;
+    static char source_folder[APP_PATH_CAP];
+    uint64_t now = mono_ms();
+    if (now < next) return;
+    next = now + 2000;
+    app_path_refresh();
+    if (!app_path_resolved()) return;
+    char source[APP_PATH_CAP], artwork[APP_PATH_CAP + 32];
+    snprintf(source, sizeof source, "%s", app_dir());
+    int moved = strcmp(source_folder, source) != 0;
+    snprintf(artwork, sizeof artwork, "%s/assets/overlay", source);
+    mkdir(OVERLAY_DIR, 0755);
+    mkdir(OVERLAY_DIR "/art", 0755);
+    DIR *dir = opendir(artwork);
+    if (!dir) return;
+    int complete = 1, files = 0;
+    struct dirent *entry;
+    for (;;) {
+        errno = 0;
+        entry = readdir(dir);
+        if (!entry) { if (errno) complete = 0; break; }
+        if (entry->d_name[0] == '.' || strchr(entry->d_name, '/')) continue;
+        char src[APP_PATH_CAP + 512], dst[512], tmp[520];
+        snprintf(src, sizeof src, "%s/%s", artwork, entry->d_name);
+        snprintf(dst, sizeof dst, OVERLAY_DIR "/art/%s", entry->d_name);
+        snprintf(tmp, sizeof tmp, "%s.new", dst);
+        struct stat from, to;
+        if (stat(src, &from)) { complete = 0; continue; }
+        if (!S_ISREG(from.st_mode)) continue;
+        files++;
+        if (!moved && !stat(dst, &to) && to.st_size == from.st_size && to.st_mtime >= from.st_mtime) continue;
+        FILE *in = fopen(src, "rb"), *out = in ? fopen(tmp, "wb") : NULL;
+        int ok = in && out && fchmod(fileno(out), 0644) == 0;
+        char buffer[8192];
+        size_t n;
+        while (ok && (n = fread(buffer, 1, sizeof buffer, in)))
+            if (fwrite(buffer, 1, n, out) != n) ok = 0;
+        if (in) { if (ferror(in)) ok = 0; fclose(in); }
+        if (out && fclose(out)) ok = 0;
+        if (ok && rename(tmp, dst)) ok = 0;
+        if (!ok) { unlink(tmp); complete = 0; }
+    }
+    if (closedir(dir)) complete = 0;
+    if (complete && files) {
+        snprintf(source_folder, sizeof source_folder, "%s", source);
+        atomic_store(&runtime_assets_ready, 1);
+    }
+}
+
 #include "overlay_launch.inc"
 
 // The running overlay is from another build than the app's (an update came): its build id
@@ -2123,7 +2195,7 @@ static int outdated(void)
     if (read_regular_file(OVERLAY_DIR "/request.bin", head, sizeof head, &got, 0) &&
         got == sizeof head && head[0] == OVERLAY_MAGIC)
         running_build = head[1];
-    if (read_regular_file(APP_ASSETS "/dcord-overlay.build", want, sizeof want - 1, &got, 0)) {
+    if (read_regular_file(app_asset("dcord-overlay.build"), want, sizeof want - 1, &got, 0)) {
         want[got] = 0;
         char *nl = strpbrk(want, "\r\n");
         if (nl)

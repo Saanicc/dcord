@@ -14,7 +14,15 @@
 #include <unistd.h>
 
 #define APP_ASSETS "/nonexistent-overlay-test"
+static const char *app_asset(const char *name)
+{
+    static _Thread_local char p[256];
+    snprintf(p, sizeof p, "%s/%s", APP_ASSETS, name);
+    return p;
+}
 #define LOG(...) ((void)0)
+static int assets_ready;
+static int launch_assets_ready(void) { return assets_ready; }
 static _Thread_local uint64_t ticks;
 static _Thread_local int socket_id;
 static uint64_t mono_ms(void) { return ticks; }
@@ -174,6 +182,8 @@ static void *upload(void *arg) { send_elf(arg); return NULL; }
 
 int main(void)
 {
+    assert(!launch_upload() && next_fd == 0); // No upload before the artwork worker's first attempt.
+    assets_ready = 1;
     pthread_t a, b;
     int ra, rb;
     pthread_barrier_init(&gate, NULL, 2);

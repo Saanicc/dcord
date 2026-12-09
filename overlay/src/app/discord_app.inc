@@ -72,7 +72,7 @@ namespace oui { namespace app {
 
 namespace {
 
-constexpr const char* kArt="/user/data/homebrew/PPSA99072/assets/overlay/";
+constexpr const char* kArt="/user/data/dcord/overlay/art/";
 constexpr const char* kAvatars="/user/data/dcord/overlay/av/";
 
 const Color kWhite{1,1,1,1};
@@ -325,7 +325,15 @@ void field(const char** p,char* out,std::size_t cap,char stop='|'){
     *p+=end?n+1:n;
 }
 
-void path(char* out,std::size_t cap,const char* dir,const char* name){std::snprintf(out,cap,"%s%s.png",dir,name);}
+void path(char* out,std::size_t cap,const char* dir,const char* name){
+    std::snprintf(out,cap,"%s%s.png",dir,name);
+    if(std::strcmp(dir,kArt)==0){
+        struct stat st{};
+        FILE* f=::stat(out,&st)==0&&S_ISREG(st.st_mode)&&st.st_size>0?std::fopen(out,"rb"):nullptr;
+        if(f)std::fclose(f);
+        else std::snprintf(out,cap,"/user/data/homebrew/PPSA99072/assets/overlay/%s.png",name);
+    }
+}
 
 void* image(Builder& b,const Rect& r,const char* art){
     char p[160];path(p,sizeof p,kArt,art);

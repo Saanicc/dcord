@@ -162,7 +162,8 @@ class Client
     std::int64_t (*steady_clock_)() = nullptr; // test hook; null uses steady_ms()
     std::string bundled_version_override_;     // test hook; empty uses bundled_version()
     std::atomic<bool> quit_{false}; // a quit request went through: the app closes
-    std::string browser_error_; // client thread only; retained across state polls
+    std::string browser_error_;
+    std::string key_error_; // client thread only; retained across state polls
     CoreConnection core_connection_; // startup handoff and established-core failures (client thread)
     bool been_ready_ = false;  // signed in and connected once this launch (same account)
     bool signing_out_ = false; // signed out: "Signing out..." until the next core is at the QR

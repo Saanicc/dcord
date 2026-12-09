@@ -74,12 +74,19 @@ Planned (see the [roadmap](ROADMAP.md)):
 ### Steps
 
 1. Download the latest release zip from [Releases](https://github.com/abhi245y/dcord/releases).
-2. Copy its `PPSA99072` folder to `/data/homebrew/` on the console.
+2. Copy its `PPSA99072` folder to `/data/homebrew/`, USB/extended storage, or another app install folder on the console.
 3. With kstuff and ShadowMount running, the app appears on the home screen. Open it.
 4. Scan the QR code with the Discord mobile app (**Settings → Scan QR Code**).
    If that fails, choose **Try browser login** and sign in on Discord's website.
 
 Your sign-in is saved encrypted on the console, so you only do this once per PS5 user.
+
+Install folders are discovered from the app's live sandbox mount, then the saved
+`/data/dcord/app-path`, then `homebrew/PPSA99072` under `/data`, `/mnt/usb0`–`usb7`
+and `/mnt/ext0`–`ext1`. Launch the app once after moving it to a custom folder.
+The folder must contain `sce_sys/param.json` and `assets/`. Updates stage beside
+that folder on the same filesystem. `make stop` reads the copied runtime key.
+ShellUI reads copied artwork and the boot key from `/user/data/dcord/overlay`, independent of the app's install mount.
 
 ### Updating
 
@@ -166,7 +173,8 @@ Branch from `develop` (`feat/*` or `fix/*`) and open pull requests against `deve
 ## Security
 
 - The core's control API listens on the console only. The app proves itself with a key in
-  `/data/homebrew/PPSA99072/control.key`, which other homebrew on the console can read.
+  `<install-folder>/control.key`, copied to `/data/dcord/overlay/control.key` for runtime workers.
+  Other homebrew on the console can read these files.
 - Updates install only from this repo's releases, signed with the project's offline keys.
 - Share only `/data/dcord/logs/`; never share files outside it. Private sign-in tokens,
   preferences and Bluetooth bonds live in `/data/dcord/`. A one-time real-directory
