@@ -284,7 +284,15 @@ int ws_recv_wake(ws_conn *ws, int timeout_ms, int wake_fd)
             } else if (op == WS_CLOSE) {
                 ws->close_code = clen >= 2 ? ws->rx_ctl[0] << 8 | ws->rx_ctl[1] : 1005;
                 ws->rx_in_msg = 0;
-                LOG("ws: server closed %d (%zu reason bytes)", ws->close_code, clen > 2 ? clen - 2 : 0);
+                char reason[65];
+                size_t n = clen > 2 ? clen - 2 : 0;
+                if (n > 64) n = 64;
+                for (size_t i = 0; i < n; ++i) {
+                    unsigned char c = ws->rx_ctl[i + 2];
+                    reason[i] = c >= 32 && c <= 126 ? (char)c : '?';
+                }
+                reason[n] = 0;
+                LOG("ws: server closed %d (%s)", ws->close_code, reason);
                 return WS_CLOSE;
             }
             continue;

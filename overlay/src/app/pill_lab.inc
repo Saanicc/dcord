@@ -17,7 +17,13 @@ namespace {
 namespace lab=pill_lab;
 constexpr std::uint32_t kLeft=1,kUp=2,kRight=4,kDown=8,kSquare=0x10,kTriangle=0x20,
     kCircle=0x40,kCross=0x80,kL1=0x400,kR1=0x800,kR2=0x2000;
-constexpr const char* kArt="/user/data/homebrew/PPSA99072/assets/overlay/";
+void art_path(char* out,std::size_t cap,const char* name){
+    std::snprintf(out,cap,"/user/data/dcord/overlay/art/%s.png",name);
+    struct stat st{};
+    FILE* f=::stat(out,&st)==0&&S_ISREG(st.st_mode)&&st.st_size>0?std::fopen(out,"rb"):nullptr;
+    if(f)std::fclose(f);
+    else std::snprintf(out,cap,"/user/data/homebrew/PPSA99072/assets/overlay/%s.png",name);
+}
 constexpr const char* kDir=PILL_LAB_DIR;
 constexpr Color kWhite{1,1,1,1},kDim{.70f,.74f,.80f,1},kCoral{1,.478f,.349f,1};
 void* background=nullptr,*live_icon=nullptr,*time_label=nullptr,*eye=nullptr,*count_label=nullptr,*mic=nullptr;
@@ -298,7 +304,7 @@ void render(Builder& b,bool force=false){
     style(b,count_label,lab::get(lab::FontSize),int(lab::get(lab::FontWeight)),text,1);
     b.set_tint(live_icon,color(lab::LiveR,lab::LiveG,lab::LiveB,lab::LiveAlpha));
     b.set_tint(eye,color(lab::EyeR,lab::EyeG,lab::EyeB,lab::EyeAlpha));
-    char p[160];std::snprintf(p,sizeof p,"%s%s.png",kArt,lab::get(lab::Muted)?"mic_off":"mic");b.set_image(mic,p);
+    char p[160];art_path(p,sizeof p,lab::get(lab::Muted)?"mic_off":"mic");b.set_image(mic,p);
     b.set_tint(mic,lab::get(lab::Muted)?color(lab::MutedR,lab::MutedG,lab::MutedB,lab::MicAlpha):color(lab::MicR,lab::MicG,lab::MicB,lab::MicAlpha));
     shape_pending=!have_shape||!lab::same(shape,rendered_shape);
     render_editor(b);
@@ -341,11 +347,11 @@ void reset(){
 bool build(Builder& b){
     reset();load();started=last_change=lab_now();dirty=true;
     background=b.add_image({0,0,1,1},"");
-    char p[160];std::snprintf(p,sizeof p,"%sgolive.png",kArt);live_icon=b.add_image({0,0,1,1},p);
+    char p[160];art_path(p,sizeof p,"golive");live_icon=b.add_image({0,0,1,1},p);
     time_label=b.add_label(nullptr,{0,0,400,96},"");
-    std::snprintf(p,sizeof p,"%seye.png",kArt);eye=b.add_image({0,0,1,1},p);
+    art_path(p,sizeof p,"eye");eye=b.add_image({0,0,1,1},p);
     count_label=b.add_label(nullptr,{0,0,200,96},"");
-    std::snprintf(p,sizeof p,"%smic.png",kArt);mic=b.add_image({0,0,1,1},p);
+    art_path(p,sizeof p,"mic");mic=b.add_image({0,0,1,1},p);
     for(int i=0;i<10;i++){
         time_probes[i]=b.add_label(nullptr,{0,0,512,96},"");count_probes[i]=b.add_label(nullptr,{0,0,256,96},"");
         if(!time_probes[i]||!count_probes[i])return false;

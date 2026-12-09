@@ -13,7 +13,9 @@
 // From 32 random bytes: kept in memory and written to dir/control.key (0644). 0 on success;
 // the key is set either way, so a failed write only locks the app out, never opens the core.
 int core_key_make(const char *dir, const unsigned char raw[32]);
-// Writes the file again if it is gone (the app was reinstalled while the core ran).
+// Refresh install path; repair missing, changed or stale file using the same boot key.
 void core_key_keep(void);
+// Thread-local short diagnostic, empty after a successful write; contains no key.
+const char *core_key_error(void);
 // s holds n bytes (not NUL-terminated): 1 when they are the key. Constant time.
 int core_key_ok(const char *s, size_t n);

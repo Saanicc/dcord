@@ -85,7 +85,8 @@ static int send_elf(const char *path)
 // a core restart it may need overlay_reload().
 static int launch_upload(void)
 {
-    const int ok = send_elf(APP_ASSETS "/dcord-overlay.elf");
+    if (!launch_assets_ready()) return 0;
+    const int ok = send_elf(app_asset("dcord-overlay.elf"));
     if (ok) {
         pthread_mutex_lock(&launch_mu);
         launched_at = mono_ms();
@@ -119,7 +120,7 @@ static void *reload_thread(void *arg)
         for (int i = 0; i < 60 && running(); i++)
             usleep(200000);
     }
-    if (!send_elf(APP_ASSETS "/dcord-overlay-restart.elf")) {
+    if (!send_elf(app_asset("dcord-overlay-restart.elf"))) {
         LOG("overlay: reload failed, restart payload not uploaded");
         pthread_mutex_lock(&launch_mu);
         launched_at = 0;

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "discord/client.hpp"
+#include "discord/login_error.hpp"
 #include "discord/emoji.hpp"
 #include "discord/stickers.hpp"
 #include "third_party/stb/stb_image.h"
@@ -1793,7 +1794,21 @@ void Client::poll_state()
     snapshot_.login_browser = s == "browser";
     if (s == "browser" || s == "ready") browser_error_.clear();
     snapshot_.login_qr = text(state, "qr");
-    snapshot_.login_note = browser_error_.empty() ? text(state, "note") : browser_error_;
+    key_error_ = text(state, "key_error");
+    const bool has_key = !hui::ps5::core_key().empty();
+    snapshot_.login_key_problem = s == "login" && snapshot_.login_qr.empty() &&
+                                  (!has_key || !key_error_.empty());
+    // A key error is stale once the key works (a QR arrived); other login errors stay.
+    if (!snapshot_.login_qr.empty() && has_key && key_error_.empty() &&
+        (browser_error_.rfind("No core key", 0) == 0 || browser_error_.find("core rejected app key") != std::string::npos))
+        browser_error_.clear();
+    std::string login_note = browser_error_.empty() ? text(state, "note") : browser_error_;
+    if (snapshot_.login_key_problem)
+        login_note = !has_key ? login_failure(false, key_error_, 200, "")
+                              : "Core key: " + short_key_error(key_error_);
+    if (login_note != snapshot_.login_note && (snapshot_.login_key_problem || !browser_error_.empty()))
+        hui::sys::log("[CLIENT] login: %s", login_note.c_str());
+    snapshot_.login_note = std::move(login_note);
     snapshot_.login_qr_size = clamp_num(num(state, "qr_size", 0.0), 0);
     snapshot_.status_message.clear();
     snapshot_.reconnect_attempt = clamp_num(num(state, "attempt", 0.0), 0);
@@ -2292,12 +2307,11 @@ void Client::handle(const Request &request)
         const bool restart = request.kind == Request::Kind::qr_restart;
         const Reply reply = http(port_, "POST", restart ? "/api/qr-restart" :
                                  cancel ? "/api/browser-cancel" : "/api/browser-login", "{}");
-        if (reply.status == 409)
-            browser_error_ = "Browser login is not available right now. Try again in a moment.";
-        else if (reply.status != 200 && reply.status != 202)
-            browser_error_ = restart ? "Could not restart QR login. Try again."
-                            : cancel ? "Could not cancel browser login. Try again."
-                                    : "Could not start browser login. Check elfldr, then try again.";
+        if (reply.status != 200 && reply.status != 202)
+        {
+            browser_error_ = login_failure(!hui::ps5::core_key().empty(), key_error_, reply.status, reply.body);
+            hui::sys::log("[CLIENT] login: %s", browser_error_.c_str());
+        }
         poll_state();
         break;
     }

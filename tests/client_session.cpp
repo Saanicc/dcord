@@ -16,7 +16,7 @@
 
 namespace hui::ps5
 {
-static const std::string fixture_key(64, 'a');
+static std::string fixture_key(64, 'a');
 std::string fixture_core_key() { return fixture_key; }
 }
 // Exercise key transmission without reading the console's /app0/control.key.
@@ -169,6 +169,25 @@ int main()
         server.join();
         assert(posted.find("POST /api/qr-restart ") == 0);
         assert(timed.snapshot_.connection == discord::Connection::signing_in);
+    }
+    {
+        discord::Client login(ntohs(address.sin_port));
+        exchange(R"({"api_version":6,"state":"login","key_error":"cannot write /usb/control.key: Read-only file system"})", 200,
+                 [&] { login.poll_state(); });
+        assert(login.snapshot_.login_key_problem);
+        assert(login.snapshot_.login_note.find("Core key: cannot write") == 0);
+        assert(login.snapshot_.login_note.find("No core key") == std::string::npos);
+        exchange(R"({"api_version":6,"state":"scanned","key_error":"write failed"})", 200,
+                 [&] { login.poll_state(); });
+        assert(!login.snapshot_.login_key_problem);
+        exchange(R"({"api_version":6,"state":"login","qr":"1","qr_size":1,"key_error":"write failed"})", 200,
+                 [&] { login.poll_state(); });
+        assert(!login.snapshot_.login_key_problem);
+        hui::ps5::fixture_key.clear();
+        exchange(R"({"api_version":6,"state":"login"})", 200, [&] { login.poll_state(); });
+        assert(login.snapshot_.login_key_problem);
+        assert(login.snapshot_.login_note == "No core key: /app0/control.key missing or short");
+        hui::ps5::fixture_key.assign(64, 'a');
     }
     poll("ready", ",\"session\":1");
     client.snapshot_.me.id = "same-user";

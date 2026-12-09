@@ -849,6 +849,12 @@ int main(void)
     assert(stat(path, &st) == 0 && st.st_size == CORE_KEY_LEN);
     unlink(path);
     rmdir(dir);
+    core_key_keep(); // removed directory: public state must explain the failed key write
+    assert(*core_key_error());
+    char *key_state = status_json(0, NULL);
+    assert(strstr(key_state, "\"key_error\""));
+    assert(!strstr(key_state, disk));
+    free(key_state);
     assert(strncmp(disk, "05", 2) == 0); // hex of raw[0]
     snprintf(req, sizeof req, REQ_FMT, disk);
     assert(key_header_ok(req, strstr(req, "\r\n\r\n") + 4));

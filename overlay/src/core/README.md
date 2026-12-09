@@ -86,7 +86,7 @@ and the parked controller transport on 9045. The relay authenticates with the
 same 64-byte control key and waits for `OK`. A second relay is rejected.
 
 SceShellUI reads the key from
-`/user/data/homebrew/PPSA99072/control.key`. Reconnect attempts are one second apart.
+`/user/data/dcord/overlay/control.key`. Reconnect attempts are one second apart.
 Use `TCP_NODELAY`, `SO_NOSIGPIPE`, `MSG_DONTWAIT` and `poll`.
 Do not use `MSG_NOSIGNAL`; it breaks sends on the tested firmware.
 

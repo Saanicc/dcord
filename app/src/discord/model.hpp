@@ -505,6 +505,7 @@ struct Snapshot
     std::string login_qr;
     int login_qr_size = 0;
     bool login_scanned = false; // waiting for approval on the phone
+    bool login_key_problem = false;
     bool login_browser = false; // browser login/import attempt is active
     std::string login_note;     // why the last sign-in failed, from the core
     std::int64_t now_ms = 0; // for "12m ago"
