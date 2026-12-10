@@ -1870,6 +1870,8 @@ void Client::poll_chat()
             Snapshot fresh;
             fresh.connection = snapshot_.connection;
             fresh.reinstall_needed = snapshot_.reinstall_needed;
+            fresh.console_user = snapshot_.console_user;
+            fresh.console_generation = snapshot_.console_generation;
             snapshot_ = std::move(fresh);
             prefetched_ = false;
             events_next_ = -1;

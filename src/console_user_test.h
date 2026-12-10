@@ -6,6 +6,7 @@
 
 #ifndef __PROSPERO__
 void console_user_test_reset(void);
+void console_user_test_calls(unsigned *raw, unsigned *names);
 void console_user_test_foreground(int32_t uid);
 void console_user_test_name(int32_t uid, const char *name, int lookup_ok);
 void console_user_test_advance(unsigned seconds);

@@ -218,6 +218,7 @@ test: $(HOST_BUILD)/console-user-test $(HOST_BUILD)/core-key-path-test $(HOST_BU
 		$(HOST_BUILD)/web-test $(HOST_BUILD)/ws-http-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test \
 		$(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test $(HOST_BUILD)/stream-test $(HOST_BUILD)/client-session-test $(HOST_BUILD)/ime-reset-test $(HOST_BUILD)/chat-actions-test capture-test controller-audio-test
 	./$(HOST_BUILD)/console-user-test
+	./$(HOST_BUILD)/pad-user-test
 	./$(HOST_BUILD)/tls-resolver-test
 	./$(HOST_BUILD)/controller-holds-test
 	./$(HOST_BUILD)/app-mic-owner-test
@@ -285,6 +286,12 @@ test: $(HOST_BUILD)/console-user-test $(HOST_BUILD)/core-key-path-test $(HOST_BU
 # Controller audio: ownership, preference persistence, and physical-input forwarding.
 controller-audio-test:
 	$(MAKE) -C tools/vpad-probe test HOST_CC="$(HOST_CC)"
+
+test: $(HOST_BUILD)/pad-user-test
+
+$(HOST_BUILD)/pad-user-test: tests/pad_user.cpp app/src/platform/ps5/pad.cpp app/src/platform/ps5/pad.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_SAN_FLAGS) -std=c++20 -Wall -Wextra -Werror -g -Iapp/src -o $@ $< $(HOST_LDFLAGS)
 
 # Exclusive native microphone ownership, without console hardware.
 $(HOST_BUILD)/app-mic-owner-test: tests/app_mic_owner.cpp app/src/platform/ps5/voice_audio.cpp app/src/platform/ps5/voice_audio.hpp app/src/platform/ps5/sce_module.hpp app/src/platform/ps5/system.hpp app/src/audio/stream_ring.hpp src/voice_relay.h src/mic_owner.h

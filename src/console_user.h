@@ -9,14 +9,18 @@
 
 #define CONSOLE_DUMMY_NAME "dcord-live-dummy"
 
-// The system's foreground user, unchanged; -1 when unknown.
+// Sample UserService on the user watcher only; readers below never perform IPC.
+void console_user_poll(void);
+// Atomically read the cached effective user and identity generation.
+void console_effective_snapshot(int32_t *user, uint32_t *generation);
+// The sampled system foreground user, unchanged; -1 when unknown.
 int32_t console_foreground_raw(void);
 // The raw foreground user, except that the dummy maps to the last real user; -1 when unknown
 // (including when the dummy is in front before any real user was seen).
 int32_t console_effective_user(void);
-// The managed dummy's user id (exact name match), or -1 when no such local user exists.
+// The sampled managed dummy id (exact name match), or -1 when none has been found.
 int32_t console_dummy_user(void);
 // 1 when uid is the managed dummy.
 int console_is_dummy(int32_t uid);
-// Increments whenever console_effective_user() changes; lets other processes detect a switch.
+// Increments whenever the sampled effective user changes; lets other processes detect a switch.
 uint32_t console_identity_generation(void);

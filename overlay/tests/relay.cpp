@@ -10,6 +10,8 @@
 #include <cstdarg>
 #include <cerrno>
 #include <string>
+#include <thread>
+#include <chrono>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -25,6 +27,12 @@ static std::vector<std::string> logs;
 static void note(const char* format,...){
     char text[4096];va_list args;va_start(args,format);
     std::vsnprintf(text,sizeof text,format,args);va_end(args);logs.emplace_back(text);
+}
+static bool fake_control_key;
+static unsigned control_key_reads;
+static bool read_regular(const char* path,void* out,std::size_t cap,std::size_t& got,bool exact){
+    if(!fake_control_key)return overlay::read_regular(path,out,cap,got,exact);
+    assert(cap==64);std::memset(out,'0',cap);got=cap;++control_key_reads;return true;
 }
 #include "../src/core/relay_worker.inc"
 static void hook_diagnostics(){
@@ -150,6 +158,39 @@ static void bounded_connect(){
     socket_flags=-1;assert(r.connect_socket(nullptr,0,now_ms()+2000)&&setfl_calls==before_getfl);
     socket_flags=O_RDWR|O_APPEND;
     r.fd=-1;
+}
+static bool handshake_close;
+static int handshake_socket(int,int,int){return 42;}
+static int handshake_option(int,int,int,const void*,socklen_t){return 0;}
+static ssize_t handshake_send(int,const void* bytes,size_t n,int){
+    const auto* hello=static_cast<const std::uint8_t*>(bytes);
+    assert(n==66&&hello[0]=='@'&&hello[1]==VOICE_RELAY_VERSION&&hello[1]!=2);
+    return ssize_t(n);
+}
+static ssize_t handshake_recv(int,void* bytes,size_t n,int){
+    if(handshake_close)return 0;
+    assert(n==2);std::memcpy(bytes,"NO",2);return 2;
+}
+static void protocol_skew(){
+    const auto saved=request;
+    fake_control_key=true;connect_rc=0;connect_error=0;
+    request.functions[RelaySocket]=reinterpret_cast<std::uintptr_t>(handshake_socket);
+    request.functions[RelaySetSockOpt]=reinterpret_cast<std::uintptr_t>(handshake_option);
+    request.functions[RelaySend]=reinterpret_cast<std::uintptr_t>(handshake_send);
+    request.functions[RelayRecv]=reinterpret_cast<std::uintptr_t>(handshake_recv);
+    for(unsigned scenario=0;scenario<2;++scenario){
+        RelayWorker worker;handshake_close=scenario==0;
+        const auto before=control_key_reads;
+        assert(!worker.connect_core()&&worker.protocol_refused);
+        assert(control_key_reads==before+1&&worker.in<0&&worker.out<0&&!worker.wanted);
+        worker.fd=-1; // Synthetic socket, never owned by the host OS.
+        worker.reset_link();assert(worker.protocol_refused); // Link reset must preserve latch.
+        std::thread runner([&]{worker.run();});
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        worker.stop=true;runner.join();
+        assert(worker.done&&control_key_reads==before+1&&worker.in<0&&worker.out<0);
+    }
+    fake_control_key=false;request=saved;
 }
 static void mic_ownership(){
     auto& r=relay_worker;r.fd=42;r.wanted=0;r.in=-1;r.out=-1;r.tx_len=0;
@@ -369,4 +410,4 @@ static void protocol_fifo_nonblocking(){
     alarm(0);
     assert(unlink(fifo)==0&&rmdir(dir)==0);
 }
-int main(){relay_test::hook_diagnostics();relay_test::ports();relay_test::mic_ownership();relay_test::bounded_connect();relay_test::teardown_result();framing();drift();priming();jitter();protocol_fifo_nonblocking();puts("PASS: relay MAIN-only safety, failure and reopen, fragmented/unknown/oversize frames, Q16 drift, phase continuity, queue cap, priming, jitter, dropout-only underruns");}
+int main(){relay_test::hook_diagnostics();relay_test::ports();relay_test::mic_ownership();relay_test::bounded_connect();relay_test::protocol_skew();relay_test::teardown_result();framing();drift();priming();jitter();protocol_fifo_nonblocking();puts("PASS: relay MAIN-only safety, failure and reopen, fragmented/unknown/oversize frames, Q16 drift, phase continuity, queue cap, priming, jitter, dropout-only underruns");}

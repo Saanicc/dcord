@@ -222,12 +222,8 @@ char *status_json(int with_qr, cJSON *update)
 {
     int reinstall = reinstall_needed();
     int32_t console_user;
-    uint32_t generation, after;
-    do {
-        generation = console_identity_generation();
-        console_user = console_effective_user();
-        after = console_identity_generation();
-    } while (generation != after);
+    uint32_t generation;
+    console_effective_snapshot(&console_user, &generation);
     cJSON *j = cJSON_CreateObject();
     cJSON_AddNumberToObject(j, "console_user", console_user);
     cJSON_AddNumberToObject(j, "console_generation", generation);

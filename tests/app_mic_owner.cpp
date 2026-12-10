@@ -173,6 +173,7 @@ static void bounded_core_link()
             if (r <= 0) break;
             received.append(buf, static_cast<std::size_t>(r));
         }
+        assert(send(c, "OK", 2, 0) == 2);
         close(c);
     });
     std::atomic<bool> stop{false};
@@ -188,6 +189,21 @@ static void bounded_core_link()
     assert(hui::ps5::connect_core_with_key(port, key, &stop, 1000) == -1);
     stop.store(false);
     assert(hui::ps5::connect_core_with_key(port, "", &stop, 1000) == -1);
+
+    // Old cores close a v3 hello without admission. Latch refusal rather than
+    // repeatedly replacing sockets during an older core's active call.
+    std::thread old_core([&] {
+        const int c = accept(srv, nullptr, nullptr);
+        assert(c >= 0);
+        char hello[66];
+        assert(recv(c, hello, sizeof hello, MSG_WAITALL) == sizeof hello);
+        assert(hello[1] == VOICE_RELAY_VERSION && hello[1] != 2);
+        close(c);
+    });
+    bool refused = false;
+    assert(hui::ps5::connect_core_with_key(port, key, &stop, 1000, &refused) == -1);
+    old_core.join();
+    assert(refused);
 
     close(srv);
     // 3. Refused port returns -1 cleanly.

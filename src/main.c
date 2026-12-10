@@ -245,6 +245,7 @@ static void *watch_user(void *arg)
     (void)arg;
     for (;;) {
         sleep(2);
+        console_user_poll();
         check_user(console_effective_user());
         web_app_close_tick();
     }
@@ -473,10 +474,14 @@ int main(void)
     // their sign-in would be read from token-ffffffff. A minute, in case nobody ever shows.
 #ifdef __PROSPERO__
     int wait_for_real = 0;
+    console_user_poll();
     for (int i = 0; i < 60 && console_effective_user() < 0; i++) {
-        if (console_is_dummy(console_foreground_raw()))
+        if (console_is_dummy(console_foreground_raw())) {
             wait_for_real = 1;
+            status_note("Switch back to your console user to start Dcord.");
+        }
         sleep(1);
+        console_user_poll();
     }
 #endif
     BOOT_STEP("console user known");
@@ -494,6 +499,7 @@ int main(void)
             sleep(1);
             user = console_effective_user();
         }
+        if (wait_for_real) status_note(NULL);
         wait_for_real = 0;
 #endif
         // Every account switch and fresh sign-in, including a rejected token's retry.

@@ -507,7 +507,7 @@ static int accept_pair(int usb)
     if (framed) check_pending();
     assert(pending_slots[0].fd == -1);
     if (framed) assert(app_framed && audio_clients.app.fd == fds[0]);
-    if (usb && !framed && (usb != 2 || relay_client.fd == fds[0])) {
+    if (framed || (usb && (usb != 2 || relay_client.fd == fds[0]))) {
         char ack[2];
         assert(test_recv_deadline(fds[1], ack, sizeof ack, MSG_WAITALL) == 2 && memcmp(ack, "OK", 2) == 0);
     }
@@ -1410,7 +1410,7 @@ static void console_identity_handoff(void)
     console_user_test_name(99, CONSOLE_DUMMY_NAME, 1);
     console_user_test_name(1, "second-real", 1);
     for (unsigned role = MIC_APP; role <= MIC_RELAY; ++role) {
-        console_user_test_foreground(0);
+        console_user_test_foreground(0); console_user_poll();
         attached = 1; mute = deaf = system_mute = 0; route_picks(0, 0);
         int peer = accept_pair(role == MIC_APP ? 3 : 2);
         if (role == MIC_APP) app_controls();
@@ -1420,7 +1420,7 @@ static void console_identity_handoff(void)
         const uint32_t grant = mic_owner_unpack(control + 4);
         const uint8_t old_pcm[] = {'M',0,4,0,61,0,62,0};
         mic_count = 0;
-        console_user_test_foreground(99);
+        console_user_test_foreground(99); console_user_poll();
         assert(send(peer, old_pcm, sizeof old_pcm, 0) == sizeof old_pcm);
         if (role == MIC_APP) read_mic(); else relay_read();
         assert(mic_count == 2 && !console_mic.waiting && console_mic.generation == grant);
@@ -1430,7 +1430,7 @@ static void console_identity_handoff(void)
         // A partial old frame completes after B becomes effective: discard it.
         assert(send(peer, old_pcm, 5, 0) == 5);
         if (role == MIC_APP) read_mic(); else relay_read();
-        console_user_test_foreground(1);
+        console_user_test_foreground(1); console_user_poll();
         assert(send(peer, old_pcm + 5, sizeof old_pcm - 5, 0) == sizeof old_pcm - 5);
         if (role == MIC_APP) read_mic(); else relay_read();
         assert(!mic_count && console_mic.waiting == role && console_mic.generation == grant + 1);
@@ -1455,7 +1455,7 @@ static void console_identity_handoff(void)
         if (role == MIC_APP) read_mic(); else relay_read();
         attached = 0; external_select();
     }
-    console_user_test_foreground(0);
+    console_user_test_foreground(0); console_user_poll();
     console_mic_select();
 }
 
@@ -2948,6 +2948,26 @@ static void producer_versions(void)
             close(fds[1]);
         }
     }
+    // A v2 app/overlay arriving mid-call cannot replace v3's socket, revoke its
+    // grant, or change either route before its incompatible hello is rejected.
+    attached = 1; mute = deaf = system_mute = 0; route_picks(0, 0);
+    const int app = accept_pair(3);
+    app_controls();
+    const int app_fd = audio_clients.app.fd, input = input_fd, output = output_fd;
+    const mic_owner owner = console_mic;
+    for (int role = 0; role <= 2; role += 2) {
+        int fds[2]; assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        uint8_t hello[66]; memset(hello, '0', sizeof hello);
+        hello[0] = '@'; hello[1] = 2;
+        audio_pending p = {.fd=fds[0], .role=role, .at=now_ms()};
+        assert(send(fds[1], hello, sizeof hello, 0) == sizeof hello);
+        check_pending_one(&p);
+        assert(p.fd < 0 && audio_clients.app.fd == app_fd && relay_client.fd < 0);
+        assert(input_fd == input && output_fd == output);
+        assert(!memcmp(&owner, &console_mic, sizeof owner));
+        close(fds[1]);
+    }
+    close(app); read_mic(); attached = 0; external_select();
 }
 
 static void wave3_admission(void)
@@ -3099,7 +3119,7 @@ int main(void)
     // Host capture/mute tests start with a known real console owner.
     console_user_test_reset();
     console_user_test_name(0, "real", 1);
-    console_user_test_foreground(0);
+    console_user_test_foreground(0); console_user_poll();
     char directory[] = "/tmp/ps5-discord-pcm-test-XXXXXX";
     assert(mkdtemp(directory));
     const unsigned char raw[32] = {0};

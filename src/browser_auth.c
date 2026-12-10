@@ -73,24 +73,34 @@ static int take_reopen(void)
 #ifdef __PROSPERO__
 int sceSystemServiceLaunchWebBrowser(const char *, void *);
 
-// Opens Discord in the browser for the foreground user, whose id it stores.
+static int same_identity(int32_t owner, uint32_t identity)
+{
+    int32_t current;
+    uint32_t generation;
+    console_effective_snapshot(&current, &generation);
+    return current == owner && generation == identity;
+}
+
+// Opens Discord only for the account that requested this login.
 // The browser itself launches as the physical foreground user. Wait for the
 // real user instead of merely substituting their localstorage path.
-static int launch(int *user)
+static int launch(int32_t user, uint32_t identity)
 {
     for (;;) {
-        if (is_cancelled())
+        if (is_cancelled() || !same_identity(user, identity))
             return -1;
-        *user = console_foreground_raw();
-        if (!console_is_dummy(*user))
+        int32_t raw = console_foreground_raw();
+        if (!console_is_dummy(raw)) {
+            if (raw != user) return -1;
             break;
+        }
         status_note("Switch back to your console user to open Discord.");
         usleep(100000);
     }
-    int launched = *user >= 0 ?
+    int launched = user >= 0 && same_identity(user, identity) ?
         sceSystemServiceLaunchWebBrowser("https://discord.com/login", NULL) : -1;
     if (launched != 0)
-        LOG("browser login: launch failed (%x), user %x", (unsigned)launched, (unsigned)*user);
+        LOG("browser login: launch failed (%x), user %x", (unsigned)launched, (unsigned)user);
     else
         status_note("Opening Discord. Sign in, then close the browser to return here.");
     return launched == 0 ? 0 : -1;
@@ -109,9 +119,11 @@ int browser_auth_login(char *out, size_t cap)
     status_state("browser");
     status_note("Opening Discord. Sign in, then close the browser to return here.");
 #ifdef __PROSPERO__
-    int user = -1;
+    int32_t user;
+    uint32_t identity;
+    console_effective_snapshot(&user, &identity);
     take_reopen();
-    if (launch(&user) != 0) {
+    if (launch(user, identity) != 0) {
         status_note("Could not open Discord. Try browser login again.");
         goto done;
     }
@@ -124,14 +136,15 @@ int browser_auth_login(char *out, size_t cap)
     // No fork/watchdog: the main login thread owns this bounded polling loop.
     while (time(NULL) < deadline && !is_cancelled()) {
         for (int i = 0; i < 20 && !is_cancelled(); ++i) usleep(100000);
-        if (is_cancelled()) break;
+        if (is_cancelled() || !same_identity(user, identity)) break;
         if (console_is_dummy(console_foreground_raw())) {
+            status_note("Switch back to your console user to open Discord.");
             // Keep the pending reopen and the real user's storage untouched.
             deadline = time(NULL) + 600;
             continue;
         }
         if (take_reopen()) {
-            if (launch(&user) == 0) {
+            if (launch(user, identity) == 0) {
                 snprintf(path, sizeof path, "/user/home/%08x/webkit/shell/local/https_discord.com_0.localstorage",
                          (unsigned)user);
                 deadline = time(NULL) + 600;
@@ -149,7 +162,8 @@ int browser_auth_login(char *out, size_t cap)
         http_response response = http_request("GET", "/users/@me", NULL, token);
         cJSON *account = response.status == 200 && response.body ? cJSON_Parse(response.body) : NULL;
         const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(account, "id"));
-        if (id && *id && strspn(id, "0123456789") == strlen(id) && strlen(token) < cap && !is_cancelled()) {
+        if (id && *id && strspn(id, "0123456789") == strlen(id) && strlen(token) < cap && !is_cancelled() &&
+            same_identity(user, identity)) {
             snprintf(out, cap, "%s", token);
             result = 0;
         } else if (response.status == 401 || response.status == 403) {

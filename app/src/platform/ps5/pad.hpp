@@ -7,12 +7,13 @@
 #include "core/input.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
 
 namespace hui::ps5
 {
 
-// Reads every buffered sample of the core-selected user's controller each frame
+// Reads every buffered sample of the selected user's controller each frame
 // (scePadRead batches up to 64), so short taps survive long frames. Follows
 // ProsperoLight's radio_input.cpp.
 class Pad
@@ -23,7 +24,11 @@ class Pad
     Pad &operator=(const Pad &) = delete;
     ~Pad();
 
-    bool open(int user);
+    // Negative user selects the title's initial user; makes one attempt.
+    bool open(int user = -1);
+    // Follows a known core owner, otherwise preserves initial-user input.
+    // Failed attempts retry after one second; owner changes retry immediately.
+    void update_user(int core_user, std::int64_t now_us);
     void close();
     // Fills out with the samples read since the last call; returns the count.
     // Returns one disconnected sample if the pad is not open.
@@ -44,6 +49,8 @@ class Pad
   private:
     int handle_ = -1;
     int user_ = -1;
+    int retry_user_ = -2;
+    std::int64_t next_try_us_ = 0;
 
   public:
     int user() const

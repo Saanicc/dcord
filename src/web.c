@@ -753,12 +753,8 @@ static char *voice_json(void)
     if (!o)
         return NULL;
     int32_t console_user;
-    uint32_t generation, after;
-    do {
-        generation = console_identity_generation();
-        console_user = console_effective_user();
-        after = console_identity_generation();
-    } while (generation != after);
+    uint32_t generation;
+    console_effective_snapshot(&console_user, &generation);
     cJSON_AddNumberToObject(o, "console_user", console_user);
     cJSON_AddNumberToObject(o, "console_generation", generation);
     vau_route_status speaker, microphone;

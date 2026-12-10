@@ -703,12 +703,8 @@ static void relay_output_reset(void)
 static void console_mic_select(void)
 {
     int32_t user;
-    uint32_t before, identity;
-    do {
-        before = console_identity_generation();
-        user = console_effective_user();
-        identity = console_identity_generation();
-    } while (before != identity);
+    uint32_t identity;
+    console_effective_snapshot(&user, &identity);
     if (console_mic_identity_known &&
         (user != console_mic_user || identity != console_mic_identity_generation)) {
         // Same producer, new user: its queued old M frames must precede a close ACK.
@@ -998,6 +994,10 @@ static void check_pending_one(audio_pending *p)
     // Replacing a mic-owning socket would discard its only close-ACK path.
     if (!p->role && audio_clients.app.fd >= 0 &&
         (console_mic.owner == MIC_APP || console_mic.waiting == MIC_APP)) {
+        pending_drop(p); return;
+    }
+    // Version admission precedes socket replacement and every route/mic change.
+    if (framed && send(p->fd, "OK", 2, RELAY_SEND_FLAGS) != 2) {
         pending_drop(p); return;
     }
     int one = 1;

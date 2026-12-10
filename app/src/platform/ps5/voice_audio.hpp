@@ -36,7 +36,7 @@ class VoiceAudio
     ~VoiceAudio();
 
     // Capture waits for the core-published effective user and exclusive grant.
-    void start(int user);
+    void start();
     void stop();
 
     // Called once a frame. link: the core says connected. mic: call intent,

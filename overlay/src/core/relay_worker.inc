@@ -9,7 +9,7 @@ struct RelayWorker {
     std::uint32_t mic_generation=0,identity_generation=0,opened_identity=0;
     std::int32_t mic_user=-1,opened_user=-1;
     bool mic_ack_pending=false;
-    bool unavailable=false;
+    bool unavailable=false,protocol_refused=false;
     std::uint64_t mic_retry_at=0;
     voice_relay_parser parser{};
     RelayAudio audio;
@@ -173,17 +173,21 @@ struct RelayWorker {
             if(!flush())return false;
             auto n=fn<Recv>(RelayRecv)(fd,ack+have,2-have,MSG_DONTWAIT);
             if(n>0)have+=unsigned(n);
-            else if(!n)return false;
+            else if(!n){protocol_refused=true;return false;}
             else if(error()!=EAGAIN&&error()!=EWOULDBLOCK&&error()!=EINTR)return false;
             if(have<2){pollfd p{fd,short(POLLIN|(tx_len?POLLOUT:0)),0};fn<Poll>(RelayPoll)(&p,1,20);}
         }
-        if(have!=2||ack[0]!='O'||ack[1]!='K'||stop.load())return false;
+        if(have!=2||stop.load())return false;
+        if(ack[0]!='O'||ack[1]!='K'){protocol_refused=true;return false;}
         note("RELAY connected");return report();
     }
     void run(){
         note("RELAY thread start");last_log=now_ms();
         while(!stop.load()){
             if(fd<0){
+                // Protocol rejection is terminal for this injected worker.
+                // A newer core/overlay pair can start a new worker after update.
+                if(protocol_refused){usleep(20000);continue;}
                 if(!connect_core()){
                     if(fd>=0)close(fd);fd=-1;tx_len=0;
                     for(unsigned i=0;i<50&&!stop.load();i++)usleep(20000);

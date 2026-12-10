@@ -96,9 +96,10 @@ std::int64_t real_mono_ms()
 // Bounded non-blocking connect and framed hello send so a stalled loopback listener
 // never blocks the link thread or VoiceAudio::stop().
 int connect_core_with_key(std::uint16_t port, const std::string &key,
-                          const std::atomic<bool> *stop = nullptr, int timeout_ms = 2000)
+                          const std::atomic<bool> *stop = nullptr, int timeout_ms = 2000, bool *refused = nullptr)
 {
-    if (key.empty() || timeout_ms <= 0)
+    if (refused) *refused = false;
+    if (key.empty() || timeout_ms <= 0 || (stop && stop->load(std::memory_order_relaxed)))
         return -1;
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
@@ -212,13 +213,36 @@ int connect_core_with_key(std::uint16_t port, const std::string &key,
         close(fd);
         return -1;
     }
+    // Older cores reject v3 before taking ownership. Never fall back to v2:
+    // its controls cannot identify the capture user safely.
+    char ack[2]{};
+    std::size_t have = 0;
+    while (have < sizeof ack) {
+        if ((stop && stop->load(std::memory_order_relaxed)) || real_mono_ms() >= deadline) {
+            close(fd); return -1;
+        }
+        pollfd p{fd, POLLIN, 0};
+        const int ready = poll(&p, 1, 20);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) { close(fd); return -1; }
+        if (!ready) continue;
+        const ssize_t n = recv(fd, ack + have, sizeof ack - have, MSG_DONTWAIT);
+        if (n > 0) { have += static_cast<std::size_t>(n); continue; }
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (refused) *refused = true;
+        close(fd); return -1;
+    }
+    if (ack[0] != 'O' || ack[1] != 'K') {
+        if (refused) *refused = true;
+        close(fd); return -1;
+    }
     return fd;
 }
 
 // The core's audio socket on loopback; -1 when it is not listening (yet).
-int connect_core(std::uint16_t port, const std::atomic<bool> *stop = nullptr)
+int connect_core(std::uint16_t port, const std::atomic<bool> *stop, bool *refused)
 {
-    return connect_core_with_key(port, core_key(), stop, 2000);
+    return connect_core_with_key(port, core_key(), stop, 2000, refused);
 }
 
 void sleep_ms(std::uint32_t ms)
@@ -251,11 +275,10 @@ VoiceAudio::~VoiceAudio()
     stop();
 }
 
-void VoiceAudio::start(int user)
+void VoiceAudio::start()
 {
     if (started_)
         return;
-    (void)user; // User-bound capture starts only after a core identity command.
     mic_user_ = -1;
     mic_identity_generation_ = 0;
     std::signal(SIGPIPE, SIG_IGN); // a core that closes mid-write is an error, not a crash
@@ -438,6 +461,7 @@ void VoiceAudio::link_run()
 {
     int fd = -1;
     std::int64_t retry_at = 0;
+    bool refused = false;
     std::vector<std::uint8_t> out;     // mic bytes waiting for the socket (even length kept)
     voice_relay_parser parser{};
     std::size_t st_played = 0;
@@ -491,6 +515,7 @@ void VoiceAudio::link_run()
     {
         if (!want_link_.load(std::memory_order_relaxed))
         {
+            refused = false;
             if (fd >= 0)
             {
                 drop();
@@ -501,12 +526,13 @@ void VoiceAudio::link_run()
         }
         if (fd < 0)
         {
-            if (sys::monotonic_us() < retry_at)
+            if (refused || sys::monotonic_us() < retry_at)
             {
                 sleep_ms(50);
                 continue;
             }
-            fd = connect_core(kCorePort, &stop_);
+            fd = connect_core(kCorePort, &stop_, &refused);
+            if (refused) sys::log("[HUI] voice protocol refused; deferring until call ends");
             if (fd < 0)
             {
                 retry_at = sys::monotonic_us() + 500000;

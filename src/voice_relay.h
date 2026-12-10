@@ -5,10 +5,12 @@
 #include <stddef.h>
 #include <string.h>
 #define VOICE_RELAY_MAX 4096
-#define VOICE_RELAY_VERSION 2
+#define VOICE_RELAY_VERSION 3
 /* Shared by relay :9046 and framed app :9042 ("@", version byte, 64-byte key).
  * Relay uses the same hello; "#" + version + key declares non-console raw PCM.
- * C: flags bit 0 playback, bit 1 exclusive mic grant; LE32 revoke generation.
+ * Version 3 requires an OK admission reply before either peer opens audio.
+ * C: flags bit 0 playback, bit 1 exclusive mic grant; LE32 revoke generation,
+ * effective user and identity generation (12 bytes; version 2 used 4).
  * A: LE32 generation acknowledged after close or bounded close-failure retirement.
  * P/M: stereo playback / mono capture S16 PCM. S: relay port status.
  * T: relay -> core, three LE32 counters: underruns, primes, queued frames (5 s).

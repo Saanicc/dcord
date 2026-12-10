@@ -195,6 +195,10 @@ int main()
     assert(client.snapshot_.console_user == 17 && client.snapshot_.console_generation == 4);
     poll("ready", ",\"session\":1,\"console_user\":17,\"console_generation\":4");
     assert(client.snapshot_.console_user == 17 && client.snapshot_.console_generation == 4);
+    client.snapshot_.me.id = "old-account";
+    exchange(R"({"me":{"id":"new-account"},"version":1})", 200,
+             [&] { client.poll_chat(); });
+    assert(client.snapshot_.console_user == 17 && client.snapshot_.console_generation == 4);
     poll("ready", ",\"session\":1,\"console_user\":4294967295,\"console_generation\":4294967296");
     assert(client.snapshot_.console_user == -1 && client.snapshot_.console_generation == 0);
     poll("ready", ",\"session\":1,\"console_user\":17.5,\"console_generation\":4.5");
