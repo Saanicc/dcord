@@ -1,7 +1,7 @@
 # Dcord USB installer
 
 1. Copy one Dcord app zip (containing `PPSA99072/`) to the USB drive's root and connect it to PS5. Only one matching zip across USB drives is allowed.
-2. Start elfldr, then send `usb-installer.elf` with your payload loader to the console's port **9021**. Keep elfldr available: the installer uses it to start the installed core.
+2. Start elfldr, then send `dcord-installer.elf` with your payload loader to the console's port **9021**. Keep elfldr available: the installer uses it to start the installed core.
 3. Follow the progress page, which opens automatically in the PS5 browser. Reopen it manually at `http://127.0.0.1:9060/` while the installer is running. On success, open Dcord from the home screen. If registration is unavailable, refresh your launcher/ShadowMount to discover `/data/homebrew/PPSA99072`.
 
 The installer closes the Dcord app automatically and waits up to 15 seconds for its sandbox to close. If the close API is unavailable, fails, or times out, the page asks you to close Dcord and waits up to two minutes. It then asks the running core to quit through `/api/quit`, stages and checks the zip, swaps `/data/homebrew/PPSA99072`, sends the packaged core to local elfldr and waits up to 30 seconds for the matching version. Only then does it refresh registered artwork (preserving `param.json`) or try title registration for a new install.

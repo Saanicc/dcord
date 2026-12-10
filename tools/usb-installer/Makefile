@@ -25,7 +25,7 @@ SECTIONS := -ffunction-sections -fdata-sections -Wl,--gc-sections
 HARDEN := -fstack-protector-strong -Wformat -Wformat-security
 
 .PHONY: all test clean
-all: usb-installer.elf
+all: dcord-installer.elf
 
 build-ps5/%.o: %.c
 	@mkdir -p $(@D)
@@ -35,7 +35,7 @@ build-host/%.o: %.c
 	@mkdir -p $(@D)
 	$(HOST_CC) -std=gnu11 -g $(INCLUDES) -c -o $@ $<
 
-usb-installer.elf: main.c ui.c ui.h pkg.h $(PKG_SRC) $(PS5_DEP_OBJ) ../../src/update_guard.h Makefile
+dcord-installer.elf: main.c ui.c ui.h pkg.h $(PKG_SRC) $(PS5_DEP_OBJ) ../../src/update_guard.h Makefile
 	PS5_PAYLOAD_SDK=$(SDK) $(PS5_CC) $(WARN) $(HARDEN) -O2 $(SECTIONS) $(INCLUDES) -o $@ main.c ui.c $(PKG_SRC) $(PS5_DEP_OBJ) -lkernel_sys -lpthread -lSceSystemService
 
 test_pkg: test_pkg.c pkg.h $(PKG_SRC) $(HOST_DEP_OBJ) Makefile
@@ -49,4 +49,4 @@ test: test_pkg test_ui
 	./test_ui
 
 clean:
-	rm -rf usb-installer.elf test_pkg test_ui build-ps5 build-host
+	rm -rf dcord-installer.elf test_pkg test_ui build-ps5 build-host

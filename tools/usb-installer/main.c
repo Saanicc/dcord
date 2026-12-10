@@ -46,6 +46,7 @@ static char last_cause[768];
 
 #ifdef __PROSPERO__
 int sceSystemServiceLaunchWebBrowser(const char *, void *);
+int sceKernelSetProcessName(const char *name);
 #endif
 
 static void message(int toast, const char *fmt, ...)
@@ -719,6 +720,11 @@ static void *watchdog(void *arg)
 
 int main(void)
 {
+#ifdef __PROSPERO__
+    // elfldr names every payload "payload.elf"; payload managers list names ending in .elf,
+    // 19 characters at most (as the core's "dcord-core.elf").
+    sceKernelSetProcessName("dcord-installer.elf");
+#endif
     signal(SIGPIPE, SIG_IGN);
     pthread_t watchdog_thread;
     if (pthread_create(&watchdog_thread, NULL, watchdog, NULL) == 0)
