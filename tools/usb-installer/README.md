@@ -2,7 +2,7 @@
 
 1. Copy one Dcord app zip (containing `PPSA99072/`) to the USB drive's root and connect it to PS5. Only one matching zip across USB drives is allowed.
 2. Close Dcord. Start elfldr, then send `usb-installer.elf` with your payload loader to the console's port **9021**. Keep elfldr available: the installer uses it to start the installed core.
-3. Watch PS5 notifications. On success, open Dcord from the home screen. If registration is unavailable, refresh your launcher/ShadowMount to discover `/data/homebrew/PPSA99072`.
+3. Follow the progress page, which opens automatically in the PS5 browser. Reopen it manually at `http://127.0.0.1:9060/` while the installer is running. On success, open Dcord from the home screen. If registration is unavailable, refresh your launcher/ShadowMount to discover `/data/homebrew/PPSA99072`.
 
 The installer waits up to two minutes for Dcord to close, asks the running core to quit, stages and checks the zip, swaps `/data/homebrew/PPSA99072`, sends the packaged core to local elfldr and waits up to 30 seconds for the matching version. Only then does it refresh registered artwork (preserving `param.json`) or try title registration for a new install.
 
@@ -12,9 +12,11 @@ Staging uses `/data/homebrew/.PPSA99072.install`; backup uses `/data/homebrew/.P
 
 Logs: `/data/homebrew/.dcord-installer/installer.log`. Exit status: zero on success, nonzero on failure.
 
-## PS5 notifications
+## Browser progress and fallback notifications
 
-Notifications use `Dcord installer: ` except the final success message. Technical details stay in `installer.log`; staging, swapping, registration, core upload and cleanup have no separate notifications.
+The browser page shows each install step, unpacking percent, exact failure details and the last 40 log lines. After completion it stays available until you press Close or two minutes pass. Browser mode sends only `Dcord installer: follow the progress in the browser` and the final outcome notification.
+
+If the progress server or browser launch fails, the installer falls back to the existing plain notifications below, without waiting for the page to close. Notifications use `Dcord installer: ` except the final success message. Full technical details remain in `/data/homebrew/.dcord-installer/installer.log`.
 
 - `Found <zip file name> on USB`
 - `Close the Dcord app to continue` — shown once while waiting up to two minutes.
@@ -37,4 +39,4 @@ Failures produce exactly one final notification, after any rollback finishes:
 
 On a fresh install, completed rollback says `Nothing was installed.` instead of `Your previous version was restored.` Package discovery still considers only matching Dcord zips; an unrelated or malformed zip that does not match is reported as no Dcord zip found.
 
-Build with `make` here; SDK defaults to `../../.deps/ps5-payload-sdk`, overridable with `PS5_PAYLOAD_SDK=/absolute/path`. Dependencies use the root project's `../../.deps/src` sources. `make test` builds and runs package checks with host `cc` (`HOST_CC` overrides it). Neither target deploys anything.
+Build with `make` here; SDK defaults to `../../.deps/ps5-payload-sdk`, overridable with `PS5_PAYLOAD_SDK=/absolute/path`. Dependencies use the root project's `../../.deps/src` sources. `make test` builds and runs package and progress-page checks with host `cc` (`HOST_CC` overrides it). Neither target deploys anything.

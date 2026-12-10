@@ -35,14 +35,18 @@ build-host/%.o: %.c
 	@mkdir -p $(@D)
 	$(HOST_CC) -std=gnu11 -g $(INCLUDES) -c -o $@ $<
 
-usb-installer.elf: main.c pkg.h $(PKG_SRC) $(PS5_DEP_OBJ) ../../src/update_guard.h Makefile
-	PS5_PAYLOAD_SDK=$(SDK) $(PS5_CC) $(WARN) $(HARDEN) -O2 $(SECTIONS) $(INCLUDES) -o $@ main.c $(PKG_SRC) $(PS5_DEP_OBJ) -lkernel_sys
+usb-installer.elf: main.c ui.c ui.h pkg.h $(PKG_SRC) $(PS5_DEP_OBJ) ../../src/update_guard.h Makefile
+	PS5_PAYLOAD_SDK=$(SDK) $(PS5_CC) $(WARN) $(HARDEN) -O2 $(SECTIONS) $(INCLUDES) -o $@ main.c ui.c $(PKG_SRC) $(PS5_DEP_OBJ) -lkernel_sys -lpthread -lSceSystemService
 
 test_pkg: test_pkg.c pkg.h $(PKG_SRC) $(HOST_DEP_OBJ) Makefile
 	$(HOST_CC) $(WARN) -g $(SECTIONS) $(INCLUDES) -o $@ test_pkg.c $(PKG_SRC) $(HOST_DEP_OBJ)
 
-test: test_pkg
+test_ui: test_ui.c ui.c ui.h Makefile
+	$(HOST_CC) $(WARN) -g -pthread -o $@ test_ui.c ui.c
+
+test: test_pkg test_ui
 	./test_pkg
+	./test_ui
 
 clean:
-	rm -rf usb-installer.elf test_pkg build-ps5 build-host
+	rm -rf usb-installer.elf test_pkg test_ui build-ps5 build-host
