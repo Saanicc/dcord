@@ -42,7 +42,7 @@ namespace hui::ps5
 namespace
 {
 
-// Capture for the foreground console user: type 0 (voice),
+// Capture for the core-published effective console user: type 0 (voice),
 // 48 kHz, format 1 (S16 mono).
 constexpr int kPortType = 0;
 constexpr unsigned int kFrequency = 48000;
@@ -255,7 +255,9 @@ void VoiceAudio::start(int user)
 {
     if (started_)
         return;
-    user_ = user;
+    (void)user; // User-bound capture starts only after a core identity command.
+    mic_user_ = -1;
+    mic_identity_generation_ = 0;
     std::signal(SIGPIPE, SIG_IGN); // a core that closes mid-write is an error, not a crash
     stop_.store(false);
     mic_command_.store(256);
@@ -302,16 +304,22 @@ void VoiceAudio::mic_run()
 {
     int handle = -1;
     int opened_user = -1;
-    using Foreground = int (*)(int *);
-    Foreground foreground = nullptr;
-    bool foreground_attempted = false;
+    std::uint32_t opened_identity = 0;
     bool reported = false; // the first failure to open is logged, then only retried quietly
     std::int64_t retry_at = 0;
     std::int16_t grain[kGrainFrames];
     while (!stop_.load(std::memory_order_relaxed))
     {
-        const auto command = mic_command_.load(std::memory_order_acquire);
-        if (!(command & 2) || !want_mic_.load(std::memory_order_relaxed))
+        std::uint64_t command;
+        std::int32_t user;
+        std::uint32_t identity;
+        {
+            std::lock_guard<std::mutex> guard(mic_control_lock_);
+            command = mic_command_.load(std::memory_order_acquire);
+            user = mic_user_;
+            identity = mic_identity_generation_;
+        }
+        if (!(command & 2) || !want_mic_.load(std::memory_order_relaxed) || user < 0)
         {
             if (handle >= 0)
             {
@@ -323,18 +331,9 @@ void VoiceAudio::mic_run()
             sleep_ms(5);
             continue;
         }
-        if (!foreground_attempted) {
-            foreground_attempted = true;
-            if (const char *sandbox = sceKernelGetFsSandboxRandomWord()) {
-                const std::string path = std::string("/") + sandbox + "/common/lib/libSceUserService.sprx";
-                const int module = sceKernelLoadStartModule(path.c_str(), 0, nullptr, 0, nullptr, nullptr);
-                resolve(module, "libSceUserService.sprx", "sceUserServiceGetForegroundUser", foreground);
-            }
-        }
-        int user = user_;
-        if (foreground && foreground(&user) != 0) user = -1;
-        if (handle >= 0 && user != opened_user) {
+        if (handle >= 0 && (user != opened_user || identity != opened_identity)) {
             close_mic(handle);
+            retry_at = 0;
         }
         if (handle < 0)
         {
@@ -347,6 +346,7 @@ void VoiceAudio::mic_run()
             if (api.ok() && user >= 0)
                 handle = api.open(user, kPortType, 0, kGrainFrames, kFrequency, kFormatS16Mono);
             opened_user = user;
+            opened_identity = identity;
             if (handle < 0)
             {
                 if (!reported)
@@ -368,8 +368,11 @@ void VoiceAudio::mic_run()
             retry_at = sys::monotonic_us() + 1000000;
             continue;
         }
-        int current_user = -1;
-        if (foreground && (foreground(&current_user) != 0 || current_user != opened_user)) continue;
+        // A grant/identity update during blocking input makes this grain stale.
+        std::lock_guard<std::mutex> guard(mic_control_lock_);
+        if (mic_command_.load(std::memory_order_acquire) != command ||
+            mic_user_ != opened_user || mic_identity_generation_ != opened_identity ||
+            !want_mic_.load(std::memory_order_relaxed)) continue;
         double sum_sq = 0.0;
         for (const std::int16_t s : grain)
             sum_sq += static_cast<double>(s) * s;
@@ -399,8 +402,17 @@ int VoiceAudio::link_frame(std::uint8_t type, std::uint8_t flags, const std::uin
                           unsigned n, std::size_t &played)
 {
     if (type == 'C') {
-        if (n != 4) return 0;
+        if (n != 12) return 0; // Legacy controls lack a safe capture owner.
         if (!(flags & 1)) playback_.discard_buffered();
+        std::lock_guard<std::mutex> guard(mic_control_lock_);
+        const auto user = static_cast<std::int32_t>(mic_owner_unpack(data + 4));
+        const auto identity = mic_owner_unpack(data + 8);
+        if (user != mic_user_ || identity != mic_identity_generation_) {
+            mic_ring_.clear();
+            level_.store(0.0f, std::memory_order_relaxed);
+        }
+        mic_user_ = user;
+        mic_identity_generation_ = identity;
         mic_command_.store((std::uint64_t(mic_owner_unpack(data)) << 32) | (flags & 2),
                            std::memory_order_release);
     } else if (type == 'L') {
@@ -461,7 +473,10 @@ void VoiceAudio::link_run()
         // Unique local command: an earlier closed state must not satisfy this
         // barrier while a mic thread is still opening from an older grant.
         const std::uint64_t revoke = mic_owner_local_command(++disconnect_serial);
-        mic_command_.store(revoke, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> guard(mic_control_lock_);
+            mic_command_.store(revoke, std::memory_order_release);
+        }
         while (!mic_finished_.load(std::memory_order_acquire) &&
                mic_closed_.load(std::memory_order_acquire) != revoke)
             sleep_ms(1);

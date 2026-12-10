@@ -5,6 +5,7 @@
 //   remoteplay-use         the user Go Live runs as, in hex
 // The first pairing (remoteplay.bin/.txt, one per console) moves to its user on first use.
 #include "rp_pair.h"
+#include "console_user.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -121,7 +122,7 @@ int rp_users(rp_user *out, int max)
 
 int32_t rp_foreground(void)
 {
-    return -1;
+    return console_foreground_raw();
 }
 
 int rp_pair(int32_t user, const char *pin)
@@ -165,7 +166,6 @@ int rp_chiaki_ready(void)
 #include <chiaki/regist.h>
 
 int sceUserServiceInitialize(void *);
-int sceUserServiceGetForegroundUser(int32_t *);
 int sceUserServiceGetUserName(int32_t, char *, size_t);
 
 int rp_chiaki_ready(void)
@@ -202,9 +202,7 @@ static void *user_lib(void)
 
 int32_t rp_foreground(void)
 {
-    user_lib();
-    int32_t user = -1;
-    return sceUserServiceGetForegroundUser(&user) == 0 ? user : -1;
+    return console_foreground_raw();
 }
 
 static uint64_t account_of(int32_t user)

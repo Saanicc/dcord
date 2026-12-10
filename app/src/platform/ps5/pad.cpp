@@ -58,7 +58,6 @@ extern "C"
 {
     int sceUserServiceInitialize(const void *params);
     int sceUserServiceTerminate(void);
-    int sceUserServiceGetInitialUser(int *user);
     int scePadInit(void);
     int scePadOpen(int user, int type, int index, const void *parameters);
     int scePadRead(int handle, RawPadSample *samples, int count);
@@ -76,17 +75,19 @@ Pad::~Pad()
     close();
 }
 
-bool Pad::open()
+bool Pad::open(int user)
 {
+    if (user < 0)
+        return false;
+    close();
     const int init = sceUserServiceInitialize(nullptr);
     owns_user_service_ = init == 0;
     if (init != 0 && init != kAlreadyInitialized)
-        sys::log("[HUI] pad sceUserServiceInitialize=0x%08x", static_cast<unsigned>(init));
-    if (sceUserServiceGetInitialUser(&user_) != 0)
     {
-        sys::log("[HUI] pad no initial user");
+        sys::log("[HUI] pad sceUserServiceInitialize=0x%08x", static_cast<unsigned>(init));
         return false;
     }
+    user_ = user;
     const int pad_init = scePadInit();
     if (pad_init != 0)
         sys::log("[HUI] pad scePadInit=0x%08x", static_cast<unsigned>(pad_init));
@@ -161,6 +162,7 @@ void Pad::close()
         scePadClose(handle_);
     }
     handle_ = -1;
+    user_ = -1;
     if (owns_user_service_)
         sceUserServiceTerminate();
     owns_user_service_ = false;

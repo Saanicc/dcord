@@ -56,7 +56,7 @@ static void hook_diagnostics(){
     last_upd_ms=0;logs.clear();
 }
 static unsigned personal_opens,main_opens,closes, mic_opens;
-static int mic_close_failures, mic_open_result = 23;
+static int mic_close_failures, mic_open_result = 23, expected_mic_user = 7;
 static std::vector<std::uint8_t> sent;
 static int user_rc,foreground_user,personal_rc,main_rc;
 static int init(){return 0;}
@@ -103,7 +103,7 @@ static void ports(){
     r.close_audio();r.fd=-1;
 }
 static int mic_open(int user,int type,int index,unsigned grain,unsigned rate,unsigned format){
-    assert(user==foreground_user&&type==0&&index==0&&grain==256&&rate==48000&&format==1);
+    assert(user==expected_mic_user&&type==0&&index==0&&grain==256&&rate==48000&&format==1);
     ++mic_opens;return mic_open_result;
 }
 static int mic_close(int handle){
@@ -157,24 +157,28 @@ static void mic_ownership(){
     request.functions[AudioInClose]=reinterpret_cast<std::uintptr_t>(mic_close);
     foreground_user=7;user_rc=0;mic_opens=closes=0;mic_close_failures=0;sent.clear();
     assert(r.update_audio()&&mic_opens==0); // Default-closed before any core grant.
-    const std::uint8_t generation[]={9,0,0,0};
-    assert(RelayWorker::frame(&r,'C',2,generation,4));
+    std::uint8_t generation[]={9,0,0,0,7,0,0,0,1,0,0,0};
+    assert(RelayWorker::frame(&r,'C',2,generation,12));
     assert(r.update_audio()&&r.in==23&&mic_opens==1);
-    assert(RelayWorker::frame(&r,'C',0,generation,4));
+    // Physical foreground changes alone cannot disturb effective-owner capture.
+    foreground_user=99;
+    assert(r.update_audio()&&r.in==23&&mic_opens==1);
+    assert(RelayWorker::frame(&r,'C',0,generation,12));
     mic_close_failures=1;sent.clear();
     assert(r.update_audio()&&r.in==-1&&closes==2);
     assert(sent.size()==12&&sent[0]=='S'&&!(sent[1]&2));
     assert(sent[4]=='A'&&sent[8]==9); // ACK follows successful close, carries generation.
     sent.clear();assert(r.update_audio()&&sent.empty()&&mic_opens==1);
     assert(!RelayWorker::frame(&r,'C',2,nullptr,0)); // Legacy control cannot grant capture.
-    assert(RelayWorker::frame(&r,'C',2,generation,4));
+    assert(!RelayWorker::frame(&r,'C',2,generation,4));
+    assert(RelayWorker::frame(&r,'C',2,generation,12));
     assert(r.update_audio()&&r.in==23&&mic_opens==2);
     assert(r.close_audio()&&r.in==-1);
-    assert(RelayWorker::frame(&r,'C',2,generation,4));
+    assert(RelayWorker::frame(&r,'C',2,generation,12));
     assert(r.update_audio()&&r.in==23);
     mic_close_failures=-1;sent.clear();logs.clear();
     unsigned before=closes;
-    assert(RelayWorker::frame(&r,'C',0,generation,4));
+    assert(RelayWorker::frame(&r,'C',0,generation,12));
     assert(r.update_audio()&&r.in==-1&&closes==before+3);
     assert(sent.size()==12&&sent[4]=='A'&&sent[8]==9);
     assert(logs.back().find("treating as closed")!=std::string::npos);
@@ -190,15 +194,28 @@ static void mic_ownership(){
     r.reset_link();sent.clear();
     assert(!r.mic_ack_pending&&!r.mic_generation&&r.update_audio()&&sent.empty());
     // Real failed open reports unavailable; retry announces recovery on same link.
-    mic_open_result=-1;r.wanted=2;sent.clear();
+    mic_open_result=-1;assert(RelayWorker::frame(&r,'C',2,generation,12));sent.clear();
     assert(r.update_audio()&&r.unavailable&&r.in<0);
     const unsigned failed_opens=mic_opens;
     assert(!(r.wanted&2));
     mic_open_result=23;r.mic_retry_at=0;
     assert(r.update_audio()&&!r.unavailable&&r.in<0&&mic_opens==failed_opens);
     assert(r.update_audio()&&r.in<0&&mic_opens==failed_opens);
-    assert(RelayWorker::frame(&r,'C',2,generation,4));
+    assert(RelayWorker::frame(&r,'C',2,generation,12));
     assert(r.update_audio()&&r.in==23&&mic_opens==failed_opens+1);
+    // New core identity closes old AudioIn before opening the next owner.
+    expected_mic_user=8;generation[4]=8;generation[8]=2;
+    unsigned old_closes=closes;const unsigned old_opens=mic_opens;
+    assert(RelayWorker::frame(&r,'C',2,generation,12));
+    assert(r.update_audio()&&r.in==23&&closes==old_closes+1&&mic_opens==old_opens+1);
+    // Even a reused uid with a new generation reopens, dropping stale identity.
+    ++generation[8];old_closes=closes;
+    assert(RelayWorker::frame(&r,'C',2,generation,12));
+    assert(r.update_audio()&&closes==old_closes+1);
+    for(unsigned i=4;i<8;i++)generation[i]=255;
+    old_closes=closes;
+    assert(RelayWorker::frame(&r,'C',2,generation,12));
+    assert(r.update_audio()&&r.in<0&&closes==old_closes+1);
     r.wanted=0;assert(r.update_audio()&&r.in<0);
     r.fd=-1;
 }
@@ -215,6 +232,8 @@ static void teardown_result(){
     for(unsigned i=AudioOutInit;i<FunctionCount;i++)request.functions[i]=1;
     request.functions[RelayThreadCreate]=reinterpret_cast<std::uintptr_t>(create);
     worker.start();assert(!create_calls&&worker.started&&!worker.done.load());
+    RelayWorker no_raw_user;request.functions[UserGetForegroundUser]=0;
+    no_raw_user.start();assert(create_calls==1&&no_raw_user.started);
     request=saved;
     worker.done=true;join_result=-1;
     assert(!worker.finish()&&join_calls==1&&worker.started);

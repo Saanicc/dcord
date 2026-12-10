@@ -497,6 +497,8 @@ struct Update
 struct Snapshot
 {
     unsigned account = 0; // client generation, changes whenever account data is reset
+    std::int32_t console_user = -1; // core's effective console owner; never the managed dummy
+    std::uint32_t console_generation = 0;
     Connection connection = Connection::starting;
     bool reinstall_needed = false; // registered title differs from the installed package
     std::string status_message; // why we are starting or reconnecting, for the user

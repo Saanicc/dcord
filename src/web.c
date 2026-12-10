@@ -23,6 +23,7 @@
 #include "app_path.h"
 #include "chat.h"
 #include "core_key.h"
+#include "console_user.h"
 #include "gateway.h"
 #include "http.h"
 #include "log.h"
@@ -751,6 +752,15 @@ static char *voice_json(void)
     free(s);
     if (!o)
         return NULL;
+    int32_t console_user;
+    uint32_t generation, after;
+    do {
+        generation = console_identity_generation();
+        console_user = console_effective_user();
+        after = console_identity_generation();
+    } while (generation != after);
+    cJSON_AddNumberToObject(o, "console_user", console_user);
+    cJSON_AddNumberToObject(o, "console_generation", generation);
     vau_route_status speaker, microphone;
     vau_routes(&speaker, &microphone);
     const char *owner = speaker.effective;

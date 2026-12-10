@@ -1,6 +1,7 @@
 #include "status.h"
 #include "app_path.h"
 #include "core_key.h"
+#include "console_user.h"
 
 #include "build_config.h"
 #include "log.h"
@@ -220,7 +221,16 @@ void status_attempt(int n)
 char *status_json(int with_qr, cJSON *update)
 {
     int reinstall = reinstall_needed();
+    int32_t console_user;
+    uint32_t generation, after;
+    do {
+        generation = console_identity_generation();
+        console_user = console_effective_user();
+        after = console_identity_generation();
+    } while (generation != after);
     cJSON *j = cJSON_CreateObject();
+    cJSON_AddNumberToObject(j, "console_user", console_user);
+    cJSON_AddNumberToObject(j, "console_generation", generation);
     cJSON_AddBoolToObject(j, "reinstall_needed", reinstall);
     const char *key_error = core_key_error();
     if (*key_error) cJSON_AddStringToObject(j, "key_error", key_error);

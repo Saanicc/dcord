@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <pthread.h>
+#include <mutex>
 #define private public
 #include "../app/src/platform/ps5/voice_audio.hpp"
 #undef private
@@ -19,9 +20,18 @@ static bool close_fails, close_always_fails, read_fails, stop_during_input;
 static std::atomic<bool> input_entered{false};
 static unsigned close_logs;
 static int foreground_user = 7, last_open_user;
-static bool switch_user_during_read, foreground_missing;
+static bool switch_user_during_read;
 static unsigned foreground_resolutions, reads_before_revoke = 1;
 static int fake_foreground(int *user) { *user = foreground_user; return 0; }
+static void set_control(hui::ps5::VoiceAudio &mic, std::int32_t user,
+                        std::uint32_t identity = 1, std::uint8_t flags = 2)
+{
+    std::uint8_t control[12]{};
+    mic_owner_pack(control + 4, static_cast<std::uint32_t>(user));
+    mic_owner_pack(control + 8, identity);
+    std::size_t played = 0;
+    assert(mic.link_frame('C', flags, control, sizeof control, played));
+}
 static int fake_open(int user, int, int, unsigned, unsigned, unsigned)
 {
     last_open_user = user;
@@ -31,9 +41,9 @@ static int fake_input(int handle, void *buffer)
 {
     assert(handle == 17);
     ++reads;
-    std::fill_n(static_cast<std::int16_t *>(buffer), hui::ps5::VoiceAudio::kGrainFrames, foreground_user);
+    std::fill_n(static_cast<std::int16_t *>(buffer), hui::ps5::VoiceAudio::kGrainFrames, last_open_user);
     if (read_fails) return -1;
-    if (switch_user_during_read) { foreground_user = 9;switch_user_during_read = false;return 0; }
+    if (switch_user_during_read) { set_control(*active, 9, 2);switch_user_during_read = false;return 0; }
     if (stop_during_input) {
         input_entered.store(true);
         while (!active->stop_.load()) std::this_thread::yield();
@@ -66,7 +76,7 @@ namespace hui::ps5 {
 std::uintptr_t core_dlsym(const char *, const char *symbol) {
     if (std::strcmp(symbol, "sceUserServiceGetForegroundUser")) return 0;
     ++foreground_resolutions;
-    return foreground_missing ? 0 : reinterpret_cast<std::uintptr_t>(fake_foreground);
+    return reinterpret_cast<std::uintptr_t>(fake_foreground);
 }
 }
 static std::int64_t fake_now_us = 10000000;
@@ -94,10 +104,10 @@ static void selected_input_meter()
         auto &ctx = *static_cast<Context *>(opaque);
         return ctx.meter->link_frame(type, flags, data, n, *ctx.played);
     };
-    const std::uint8_t wire[] = {'C', 0, 4, 0, 1, 0, 0, 0, 'L', 0, 2, 0, 0, 128};
-    assert(voice_relay_feed(&parser, wire, 13, frame, &context));
+    const std::uint8_t wire[] = {'C', 0, 12, 0, 1, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 'L', 0, 2, 0, 0, 128};
+    assert(voice_relay_feed(&parser, wire, 21, frame, &context));
     assert(meter.mic_level() == 0.0f); // Incomplete LE16 waits for its last byte.
-    assert(voice_relay_feed(&parser, wire + 13, 1, frame, &context));
+    assert(voice_relay_feed(&parser, wire + 21, 1, frame, &context));
     const float half = 32768.0f / 65535.0f;
     assert(std::fabs(meter.mic_level() - half) < 0.00001f);
     meter.level_.store(0.0f); // The suspended mic loop must not erase core telemetry.
@@ -193,8 +203,8 @@ int main()
         hui::ps5::VoiceAudio audio;
         float before[4] = {1,1,1,1}, after[2] = {2,2}, out[4] = {};
         assert(audio.playback_.write(before, 2) == 2);
-        std::size_t played = 0; const std::uint8_t generation[4] = {};
-        assert(audio.link_frame('C', 0, generation, 4, played));
+        std::size_t played = 0; const std::uint8_t generation[12] = {};
+        assert(audio.link_frame('C', 0, generation, 12, played));
         assert(audio.playback_.write(after, 1) == 1);
         assert(audio.playback_.read(out, 2) == 1 && out[0] == 2);
     }
@@ -205,51 +215,50 @@ int main()
     mic.mic_run(); // User intent without core grant cannot open AudioIn.
     assert(!opens && !reads && !closes && !foreground_resolutions && mic.mic_finished_.load());
     mic.stop_.store(false); mic.mic_finished_.store(false); sleeps = 0;
-    mic.mic_command_.store(2);
+    set_control(mic, 7);
     close_fails = true;
     mic.mic_run();
     assert(opens == 1 && reads == 1 && closes == 2 && last_open_user == 7);
     assert(mic.mic_closed_.load() == (std::uint64_t{3} << 32) && mic.mic_finished_.load());
-    // R14-4: next capture uses current foreground user, never startup identity.
+    // Core effective identity selects capture even while raw foreground is dummy.
     foreground_user = 9;
     mic.stop_.store(false); mic.mic_finished_.store(false); mic.mic_closed_.store(256);
-    mic.mic_command_.store(2); opens = reads = closes = sleeps = 0;
+    set_control(mic, 7); opens = reads = closes = sleeps = 0;
     mic.mic_run();
-    assert(last_open_user == 9 && opens == 1);
+    assert(last_open_user == 7 && opens == 1 && !foreground_resolutions);
     // Account switch during a blocking input closes old handle before reopening new user.
     mic.mic_ring_.clear();
-    foreground_user = 7;switch_user_during_read = true;
+    foreground_user = 7;switch_user_during_read = true;reads_before_revoke = 3;
     mic.stop_.store(false);mic.mic_finished_.store(false);mic.mic_closed_.store(256);
-    mic.mic_command_.store(2);opens = reads = closes = sleeps = 0;
+    set_control(mic, 7);opens = reads = closes = sleeps = 0;
     mic.mic_run();
-    assert(opens == 2 && reads == 2 && closes == 2 && last_open_user == 9);
+    assert(opens == 2 && reads == 3 && closes == 2 && last_open_user == 9);
     std::int16_t switched[hui::ps5::VoiceAudio::kGrainFrames * 2];
     assert(mic.mic_ring_.pop(switched, std::size(switched)) == hui::ps5::VoiceAudio::kGrainFrames);
     for (auto i = 0; i < hui::ps5::VoiceAudio::kGrainFrames; ++i) assert(switched[i] == 9);
-    // Missing foreground symbol: attempt once, then capture with startup user.
-    foreground_missing = true;foreground_resolutions = 0;reads_before_revoke = 4;
-    mic.user_ = 11;
+    // Unknown identity never falls back to startup/raw user; legacy C fails closed.
     mic.stop_.store(false);mic.mic_finished_.store(false);mic.mic_closed_.store(256);
-    mic.mic_command_.store(2);opens = reads = closes = sleeps = 0;
+    set_control(mic, -1);opens = reads = closes = sleeps = 0;
     mic.mic_run();
-    assert(foreground_resolutions == 1 && last_open_user == 11 && opens == 1 && reads == 4);
-    assert(closes == 1 && mic.mic_closed_.load() == (std::uint64_t{3} << 32));
-    foreground_missing = false;reads_before_revoke = 1;
+    assert(!opens && !reads && !closes && !foreground_resolutions);
+    std::size_t played = 0;const std::uint8_t legacy[4] = {};
+    assert(!mic.link_frame('C', 2, legacy, sizeof legacy, played));
+    reads_before_revoke = 1;
     // Persistent failures still acknowledge revoke after exactly three attempts.
     mic.stop_.store(false); mic.mic_finished_.store(false); mic.mic_closed_.store(256);
-    mic.mic_command_.store(2); opens = reads = closes = sleeps = close_logs = 0;
+    set_control(mic, 7); opens = reads = closes = sleeps = close_logs = 0;
     close_always_fails = true;
     mic.mic_run();
     assert(opens == 1 && reads == 1 && closes == 3 && close_logs == 1);
     assert(mic.mic_closed_.load() == (std::uint64_t{3} << 32) && mic.mic_finished_.load());
     // A read error must retire the bad handle, never retry input on it.
     mic.stop_.store(false); mic.mic_finished_.store(false); mic.mic_closed_.store(256);
-    mic.mic_command_.store(2); opens = reads = closes = sleeps = close_logs = 0;
+    set_control(mic, 7); opens = reads = closes = sleeps = close_logs = 0;
     read_fails = true; mic.mic_run();
     assert(opens == 1 && reads == 1 && closes == 3 && close_logs == 1 && mic.mic_finished_.load());
     // Exercise stop()'s real pthread_join with a permanently failing close.
     mic.stop_.store(false); mic.mic_finished_.store(false); mic.mic_closed_.store(256);
-    mic.mic_command_.store(2); opens = reads = closes = sleeps = close_logs = 0;
+    set_control(mic, 7); opens = reads = closes = sleeps = close_logs = 0;
     read_fails = false; stop_during_input = true;
     assert(pthread_create(&mic.mic_thread_, nullptr, hui::ps5::VoiceAudio::mic_main, &mic) == 0);
     assert(pthread_create(&mic.link_thread_, nullptr, +[](void *) -> void * { return nullptr; }, nullptr) == 0);

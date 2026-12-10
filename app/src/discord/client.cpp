@@ -1366,6 +1366,12 @@ bool Client::take(Snapshot &out)
     return true;
 }
 
+std::int32_t Client::console_user()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return snapshot_.console_user;
+}
+
 void Client::publish()
 {
     snapshot_.account = account_;
@@ -1757,6 +1763,15 @@ void Client::poll_state()
         // Requests queued under the previous account must not run as the next one.
         std::erase_if(queue_, [](const Request &r) { return account_owned(r.kind); });
     }
+    // After account resets: user-bound resources must wait for the core's real owner.
+    const double console_user = num(state, "console_user", -1.0);
+    const double console_generation = num(state, "console_generation", 0.0);
+    snapshot_.console_user = console_user >= 0 && console_user <= std::numeric_limits<std::int32_t>::max() &&
+                                     std::floor(console_user) == console_user
+                                 ? static_cast<std::int32_t>(console_user) : -1;
+    snapshot_.console_generation = console_generation >= 0 && console_generation <= std::numeric_limits<std::uint32_t>::max() &&
+                                           std::floor(console_generation) == console_generation
+                                       ? static_cast<std::uint32_t>(console_generation) : 0;
     snapshot_.reinstall_needed = flag(state, "reinstall_needed", false);
     if (s == "stopped") // Discord ended the session for good: say why, not a spinner
     {

@@ -189,7 +189,18 @@ int main()
         assert(login.snapshot_.login_note == "No core key: /app0/control.key missing or short");
         hui::ps5::fixture_key.assign(64, 'a');
     }
-    poll("ready", ",\"session\":1");
+    poll("starting", ",\"session\":1,\"console_user\":-1,\"console_generation\":0");
+    assert(client.snapshot_.console_user == -1 && client.snapshot_.console_generation == 0);
+    poll("ready", ",\"session\":1,\"console_user\":17,\"console_generation\":4");
+    assert(client.snapshot_.console_user == 17 && client.snapshot_.console_generation == 4);
+    poll("ready", ",\"session\":1,\"console_user\":17,\"console_generation\":4");
+    assert(client.snapshot_.console_user == 17 && client.snapshot_.console_generation == 4);
+    poll("ready", ",\"session\":1,\"console_user\":4294967295,\"console_generation\":4294967296");
+    assert(client.snapshot_.console_user == -1 && client.snapshot_.console_generation == 0);
+    poll("ready", ",\"session\":1,\"console_user\":17.5,\"console_generation\":4.5");
+    assert(client.snapshot_.console_user == -1 && client.snapshot_.console_generation == 0);
+    poll("ready", ",\"session\":1"); // older cores cannot select a user-bound resource
+    assert(client.snapshot_.console_user == -1 && client.snapshot_.console_generation == 0);
     client.snapshot_.me.id = "same-user";
     client.snapshot_.voice.state = discord::VoiceState::connected;
     client.snapshot_.voice.channel_id = "old-call";

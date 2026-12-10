@@ -2,6 +2,7 @@
 // Real engine sockets: authenticated priority and legacy-client lifetime.
 #include "../src/core_key.h"
 #include "../src/voice_audio.h"
+#include "../src/console_user_test.h"
 #include "../src/voice.h"
 #include "../src/ws.h"
 #include <arpa/inet.h>
@@ -1269,8 +1270,10 @@ static void relay_transports(void)
     for (unsigned i = 0; i < 2 * VAU_FRAME; ++i) pcm[i] = (int16_t)i;
     int app = accept_pair(3);
     app_controls();
-    uint8_t command[8];
-    assert(test_recv_deadline(app, command, 8, MSG_WAITALL) == 8 && command[0] == 'C' && (command[1] & 2) == 2);
+    uint8_t command[16];
+    assert(test_recv_deadline(app, command, 16, MSG_WAITALL) == 16 && command[0] == 'C' && (command[1] & 2) == 2);
+    assert(command[2] == 12 && mic_owner_unpack(command + 8) == 0);
+    assert(mic_owner_unpack(command + 12) == console_identity_generation());
     // Automatic must clear both staged and wholly unsent framed app playback.
     out_push(pcm);
     assert(app_queue('P', 0, pcm, sizeof pcm) && app_tx_len == sizeof pcm + 4);
@@ -1278,12 +1281,12 @@ static void relay_transports(void)
     assert(!out_len && !app_tx_len && input_owner == ROUTE_APP && output_owner == ROUTE_APP);
     uint8_t wire[4096];
     assert(input_fd == relay_client.fd && output_fd == relay_client.fd);
-    assert(test_recv_deadline(relay, wire, 8, MSG_WAITALL) == 8 && wire[0] == 'C' && wire[1] == 1);
+    assert(test_recv_deadline(relay, wire, 16, MSG_WAITALL) == 16 && wire[0] == 'C' && wire[1] == 1);
     assert(!mic_owner_granted(&console_mic, MIC_RELAY));
     int extra = accept_pair(2);
     assert(test_recv_deadline(extra, wire, sizeof wire, MSG_DONTWAIT) == 0); close(extra);
     app_controls();
-    assert(test_recv_deadline(app, command, 8, MSG_WAITALL) == 8 && command[0] == 'C' && (command[1] & 2) == 0);
+    assert(test_recv_deadline(app, command, 16, MSG_WAITALL) == 16 && command[0] == 'C' && (command[1] & 2) == 0);
     const uint32_t generation = console_mic.generation;
     // App stays connected but suspended. Repeated ticks cannot create overlap.
     for (int i = 0; i < 100; ++i) { app_controls(); relay_controls(); }
@@ -1298,17 +1301,17 @@ static void relay_transports(void)
     assert(console_mic.waiting == MIC_APP);
     assert(send(app, app_ack + 3, 5, 0) == 5); read_mic(); app_controls();
     relay_controls(); relay_flush();
-    assert(test_recv_deadline(relay, wire, 8, MSG_WAITALL) == 8 && wire[0] == 'C' && wire[1] == 3);
+    assert(test_recv_deadline(relay, wire, 16, MSG_WAITALL) == 16 && wire[0] == 'C' && wire[1] == 3);
     assert(mic_owner_granted(&console_mic, MIC_RELAY));
 
     // Deafen revokes both directions; undeafen must complete the close barrier.
     deaf = 1; external_select(); relay_controls(); relay_flush();
-    assert(test_recv_deadline(relay, wire, 8, MSG_WAITALL) == 8 && wire[1] == 0);
+    assert(test_recv_deadline(relay, wire, 16, MSG_WAITALL) == 16 && wire[1] == 0);
     uint8_t closed[8] = {'A',0,4,0};
     mic_owner_pack(closed + 4, console_mic.generation);
     assert(send(relay, closed, 8, 0) == 8); relay_read();
     deaf = 0; external_select(); relay_controls(); relay_flush();
-    assert(test_recv_deadline(relay, wire, 8, MSG_WAITALL) == 8 && wire[1] == 3);
+    assert(test_recv_deadline(relay, wire, 16, MSG_WAITALL) == 16 && wire[1] == 3);
 
     // BT->relay selection drains a partial old M frame, including its remainder.
     route_picks(1, 3); // Unavailable BT falls back to relay.
@@ -1318,7 +1321,7 @@ static void relay_transports(void)
     vau_ext_mic(VAU_EXT_BT, bt_mic, 2); read_ext_mic();
     assert(mic_count == 2 && mic[mic_head] == 51 && console_mic.waiting == MIC_RELAY);
     relay_controls(); relay_flush();
-    assert(test_recv_deadline(relay, wire, 8, MSG_WAITALL) == 8 && wire[1] == 1);
+    assert(test_recv_deadline(relay, wire, 16, MSG_WAITALL) == 16 && wire[1] == 1);
     const uint8_t stale_mic[] = {'M',0,4,0,9,0,9,0};
     assert(send(relay, stale_mic, 5, 0) == 5);
     route_picks(1, 1);
@@ -1327,7 +1330,7 @@ static void relay_transports(void)
     mic_owner_pack(closed + 4, console_mic.generation);
     assert(send(relay, closed, 8, 0) == 8); relay_read();
     relay_controls(); relay_flush();
-    assert(test_recv_deadline(relay, wire, 8, MSG_WAITALL) == 8 && wire[1] == 3);
+    assert(test_recv_deadline(relay, wire, 16, MSG_WAITALL) == 16 && wire[1] == 3);
     vau_ext_release(VAU_EXT_BT);
 
     partial_fd = relay_client.fd; partial_left = 3;
@@ -1343,10 +1346,10 @@ static void relay_transports(void)
     (void)vau_ext_acquire(VAU_EXT_BT); route_picks(3, 1);
     assert(relay_tx_len == 1 + sizeof pcm);
     partial_left = 8192; relay_controls(); relay_flush(); partial_fd = -1;
-    assert(test_recv_deadline(relay, wire, 12 + sizeof pcm, MSG_WAITALL) == 12 + sizeof pcm);
+    assert(test_recv_deadline(relay, wire, 20 + sizeof pcm, MSG_WAITALL) == 20 + sizeof pcm);
     assert(wire[0] == 'P' && wire[4 + sizeof pcm] == 'C' && wire[5 + sizeof pcm] == 2);
     route_picks(1, 1); vau_ext_release(VAU_EXT_BT); relay_controls(); relay_flush();
-    assert(test_recv_deadline(relay, wire, 8, MSG_WAITALL) == 8 && wire[1] == 3);
+    assert(test_recv_deadline(relay, wire, 16, MSG_WAITALL) == 16 && wire[1] == 3);
 
     // Fragmented mic plus unknown type stays aligned under exclusive ownership.
     mic_count = 0;
@@ -1363,7 +1366,7 @@ static void relay_transports(void)
     const uint8_t unavailable[] = {'S',5,0,0};
     assert(send(relay, unavailable, 4, 0) == 4); relay_read(); external_select();
     app_controls(); relay_controls(); relay_flush();
-    assert(test_recv_deadline(relay, wire, 8, MSG_WAITALL) == 8 && wire[1] == 1);
+    assert(test_recv_deadline(relay, wire, 16, MSG_WAITALL) == 16 && wire[1] == 1);
     assert(console_mic.waiting == MIC_RELAY && !mic_owner_granted(&console_mic, MIC_APP));
     uint8_t ack[8] = {'A',0,4,0};
     mic_owner_pack(ack + 4, console_mic.generation - 1);
@@ -1374,7 +1377,7 @@ static void relay_transports(void)
     assert(console_mic.waiting == MIC_RELAY);
     assert(send(relay, ack + 3, 5, 0) == 5); relay_read(); app_controls();
     // Drain any revoke generation update before the grant.
-    do { assert(test_recv_deadline(app, command, 8, MSG_WAITALL) == 8 && command[0] == 'C'); } while (!(command[1] & 2));
+    do { assert(test_recv_deadline(app, command, 16, MSG_WAITALL) == 16 && command[0] == 'C'); } while (!(command[1] & 2));
     assert(mic_owner_granted(&console_mic, MIC_APP));
     // Confirmed peer exit, unlike suspension, cannot strand the barrier.
     close(app); read_mic();
@@ -1383,12 +1386,12 @@ static void relay_transports(void)
     const uint8_t healthy[] = {'S',3,0,0};
     assert(send(relay, healthy, 4, 0) == 4); relay_read(); external_select();
     relay_controls(); relay_flush();
-    assert(test_recv_deadline(relay, wire, 8, MSG_WAITALL) == 8 && wire[1] == 3);
+    assert(test_recv_deadline(relay, wire, 16, MSG_WAITALL) == 16 && wire[1] == 3);
     app = accept_pair(3); app_controls();
-    assert(test_recv_deadline(app, command, 8, MSG_WAITALL) == 8 && (command[1] & 2) == 0);
+    assert(test_recv_deadline(app, command, 16, MSG_WAITALL) == 16 && (command[1] & 2) == 0);
     close(relay); relay_read(); app_controls();
     assert(relay_client.fd == -1 && input_fd == audio_clients.app.fd && output_fd == audio_clients.app.fd);
-    assert(test_recv_deadline(app, command, 8, MSG_WAITALL) == 8 && (command[1] & 2) == 2);
+    assert(test_recv_deadline(app, command, 16, MSG_WAITALL) == 16 && (command[1] & 2) == 2);
     unsigned before = st_out_bytes;
     out_push(pcm); out_flush();
     assert(st_out_bytes == before + sizeof pcm);
@@ -1401,11 +1404,66 @@ static void relay_transports(void)
     attached = 0; external_select();
 }
 
+// Identity handoff uses the same close/ACK barrier even when producer stays selected.
+static void console_identity_handoff(void)
+{
+    console_user_test_name(99, CONSOLE_DUMMY_NAME, 1);
+    console_user_test_name(1, "second-real", 1);
+    for (unsigned role = MIC_APP; role <= MIC_RELAY; ++role) {
+        console_user_test_foreground(0);
+        attached = 1; mute = deaf = system_mute = 0; route_picks(0, 0);
+        int peer = accept_pair(role == MIC_APP ? 3 : 2);
+        if (role == MIC_APP) app_controls();
+        uint8_t control[16];
+        assert(test_recv_deadline(peer, control, sizeof control, MSG_WAITALL) == sizeof control);
+        assert(control[1] & 2);
+        const uint32_t grant = mic_owner_unpack(control + 4);
+        const uint8_t old_pcm[] = {'M',0,4,0,61,0,62,0};
+        mic_count = 0;
+        console_user_test_foreground(99);
+        assert(send(peer, old_pcm, sizeof old_pcm, 0) == sizeof old_pcm);
+        if (role == MIC_APP) read_mic(); else relay_read();
+        assert(mic_count == 2 && !console_mic.waiting && console_mic.generation == grant);
+        if (role == MIC_APP) app_controls(); else { relay_controls(); relay_flush(); }
+        alive(peer); // A -> dummy leaves uid, generation, grant and session untouched.
+
+        // A partial old frame completes after B becomes effective: discard it.
+        assert(send(peer, old_pcm, 5, 0) == 5);
+        if (role == MIC_APP) read_mic(); else relay_read();
+        console_user_test_foreground(1);
+        assert(send(peer, old_pcm + 5, sizeof old_pcm - 5, 0) == sizeof old_pcm - 5);
+        if (role == MIC_APP) read_mic(); else relay_read();
+        assert(!mic_count && console_mic.waiting == role && console_mic.generation == grant + 1);
+        if (role == MIC_APP) app_controls(); else { relay_controls(); relay_flush(); }
+        assert(test_recv_deadline(peer, control, sizeof control, MSG_WAITALL) == sizeof control);
+        assert(!(control[1] & 2) && mic_owner_unpack(control + 8) == 1);
+        // Old queued PCM before the close ACK cannot cross into B's encoder.
+        assert(send(peer, old_pcm, sizeof old_pcm, 0) == sizeof old_pcm);
+        if (role == MIC_APP) read_mic(); else relay_read();
+        assert(!mic_count && console_mic.waiting == role);
+        uint8_t ack[] = {'A',0,4,0,0,0,0,0};
+        mic_owner_pack(ack + 4, console_mic.generation);
+        assert(send(peer, ack, sizeof ack, 0) == sizeof ack);
+        if (role == MIC_APP) read_mic(); else relay_read();
+        if (role == MIC_APP) app_controls(); else { relay_controls(); relay_flush(); }
+        assert(test_recv_deadline(peer, control, sizeof control, MSG_WAITALL) == sizeof control);
+        assert((control[1] & 2) && mic_owner_granted(&console_mic, role));
+        assert(send(peer, old_pcm, sizeof old_pcm, 0) == sizeof old_pcm);
+        if (role == MIC_APP) read_mic(); else relay_read();
+        assert(mic_count == 2);
+        close(peer);
+        if (role == MIC_APP) read_mic(); else relay_read();
+        attached = 0; external_select();
+    }
+    console_user_test_foreground(0);
+    console_mic_select();
+}
+
 static unsigned pressure_controls, pressure_audio;
 static int pressure_frame(void *context, uint8_t type, uint8_t flags, const uint8_t *data, unsigned n)
 {
     (void)context; (void)flags;
-    if (type == 'C') { assert(n == 4); ++pressure_controls; }
+    if (type == 'C') { assert(n == 12); ++pressure_controls; }
     else {
         assert(type == 'P' && n == 512); ++pressure_audio;
         for (unsigned i = 0; i < n; ++i) assert(data[i] == 0x5a);
@@ -1420,8 +1478,8 @@ static void transport_backpressure(void)
         attached = 1; mute = deaf = system_mute = 0; route_picks(0, 0);
         int peer = accept_pair(role == MIC_APP ? 3 : 2);
         if (role == MIC_APP) app_controls();
-        uint8_t control[8];
-        assert(test_recv_deadline(peer, control, 8, MSG_WAITALL) == 8 && (control[1] & 2));
+        uint8_t control[16];
+        assert(test_recv_deadline(peer, control, 16, MSG_WAITALL) == 16 && (control[1] & 2));
         int fd = role == MIC_APP ? audio_clients.app.fd : relay_client.fd;
         uint8_t pcm[512]; memset(pcm, 0x5a, sizeof pcm);
         assert(role == MIC_APP ? app_queue('P', 0, pcm, sizeof pcm) : relay_queue('P', 0, pcm, sizeof pcm));
@@ -1430,10 +1488,11 @@ static void transport_backpressure(void)
         uint8_t prefix[3]; assert(test_recv_deadline(peer, prefix, 3, MSG_WAITALL) == 3);
         // Queue far more than 32 KiB without reading or allowing another write.
         // Overflow must discard whole playback frames, never the control socket.
-        uint8_t generation[4]; mic_owner_pack(generation, console_mic.generation);
+        uint8_t generation[12]; int32_t user; uint32_t identity;
+        console_identity_control(generation, &user, &identity);
         for (unsigned i = 0; i < 160; ++i) {
             assert(role == MIC_APP ? app_queue('P', 0, pcm, sizeof pcm) : relay_queue('P', 0, pcm, sizeof pcm));
-            if (i == 20) assert(role == MIC_APP ? app_queue('C', 2, generation, 4) : relay_queue('C', 3, generation, 4));
+            if (i == 20) assert(role == MIC_APP ? app_queue('C', 2, generation, 12) : relay_queue('C', 3, generation, 12));
             assert((role == MIC_APP ? audio_clients.app.fd : relay_client.fd) == fd);
             assert(mic_owner_granted(&console_mic, role));
         }
@@ -1458,7 +1517,7 @@ static void transport_backpressure(void)
             mute = 0; external_select();
             peer = accept_pair(role == MIC_APP ? 3 : 2);
             if (role == MIC_APP) app_controls();
-            assert(test_recv_deadline(peer, control, 8, MSG_WAITALL) == 8 && (control[1] & 2));
+            assert(test_recv_deadline(peer, control, 16, MSG_WAITALL) == 16 && (control[1] & 2));
             fd = role == MIC_APP ? audio_clients.app.fd : relay_client.fd;
             if (protocol_error) {
                 const uint8_t invalid[] = {'M',0,1,16}; // Length 4097.
@@ -1484,14 +1543,14 @@ static void external_mic_handoff(void)
         vau_ext_owner owner = choice == 3 ? VAU_EXT_BT : VAU_EXT_USB;
         attached = 1; mute = deaf = system_mute = 0; route_picks(1, 1);
         int app = accept_pair(3); app_controls();
-        uint8_t command[8];
-        assert(test_recv_deadline(app, command, 8, MSG_WAITALL) == 8 && (command[1] & 2) == 2);
+        uint8_t command[16];
+        assert(test_recv_deadline(app, command, 16, MSG_WAITALL) == 16 && (command[1] & 2) == 2);
         (void)vau_ext_acquire(owner); route_picks(1, (int)choice);
         assert(input_owner == (int)owner && console_mic.waiting == MIC_APP);
         int relay = accept_pair(2);
-        assert(test_recv_deadline(relay, command, 8, MSG_WAITALL) == 8 && !(command[1] & 2));
+        assert(test_recv_deadline(relay, command, 16, MSG_WAITALL) == 16 && !(command[1] & 2));
         app_controls();
-        assert(test_recv_deadline(app, command, 8, MSG_WAITALL) == 8 && !(command[1] & 2));
+        assert(test_recv_deadline(app, command, 16, MSG_WAITALL) == 16 && !(command[1] & 2));
         assert(!mic_owner_granted(&console_mic, MIC_APP) && !mic_owner_granted(&console_mic, MIC_RELAY));
         const int16_t samples[] = {61,62}; mic_count = 0;
         vau_ext_mic(owner, samples, 2); read_ext_mic();
@@ -1757,8 +1816,8 @@ static void universal_mute(void)
         assert(cJSON_IsTrue(cJSON_GetObjectItem(state, "mute")) == user_mute);
         cJSON_Delete(state);
         relay_controls(); relay_flush();
-        uint8_t wire[8];
-        assert(test_recv_deadline(fds[1], wire, sizeof wire, MSG_WAITALL) == 8);
+        uint8_t wire[16];
+        assert(test_recv_deadline(fds[1], wire, sizeof wire, MSG_WAITALL) == 16);
         assert(wire[0] == 'C' && wire[1] == 1); // Speaker stays on, mic off.
         assert(relay_frame(NULL, 'A', 0, wire + 4, 4));
         system_mute_update(1);
@@ -1770,7 +1829,7 @@ static void universal_mute(void)
         assert((request.mute || request.system_mute) == user_mute);
         relay_controls(); relay_flush();
         if (!user_mute) {
-            assert(test_recv_deadline(fds[1], wire, sizeof wire, MSG_WAITALL) == 8);
+            assert(test_recv_deadline(fds[1], wire, sizeof wire, MSG_WAITALL) == 16);
             assert(wire[0] == 'C' && wire[1] == 3);
         } else {
             assert(test_recv_deadline(fds[1], wire, sizeof wire, MSG_DONTWAIT) == -1);
@@ -2836,7 +2895,7 @@ static void wave3_audio_lifetime(void)
     vau_set_flags(1, 1);
     assert(!out_len && !ext_out.count && !peers[0].fifo.count);
     assert(peers[0].used && peers[0].ssrc == 42);
-    assert(relay_tx_len == 8 && relay_tx[0] == 'C' && !(relay_tx[1] & 1));
+    assert(relay_tx_len == 16 && relay_tx[0] == 'C' && !(relay_tx[1] & 1));
     vau_set_flags(1, 0);
     const uint8_t key_bytes[32] = {};
     ext_mic_count = 5;ext_mic_head = 7;
@@ -3037,6 +3096,10 @@ static void missing_key_recovery(void)
 
 int main(void)
 {
+    // Host capture/mute tests start with a known real console owner.
+    console_user_test_reset();
+    console_user_test_name(0, "real", 1);
+    console_user_test_foreground(0);
     char directory[] = "/tmp/ps5-discord-pcm-test-XXXXXX";
     assert(mkdtemp(directory));
     const unsigned char raw[32] = {0};
@@ -3072,6 +3135,7 @@ int main(void)
     directional_resets();
     controller_picks();
     relay_transports();
+    console_identity_handoff();
     transport_backpressure();
     external_mic_handoff();
     relay_picks();

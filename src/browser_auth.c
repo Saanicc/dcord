@@ -1,5 +1,6 @@
 #include "browser_auth.h"
 #include "browser_storage.h"
+#include "console_user.h"
 #include "http.h"
 #include "gateway.h"
 #include "log.h"
@@ -70,28 +71,28 @@ static int take_reopen(void)
 }
 
 #ifdef __PROSPERO__
-int sceUserServiceInitialize(void *);
-int sceUserServiceTerminate(void);
-int sceUserServiceGetForegroundUser(int *);
 int sceSystemServiceLaunchWebBrowser(const char *, void *);
 
-#define USER_SERVICE_ALREADY_INITIALIZED 0x80960003 // PS4 SDK numbering
-
 // Opens Discord in the browser for the foreground user, whose id it stores.
+// The browser itself launches as the physical foreground user. Wait for the
+// real user instead of merely substituting their localstorage path.
 static int launch(int *user)
 {
-    int init = sceUserServiceInitialize(NULL);
-    if (init != 0 && (unsigned)init != USER_SERVICE_ALREADY_INITIALIZED) {
-        LOG("browser login: UserService init failed (%x)", (unsigned)init);
-        return -1;
+    for (;;) {
+        if (is_cancelled())
+            return -1;
+        *user = console_foreground_raw();
+        if (!console_is_dummy(*user))
+            break;
+        status_note("Switch back to your console user to open Discord.");
+        usleep(100000);
     }
-    int user_result = sceUserServiceGetForegroundUser(user);
-    int launched = user_result == 0 && *user >= 0 ?
+    int launched = *user >= 0 ?
         sceSystemServiceLaunchWebBrowser("https://discord.com/login", NULL) : -1;
-    if (init == 0) // someone else's initialisation stays theirs
-        sceUserServiceTerminate();
     if (launched != 0)
-        LOG("browser login: launch failed (%x), user lookup (%x)", (unsigned)launched, (unsigned)user_result);
+        LOG("browser login: launch failed (%x), user %x", (unsigned)launched, (unsigned)*user);
+    else
+        status_note("Opening Discord. Sign in, then close the browser to return here.");
     return launched == 0 ? 0 : -1;
 }
 #endif
@@ -124,6 +125,11 @@ int browser_auth_login(char *out, size_t cap)
     while (time(NULL) < deadline && !is_cancelled()) {
         for (int i = 0; i < 20 && !is_cancelled(); ++i) usleep(100000);
         if (is_cancelled()) break;
+        if (console_is_dummy(console_foreground_raw())) {
+            // Keep the pending reopen and the real user's storage untouched.
+            deadline = time(NULL) + 600;
+            continue;
+        }
         if (take_reopen()) {
             if (launch(&user) == 0) {
                 snprintf(path, sizeof path, "/user/home/%08x/webkit/shell/local/https_discord.com_0.localstorage",

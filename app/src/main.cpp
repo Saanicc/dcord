@@ -341,11 +341,10 @@ int main()
     };
 
     ps5::Pad pad;
-    pad.open();
     InputTracker tracker;
     ps5::Ime ime;
     art.keyboard_close = [&] { return ime.close(); };
-    art.keyboard_open = [&](const std::string &title) { return ime.open(pad.user(), title, ""); };
+    art.keyboard_open = [&](const std::string &title) { return pad.is_open() && ime.open(pad.user(), title, ""); };
     art.keyboard_poll = [&](std::string &out) {
         switch (ime.poll())
         {
@@ -471,6 +470,7 @@ int main()
     double fps_seconds = 0.0;
     int fps_frames = 0;
     PadSample samples[64];
+    std::int64_t last_pad_try = 0;
     gfx::Canvas capture;
     std::int64_t last_frame_start = sys::monotonic_us();
     for (;;)
@@ -482,6 +482,15 @@ int main()
         last_frame_start = now;
         if (dt > 0.05f)
             dt = 0.05f; // a hitch must not teleport the animations
+        // A launch under Remote Play's dummy waits for the core's effective real owner.
+        // Once bound, retain the app's controller/IME binding across foreground changes.
+        if (!pad.is_open() && now - last_pad_try >= 1000000)
+        {
+            last_pad_try = now;
+            const std::int32_t owner = client.console_user(); // tours display a synthetic snapshot
+            if (owner >= 0)
+                pad.open(owner);
+        }
         const std::size_t count = pad.read(samples);
         InputFrame input = tracker.update(std::span<const PadSample>(samples, count),
                                           static_cast<std::uint64_t>(now));

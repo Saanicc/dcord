@@ -12,7 +12,7 @@
 namespace hui::ps5
 {
 
-// Reads every buffered sample of the initial user's controller each frame
+// Reads every buffered sample of the core-selected user's controller each frame
 // (scePadRead batches up to 64), so short taps survive long frames. Follows
 // ProsperoLight's radio_input.cpp.
 class Pad
@@ -23,7 +23,7 @@ class Pad
     Pad &operator=(const Pad &) = delete;
     ~Pad();
 
-    bool open();
+    bool open(int user);
     void close();
     // Fills out with the samples read since the last call; returns the count.
     // Returns one disconnected sample if the pad is not open.
