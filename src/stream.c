@@ -498,10 +498,20 @@ static void on_video(const uint8_t *au, size_t n, int keyframe)
         c->in_gaps[cap_gap_bucket(arrived_us - c->last_in_us, period)]++;
     c->last_in_us = arrived_us;
     if (send_buf) {
-        if (c->last_ts_us)
-            c->ts_gaps[cap_gap_bucket(stamp_us - c->last_ts_us, period)]++;
-        c->last_ts_us = stamp_us;
-        if (send_frame_rtp(c, send_buf, out_len, (uint32_t)((mono_ms() - c->t0) * 90))) {
+        // Remote Play hands frames over in bursts (console test 2026-12-10: 10-20% of frames off
+        // cadence), and viewers play by RTP time: keep frames that arrive on time or catch up on
+        // the frame period; a late frame (over half a period) or a run-away lead resyncs to arrival.
+        int64_t rtp_us = arrived_us;
+        if (c->last_ts_us) {
+            const int64_t expect = c->last_ts_us + period;
+            if (arrived_us < expect + period / 2 && expect < arrived_us + 2 * period)
+                rtp_us = expect;
+            else if (arrived_us <= c->last_ts_us)
+                rtp_us = c->last_ts_us + 1000;
+            c->ts_gaps[cap_gap_bucket(rtp_us - c->last_ts_us, period)]++;
+        }
+        c->last_ts_us = rtp_us;
+        if (send_frame_rtp(c, send_buf, out_len, (uint32_t)((rtp_us / 1000 - c->t0) * 90))) {
             c->sent_frames++;
             c->video_bytes += n;
             if (mono_us() - stamp_us > c->longest_send_us)

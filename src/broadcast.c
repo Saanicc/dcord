@@ -302,7 +302,7 @@ static const char *rp_controller(void)
 static ChiakiSession session;
 static _Atomic int connected, quit, ds5_done, live;
 static _Atomic ChiakiQuitReason quit_reason;
-static unsigned frames, audio_frames, keyframes;
+static unsigned frames, audio_frames, keyframes, lost_frames;
 
 static void rp_log(ChiakiLogLevel level, const char *msg, void *user)
 {
@@ -335,8 +335,9 @@ static int has_idr(const uint8_t *b, size_t n)
 
 static bool video_cb(uint8_t *buf, size_t size, int32_t frames_lost, bool recovered, void *user)
 {
-    (void)frames_lost;
     (void)recovered;
+    if (frames_lost > 0)
+        lost_frames += (unsigned)frames_lost; // chiaki's count of frames Remote Play never delivered
     (void)user;
     int key = has_idr(buf, size);
     frames++;
@@ -535,7 +536,7 @@ static const char *run_once(int32_t target_uid, int is_dummy, int *retry)
 
     connected = quit = ds5_done = dummy_session = 0;
     quit_reason = CHIAKI_QUIT_REASON_NONE;
-    frames = audio_frames = keyframes = 0;
+    frames = audio_frames = keyframes = lost_frames = 0;
     if (chiaki_session_init(&session, &info, &log) != CHIAKI_ERR_SUCCESS)
         return "Remote Play could not start.";
     chiaki_session_set_event_cb(&session, event_cb, NULL);
@@ -585,7 +586,8 @@ static const char *run_once(int32_t target_uid, int is_dummy, int *retry)
         while (!why && want && !quit && !(usb_running && ds5_done) && voice_wanted()) {
             usleep(200000);
             if (++tick % 25 == 0)
-                LOG("broadcast: %u video frames (%u keyframes), %u audio frames", frames, keyframes, audio_frames);
+                LOG("broadcast: %u video frames (%u keyframes, %u lost), %u audio frames", frames, keyframes,
+                    lost_frames, audio_frames);
         }
         pthread_mutex_lock(&live_lock);
         live = 0;
