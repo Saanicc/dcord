@@ -485,7 +485,8 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
             need_pair_ = true;
             feedback.play(hui::audio::Cue::modal_open);
         }
-        else if (focus_ == kShare && live && v.backend == "remote_play" &&
+        // The dummy's Remote Play session leaves the controller with the user (tested 2026-12-10).
+        else if (focus_ == kShare && live && v.backend == "remote_play" && !v.rp_dummy.paired &&
                  v.broadcast != "live" && v.broadcast != "starting" &&
                  (v.replug == "replug" || v.replug == "unknown"))
         {

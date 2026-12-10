@@ -59,6 +59,7 @@ extern "C"
     int sceUserServiceInitialize(const void *params);
     int sceUserServiceTerminate(void);
     int sceUserServiceGetInitialUser(int *user);
+    int sceUserServiceGetForegroundUser(int *user);
     int scePadInit(void);
     int scePadOpen(int user, int type, int index, const void *parameters);
     int scePadRead(int handle, RawPadSample *samples, int count);
@@ -113,9 +114,23 @@ bool Pad::open(int user)
 
 void Pad::update_user(int core_user, std::int64_t now_us)
 {
+    // The controller belongs to the user on screen. That is the core's owner, except while the
+    // Go Live dummy is in front: the owner is then logged out and scePadOpen fails (0x809b0081).
+    if (now_us >= next_foreground_us_)
+    {
+        next_foreground_us_ = now_us + 1000000;
+        if (!user_service_up_) // ponytail: stays initialized for the app's lifetime
+        {
+            const int init = sceUserServiceInitialize(nullptr);
+            user_service_up_ = init == 0 || init == kAlreadyInitialized;
+        }
+        int user = -1;
+        foreground_ = user_service_up_ && sceUserServiceGetForegroundUser(&user) == 0 ? user : -1;
+    }
     // Older/unreachable cores publish no owner. Keep an existing controller, or
-    // use the title's initial user until a known core owner becomes available.
-    const int target = core_user >= 0 ? core_user : (is_open() ? user_ : -1);
+    // use the title's initial user until a known owner becomes available.
+    const int owner = foreground_ >= 0 ? foreground_ : core_user;
+    const int target = owner >= 0 ? owner : (is_open() ? user_ : -1);
     if (is_open() && target == user_)
         return;
     if (target != retry_user_)

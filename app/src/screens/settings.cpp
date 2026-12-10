@@ -722,6 +722,8 @@ void SettingsScreen::update_pair(const discord::Snapshot &s, const hui::InputFra
         {
             const discord::RemotePlayUser &u = v.rp_users[user_at_];
             target_ = u.id;
+            // The PS5 pairs only the user on screen: another user's account id is refused as
+            // 0x80108b02 Invalid PSN ID (tested 2026-12-10 with the Go Live dummy).
             if (!u.account || (!u.paired && !u.on_screen))
                 feedback.play(hui::audio::Cue::error); // needs a PSN account, and to be the user on screen
             else if (!u.paired)
@@ -1685,6 +1687,7 @@ void SettingsScreen::draw_pair(const discord::Snapshot &s, DrawList &list, float
                 !u.account ? (u.dummy ? "Not activated: offline-activate this user and reboot the PS5."
                                       : "No PSN account: Remote Play cannot pair this user.")
                 : !u.paired && u.on_screen ? "Not paired. Select to pair."
+                : !u.paired && u.dummy     ? "Not paired. Switch to this user once and pair; Dcord keeps your account."
                 : !u.paired                ? "Not paired. To pair, switch to this user on the PS5."
                 : u.dummy                  ? "Paired · Remote Play fallback, your controller stays yours"
                 : u.on_screen              ? "Paired · controller on USB, with voice"

@@ -26,7 +26,7 @@ class Pad
 
     // Negative user selects the title's initial user; makes one attempt.
     bool open(int user = -1);
-    // Follows a known core owner, otherwise preserves initial-user input.
+    // Follows the foreground user (else a known core owner), otherwise preserves initial-user input.
     // Failed attempts retry after one second; owner changes retry immediately.
     void update_user(int core_user, std::int64_t now_us);
     void close();
@@ -51,6 +51,9 @@ class Pad
     int user_ = -1;
     int retry_user_ = -2;
     std::int64_t next_try_us_ = 0;
+    int foreground_ = -1;
+    std::int64_t next_foreground_us_ = 0;
+    bool user_service_up_ = false;
 
   public:
     int user() const
