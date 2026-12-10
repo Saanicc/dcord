@@ -952,14 +952,17 @@ done:
         snprintf(step_failure, sizeof step_failure, "%s %s.", headline, cause);
         ui_step(active_step, UI_FAILED, step_failure);
     }
+    // Release the app-folder locks before the result page waits: the app takes a blocking
+    // shared lock at startup (app/src/main.cpp), so holding them kept Dcord on its splash
+    // screen until the installer exited (console test 2026-12-10).
+    if (guard >= 0) { close(guard); guard = -1; }
+    if (new_guard >= 0) { close(new_guard); new_guard = -1; }
     if (page_started)
         ui_finish(!result, headline, result ? "See " LOG_PATH " before retrying." :
                   "Open Dcord from the home screen. Log: " LOG_PATH);
     message(result ? 3 : 4, "%s", headline);
     if (browser_mode) ui_wait_closed(120000);
     free(reply);
-    if (guard >= 0) close(guard);
-    if (new_guard >= 0) close(new_guard);
     fclose(log_file);
     return result;
 }
