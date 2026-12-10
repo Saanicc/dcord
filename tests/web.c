@@ -7,6 +7,19 @@
 #define ga_tv_app_ready web_ga_tv_app_ready
 #define hs_power web_hs_power
 #define remote_auth_restart web_remote_auth_restart
+#define rp_users web_rp_users
+#define rp_used web_rp_used
+#define rp_foreground web_rp_foreground
+#define rp_pair web_rp_pair
+#define rp_unpair web_rp_unpair
+#define rp_use web_rp_use
+#define rp_pair_state web_rp_pair_state
+#define rp_pair_error web_rp_pair_error
+#define bc_needs_pairing web_bc_needs_pairing
+#define bc_dummy_active web_bc_dummy_active
+#define bc_notice web_bc_notice
+#define console_dummy_user web_console_dummy_user
+#define console_is_dummy web_console_is_dummy
 #include "../src/web.c"
 #undef http_request
 #undef vau_routes
@@ -14,10 +27,88 @@
 #undef ga_tv_app_ready
 #undef hs_power
 #undef remote_auth_restart
+#undef rp_users
+#undef rp_used
+#undef rp_foreground
+#undef rp_pair
+#undef rp_unpair
+#undef rp_use
+#undef rp_pair_state
+#undef rp_pair_error
+#undef bc_needs_pairing
+#undef bc_dummy_active
+#undef bc_notice
+#undef console_dummy_user
+#undef console_is_dummy
 
 #include <assert.h>
 #include <signal.h>
 #include <sys/stat.h>
+
+// Real rp_pair.c symbols (renamed above only for web.c's calls) for storage tests.
+int rp_use(int32_t user);
+int32_t rp_used(void);
+int rp_unpair(int32_t user);
+
+// Weak test fakes for console_user.h so web-test links before console_user.c is added,
+// while letting a linked console_user.o override cleanly without duplicate symbols.
+int32_t console_foreground_raw(void);
+int32_t console_effective_user(void);
+int32_t console_dummy_user(void);
+int console_is_dummy(int32_t uid);
+uint32_t console_identity_generation(void);
+
+static rp_user web_rp_list[RP_MAX_USERS];
+static int web_rp_count;
+static int32_t web_rp_use_val = -1, web_rp_fg_val = -1, web_dummy_uid_val = -1, web_eff_uid_val = -1;
+static int web_bc_needs_pairing_val, web_bc_dummy_active_val;
+static const char *web_bc_notice_val = "";
+static const char *web_rp_pair_state_val = "idle", *web_rp_pair_error_val = "";
+static int web_pair_calls, web_unpair_calls, web_use_calls;
+static int32_t web_last_pair_user = -1, web_last_unpair_user = -1, web_last_use_user = -1;
+static char web_last_pair_pin[32];
+
+__attribute__((weak)) int32_t console_foreground_raw(void) { return web_rp_fg_val; }
+__attribute__((weak)) int32_t console_effective_user(void) { return web_eff_uid_val; }
+__attribute__((weak)) int32_t console_dummy_user(void) { return web_dummy_uid_val; }
+__attribute__((weak)) int console_is_dummy(int32_t uid) { return uid >= 0 && uid == web_dummy_uid_val; }
+__attribute__((weak)) uint32_t console_identity_generation(void) { return 1; }
+
+int web_rp_users(rp_user *out, int max)
+{
+    int n = web_rp_count < max ? web_rp_count : max;
+    for (int i = 0; i < n; i++)
+        out[i] = web_rp_list[i];
+    return n;
+}
+int32_t web_rp_used(void) { return web_rp_use_val; }
+int32_t web_rp_foreground(void) { return web_rp_fg_val; }
+int web_rp_pair(int32_t user, const char *pin)
+{
+    web_pair_calls++;
+    web_last_pair_user = user;
+    snprintf(web_last_pair_pin, sizeof web_last_pair_pin, "%s", pin ? pin : "");
+    return 0;
+}
+int web_rp_unpair(int32_t user)
+{
+    web_unpair_calls++;
+    web_last_unpair_user = user;
+    return 0;
+}
+int web_rp_use(int32_t user)
+{
+    web_use_calls++;
+    web_last_use_user = user;
+    return 0;
+}
+const char *web_rp_pair_state(void) { return web_rp_pair_state_val; }
+const char *web_rp_pair_error(void) { return web_rp_pair_error_val; }
+int web_bc_needs_pairing(void) { return web_bc_needs_pairing_val; }
+int web_bc_dummy_active(void) { return web_bc_dummy_active_val; }
+const char *web_bc_notice(void) { return web_bc_notice_val; }
+int32_t web_console_dummy_user(void) { return web_dummy_uid_val; }
+int web_console_is_dummy(int32_t uid) { return uid >= 0 && uid == web_dummy_uid_val; }
 
 static int power_calls, power_on;
 int web_hs_power(int on)
@@ -350,6 +441,159 @@ static void effective_owner_json(void)
     audio_owner = "app";
     audio_choice = audio_fallback = 0;
     audio_input = (vau_route_status){0, "app", 0};
+}
+
+static void remoteplay_dummy_api(void)
+{
+    // 1. No dummy user: /api/voice reports exists/activated/paired/in_use all false.
+    memset(web_rp_list, 0, sizeof web_rp_list);
+    web_rp_list[0] = (rp_user){.id = 0x100, .name = "Player", .has_account = 1, .paired = 0};
+    web_rp_count = 1;
+    web_rp_fg_val = 0x100;
+    web_eff_uid_val = 0x100;
+    web_rp_use_val = -1;
+    web_dummy_uid_val = -1;
+    web_bc_needs_pairing_val = 0;
+    web_bc_dummy_active_val = 0;
+    web_bc_notice_val = "";
+    char *json = voice_json();
+    cJSON *o = cJSON_Parse(json);
+    free(json);
+    assert(o);
+    cJSON *bc = cJSON_GetObjectItemCaseSensitive(o, "broadcast");
+    cJSON *dummy = cJSON_GetObjectItemCaseSensitive(bc, "dummy");
+    assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(dummy, "exists")));
+    assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(dummy, "activated")));
+    assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(dummy, "paired")));
+    assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(dummy, "in_use")));
+    assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(dummy, "active")));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(dummy, "id")), ""));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(bc, "notice")), ""));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(bc, "backend")), "wireless"));
+    cJSON *users = cJSON_GetObjectItemCaseSensitive(bc, "users");
+    assert(cJSON_GetArraySize(users) == 1);
+    assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(users, 0), "dummy")));
+    cJSON_Delete(o);
+
+    // 2. Dummy exists, not activated and not paired.
+    web_dummy_uid_val = 0x200;
+    web_rp_list[1] = (rp_user){.id = 0x200, .name = CONSOLE_DUMMY_NAME, .has_account = 0, .paired = 0};
+    web_rp_count = 2;
+    json = voice_json();
+    o = cJSON_Parse(json);
+    free(json);
+    assert(o);
+    bc = cJSON_GetObjectItemCaseSensitive(o, "broadcast");
+    dummy = cJSON_GetObjectItemCaseSensitive(bc, "dummy");
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(dummy, "exists")));
+    assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(dummy, "activated")));
+    assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(dummy, "paired")));
+    assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(dummy, "in_use")));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(dummy, "id")), "00000200"));
+    users = cJSON_GetObjectItemCaseSensitive(bc, "users");
+    assert(cJSON_GetArraySize(users) == 2);
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(users, 1), "dummy")));
+    cJSON_Delete(o);
+
+    // 3. Dummy activated, paired, selected and live: notice and all existing fields preserved.
+    web_rp_list[1] = (rp_user){.id = 0x200, .name = CONSOLE_DUMMY_NAME, .has_account = 1, .paired = 1,
+                               .console = "PS5-LivingRoom", .since = 1700000000};
+    web_rp_use_val = 0x200;
+    web_bc_needs_pairing_val = 1;
+    web_bc_dummy_active_val = 1;
+    web_bc_notice_val = "Press the PS button on your controller and pick your account.";
+    json = voice_json();
+    o = cJSON_Parse(json);
+    free(json);
+    assert(o);
+    bc = cJSON_GetObjectItemCaseSensitive(o, "broadcast");
+    dummy = cJSON_GetObjectItemCaseSensitive(bc, "dummy");
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(dummy, "exists")));
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(dummy, "activated")));
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(dummy, "paired")));
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(dummy, "in_use")));
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(dummy, "active")));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(bc, "use")), "00000200"));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(bc, "backend")), "remote_play"));
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(bc, "paired")));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(bc, "pair_user")), CONSOLE_DUMMY_NAME));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(bc, "pair_console")), "PS5-LivingRoom"));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(bc, "notice")),
+                   "Press the PS button on your controller and pick your account."));
+    cJSON_Delete(o);
+
+    // 4. Remote Play endpoints forward explicit dummy uid without remapping to real owner.
+    web_pair_calls = web_unpair_calls = web_use_calls = 0;
+    const struct {
+        const char *path;
+        const char *body;
+    } reqs[] = {
+        {"/api/remoteplay/pair", "{\"user\":\"00000200\",\"pin\":\"12345678\"}"},
+        {"/api/remoteplay/use", "{\"user\":\"00000200\"}"},
+        {"/api/remoteplay/unpair", "{\"user\":\"00000200\"}"},
+    };
+    for (size_t i = 0; i < sizeof reqs / sizeof *reqs; i++) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        api_remoteplay(sv[0], reqs[i].path, reqs[i].body);
+        close(sv[0]);
+        char reply[1024];
+        ssize_t n = read(sv[1], reply, sizeof reply - 1);
+        close(sv[1]);
+        assert(n > 0);
+        reply[n] = 0;
+        assert(strstr(reply, "202 Accepted"));
+    }
+    assert(web_pair_calls == 1 && web_last_pair_user == 0x200 && !strcmp(web_last_pair_pin, "12345678"));
+    assert(web_use_calls == 1 && web_last_use_user == 0x200);
+    assert(web_unpair_calls == 1 && web_last_unpair_user == 0x200);
+
+    // 5. Real rp_pair.c storage: dummy pairing stays under dummy uid, never remapped to real owner.
+    char rpdir[] = "/tmp/web-rp-dummy-XXXXXX";
+    assert(mkdtemp(rpdir));
+    rp_init(rpdir);
+    const char dummy_keys[16] = "DUMMY_PAIR_KEYS";
+    const char owner_keys[16] = "OWNER_PAIR_KEYS";
+    assert(rp_save_pairing(0x200, dummy_keys, sizeof dummy_keys, "PS5-Test", CONSOLE_DUMMY_NAME) == 0);
+    char bin_dummy[256], txt_dummy[256], bin_owner[256], use_file[256];
+    snprintf(bin_dummy, sizeof bin_dummy, "%s/remoteplay-00000200.bin", rpdir);
+    snprintf(txt_dummy, sizeof txt_dummy, "%s/remoteplay-00000200.txt", rpdir);
+    snprintf(bin_owner, sizeof bin_owner, "%s/remoteplay-00000100.bin", rpdir);
+    snprintf(use_file, sizeof use_file, "%s/remoteplay-use", rpdir);
+    struct stat st;
+    assert(stat(bin_dummy, &st) == 0 && (st.st_mode & 0777) == 0600 && st.st_size == (off_t)sizeof dummy_keys);
+    assert(stat(txt_dummy, &st) == 0);
+    assert(stat(bin_owner, &st) != 0); // never remapped to the real owner
+    assert(rp_is_paired(0x200) && !rp_is_paired(0x100) && rp_used() == 0x200);
+    // Verify remoteplay-use holds the dummy uid and txt records the dummy name.
+    FILE *uf = fopen(use_file, "r");
+    char buf[128] = "";
+    assert(uf && fgets(buf, sizeof buf, uf) && !strcmp(buf, "00000200\n"));
+    fclose(uf);
+    FILE *tf = fopen(txt_dummy, "r");
+    assert(tf && fgets(buf, sizeof buf, tf) && !strcmp(buf, "PS5-Test\n"));
+    assert(fgets(buf, sizeof buf, tf) && !strcmp(buf, CONSOLE_DUMMY_NAME "\n"));
+    fclose(tf);
+    // Pairing a normal user keeps its files separate and does not overwrite dummy remoteplay-use.
+    assert(rp_save_pairing(0x100, owner_keys, sizeof owner_keys, "PS5-Test", "Player") == 0);
+    assert(stat(bin_owner, &st) == 0 && rp_is_paired(0x100) && rp_used() == 0x200);
+    assert(rp_use(0x100) == 0 && rp_used() == 0x100);
+    assert(rp_use(0x200) == 0 && rp_used() == 0x200);
+    // Zero-account error text distinguishes dummy (offline activation + reboot) from normal user.
+    assert(strstr(rp_zero_account_error(0x100), "PSN account id"));
+    if (console_is_dummy(0x200))
+        assert(strstr(rp_zero_account_error(0x200), "offline activation") &&
+               strstr(rp_zero_account_error(0x200), "reboot"));
+    assert(rp_unpair(0x200) == 0 && !rp_is_paired(0x200) && stat(bin_dummy, &st) != 0 && stat(use_file, &st) != 0);
+    assert(rp_unpair(0x100) == 0 && !rp_is_paired(0x100));
+    rp_init("");
+    assert(rmdir(rpdir) == 0);
+
+    // Reset web fakes so later tests see clean defaults.
+    web_rp_count = 0;
+    web_rp_use_val = web_rp_fg_val = web_dummy_uid_val = web_eff_uid_val = -1;
+    web_bc_needs_pairing_val = web_bc_dummy_active_val = 0;
+    web_bc_notice_val = "";
 }
 
 // main.c's, which this test does not link.
@@ -786,6 +1030,7 @@ int main(void)
     bluetooth_power();
     decline_call();
     effective_owner_json();
+    remoteplay_dummy_api();
     usb_prefs_api();
     assert(is_id("1165665327712063540") && !is_id("") && !is_id("12a") && !is_id("1/../2"));
     assert(!is_id("123456789012345678901234")); // 24 digits: longer than any snowflake

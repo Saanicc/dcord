@@ -101,12 +101,13 @@ int main(void)
     assert(prefs_set("overlay_combo", -1) == -1 && prefs_set("overlay_combo", 1048576) == -1);
     assert(prefs_set("overlay_open", 1) == 0 && prefs_set("overlay_combo", 65535) == 0);
     assert(!cv_usb_audio_enabled() && prefs_get("overlay") == 1);
-    assert(prefs_set("golive_method", 1) == 0 && prefs_get("golive_method") == 0);
+    assert(prefs_set("golive_method", 1) == 0 && prefs_get("golive_method") == 1);
     assert(prefs_set("speaker", 2) == 0 && prefs_set("microphone", 2) == 0);
-    prefs_load(directory, 1); // Legacy values remain accepted on disk, but reads are normalized.
+    prefs_load(directory, 1); // golive_method persists; legacy route choice 2 stays normalized.
+    assert(prefs_get("golive_method") == 1);
     assert(prefs_get("speaker") == 1 && prefs_get("microphone") == 1);
     cJSON *effective = prefs_json();
-    assert(cJSON_GetNumberValue(cJSON_GetObjectItem(effective, "golive_method")) == 0);
+    assert(cJSON_GetNumberValue(cJSON_GetObjectItem(effective, "golive_method")) == 1);
     assert(cJSON_GetNumberValue(cJSON_GetObjectItem(effective, "speaker")) == 1);
     assert(cJSON_GetNumberValue(cJSON_GetObjectItem(effective, "microphone")) == 1);
     cJSON_Delete(effective);

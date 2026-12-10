@@ -541,9 +541,24 @@ int main()
     assert(headsets[2].title=="Bluetooth headset" && headsets[2].desc=="Sound and mic in high quality");
     assert(headsets[3].title=="Bluetooth call mode");
     s.bt={};
+    s.prefs.golive_method = 0;
+    {
+        auto gl = screens::rows_for(3, s, app, "test");
+        assert(gl.size() == 3 && !std::strcmp(gl[2].key, "golive_method") && gl[2].value == "Hardware encoder");
+        assert(setting_help_entry("golive_method") && setting_help_entry("golive_pairing"));
+    }
     s.prefs.golive_method = 1;
-    for (const auto &row : screens::rows_for(3, s, app, "test"))
-        assert((!row.key || std::strcmp(row.key, "golive_method")) && row.title != "Pairing");
+    s.voice.rp_dummy = {true, false, false, false, false, "00000200"};
+    {
+        auto gl = screens::rows_for(3, s, app, "test");
+        assert(gl.size() == 4 && !std::strcmp(gl[2].key, "golive_method") && gl[2].value == "Remote Play");
+        assert(gl[3].title == "Pairing" && gl[3].value == "Needs activation" &&
+               !std::strcmp(gl[3].help_id, "golive_pairing"));
+    }
+    s.voice.rp_dummy = {true, true, true, true, false, "00000200"};
+    assert(screens::rows_for(3, s, app, "test")[3].value == "Paired (dummy)");
+    s.voice.rp_dummy = {};
+    s.prefs.golive_method = 0;
     s.prefs.speaker = s.prefs.microphone = 2;
     for (bool input : {false, true}) {
         const auto devices = discord::audio_devices(s, input);

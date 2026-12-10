@@ -548,7 +548,9 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
     {
         // Go Live: what it is doing, or why it stopped.
         const bool failed = v.broadcast == "error";
-        const std::string line = v.broadcast == "live" && v.effective_owner == "remote_play"
+        const std::string line = v.broadcast == "live" && !v.broadcast_notice.empty()
+                                     ? "Live · " + v.broadcast_notice
+                                 : v.broadcast == "live" && v.effective_owner == "remote_play"
                                      ? "Live · controller mic, speaker and game input"
                                  : v.broadcast == "live" && v.effective_owner == "controller"
                                      ? "Live · call audio on the controller"
