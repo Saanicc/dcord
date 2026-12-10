@@ -114,7 +114,8 @@ Snapshot sample_snapshot()
     s.prefs.overlay = true;
     s.bt = {true, true, "idle", "", "TP-Link Bluetooth USB Adapter"};
     s.bt.devices = {{"68:A5:93:00:00:01", "AirPods Pro", true}};
-    s.voice.rp_users = {{"10000000", "Ana", true, false, true, "", 0}, {"10000001", "Guest", true, false, false, "", 0}};
+    s.voice.rp_users = {{"10000000", "Ana", true, false, true, "", 0, false},
+                        {"10000001", "Guest", true, false, false, "", 0, false}};
     s.voice.since_ms = kNow - 42 * kMinute;
     s.voice.speaking = {"mira", "theo"};
     s.voice.mic_level = 0.55f;

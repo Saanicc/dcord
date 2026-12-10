@@ -246,6 +246,17 @@ struct RemotePlayUser
     bool on_screen = false; // the user signed in on screen
     std::string console;    // the paired console's name
     std::int64_t since = 0; // when it was paired, unix seconds
+    bool dummy = false;     // managed dcord-live-dummy local user
+};
+
+struct RemotePlayDummy
+{
+    bool exists = false;
+    bool activated = false; // has a non-zero NP account id
+    bool paired = false;
+    bool in_use = false;    // selected for Remote Play or currently live
+    bool active = false;    // dummy Remote Play session is live right now
+    std::string id;         // hex console uid, empty if missing
 };
 
 struct AudioRoute
@@ -299,6 +310,8 @@ struct Voice
     std::int64_t pair_since = 0;
     std::vector<RemotePlayUser> rp_users;
     std::string rp_use; // the user Go Live runs as, "" when nobody is paired
+    std::string broadcast_notice; // prompt while a dummy Remote Play session is live
+    RemotePlayDummy rp_dummy;
 
     bool active() const
     {
@@ -378,7 +391,7 @@ struct Bluetooth
 struct Prefs
 {
     int golive_quality = 0; // 0 720p30, 1 720p60, 2 1080p30, 3 1080p60
-    int golive_method = 0; // 0 hardware encoder (default), 1 Remote Play (legacy)
+    int golive_method = 0; // 0 hardware encoder (default), 1 Remote Play (dummy fallback)
     int golive_bitrate = 0; // 0 recommended for the quality, n: n + 1 Mbit/s
     int mic_gain = 5;       // 0..10, 5 = as captured
     int mic_sensitivity = 5; // 0..10, higher picks up quieter speech

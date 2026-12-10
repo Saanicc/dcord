@@ -60,6 +60,13 @@ static const struct SettingHelp kSettingHelp[] = {
     {"golive_bitrate", "Bitrate",
      "How much data your stream uses. Recommended matches the quality. A higher bitrate gives a "
      "sharper picture on a fast connection."},
+    {"golive_method", "Capture method",
+     "Hardware encoder streams directly without pairing. Remote Play connects as the offline-activated "
+     "dcord-live-dummy user while leaving your DualSense untouched; if no paired dummy user is ready, "
+     "Go Live falls back to the hardware encoder."},
+    {"golive_pairing", "Pairing",
+     "Pairs the console's Remote Play service for Go Live. Offline-activate dcord-live-dummy, reboot "
+     "the PS5, then pair it here to enable Remote Play fallback."},
 
     // Overlay
     {"overlay", "Overlay",

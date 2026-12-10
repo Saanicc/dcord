@@ -1978,13 +1978,25 @@ void Client::poll_voice()
             voice.pair_user = text(v["broadcast"], "pair_user");
             voice.pair_since = clamp_num<std::int64_t>(num(v["broadcast"], "pair_since", 0.0), 0);
             voice.rp_use = text(v["broadcast"], "use");
+            voice.broadcast_notice = text(v["broadcast"], "notice");
+            if (v["broadcast"].contains("dummy") && v["broadcast"]["dummy"].is_object())
+            {
+                const json &d = v["broadcast"]["dummy"];
+                voice.rp_dummy.exists = flag(d, "exists", false);
+                voice.rp_dummy.activated = flag(d, "activated", false);
+                voice.rp_dummy.paired = flag(d, "paired", false);
+                voice.rp_dummy.in_use = flag(d, "in_use", false);
+                voice.rp_dummy.active = flag(d, "active", false);
+                voice.rp_dummy.id = text(d, "id");
+            }
             if (v["broadcast"].contains("users") && v["broadcast"]["users"].is_array())
                 for (const json &u : v["broadcast"]["users"])
                     if (u.is_object())
                         voice.rp_users.push_back({text(u, "id"), text(u, "name"), flag(u, "account", false),
                                                   flag(u, "paired", false), flag(u, "on_screen", false),
                                                   text(u, "console"),
-                                                  clamp_num<std::int64_t>(num(u, "since", 0.0), 0)});
+                                                  clamp_num<std::int64_t>(num(u, "since", 0.0), 0),
+                                                  flag(u, "dummy", false)});
         }
         if (v.contains("prefs") && v["prefs"].is_object())
         {
