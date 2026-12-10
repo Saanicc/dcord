@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// The helper's lifecycle and recovery, with a fake transport for the borrowed process (no
-// ptrace, no console) and a real loopback socket to a fake core. Ported from the PoC's
-// tests/record_lifecycle.c: same fake calls, the file writers replaced by the socket.
+// Direct encoder lifecycle/recovery with fake Avcap2/RA and a real loopback core.
 #define CAPTURE_NO_MAIN 1
 #define CAPTURE_QUIET 1
 #define CAP_DIR "."
@@ -9,10 +7,8 @@
 #define LOCK_PATH "./helper-test.lock"
 #define LOG_PATH "./helper-test.log"
 #define LOG_PREV_PATH "./helper-test.prev.log"
-#define OPEN_RETRIES 3u
 #define OPEN_RETRY_US 1000u
-#define START_TRIES 2u
-#define START_RETRY_US 1000u
+#define RA_GRANT_MS 30u
 #define NO_PICTURE_MS 1200u
 #define MODE_WAIT_MS 700u
 #define MODE_POLL_MS 2u
@@ -23,15 +19,33 @@
 #define WATCHDOG_SOFT_MS 50u
 #define WATCHDOG_HARD_MS 100u
 #define TERM_GRACE_MS 50u
-#define RECOVERY_POLL_US 10000u
 #include <stdatomic.h>
 #include <stdint.h>
 #include <time.h>
 #include <sys/ioctl.h>
+#include <sys/file.h>
+#include <sys/wait.h>
 #include <stdarg.h>
 #include <errno.h>
 
-static _Atomic uint64_t test_clock_offset_ms;
+struct start_req;
+struct recovery_window;
+static int test_capture_session(const struct start_req *, const struct recovery_window *, int);
+#define RUN_CAPTURE_SESSION test_capture_session
+static int session_stop_race, fail_busy_mode, expire_before_open;
+static atomic_int flock_interrupts, flock_calls;
+static int test_flock(int fd, int operation)
+{
+    atomic_fetch_add(&flock_calls, 1);
+    if (atomic_exchange(&flock_interrupts, 0)) { errno = EINTR; return -1; }
+    return flock(fd, operation);
+}
+#define flock test_flock
+
+static _Atomic uint64_t test_clock_offset_ms, test_clock_fixed_ms;
+static atomic_int test_clock_fixed, watchdog_clock_reads, watchdog_exits, watchdog_exit_status;
+static void test_watchdog_exit(int status);
+#define WATCHDOG_EXIT(status) test_watchdog_exit(status)
 static int fail_nonblock_ioctl;
 static int test_ioctl(int fd, unsigned long request, ...)
 {
@@ -45,6 +59,13 @@ static int test_ioctl(int fd, unsigned long request, ...)
 static int test_clock_gettime(clockid_t clk, struct timespec *t)
 {
     int r = clock_gettime(clk, t);
+    if (!r && clk == CLOCK_MONOTONIC && atomic_load(&test_clock_fixed)) {
+        uint64_t fixed = atomic_load(&test_clock_fixed_ms);
+        t->tv_sec = (time_t)(fixed / 1000);
+        t->tv_nsec = (long)(fixed % 1000) * 1000000;
+        atomic_fetch_add(&watchdog_clock_reads, 1);
+        return 0;
+    }
     if (!r && clk == CLOCK_MONOTONIC) {
         uint64_t off = atomic_load(&test_clock_offset_ms);
         uint64_t ns = (uint64_t)t->tv_nsec + (off % 1000u) * 1000000ull;
@@ -58,123 +79,137 @@ static int test_clock_gettime(clockid_t clk, struct timespec *t)
 #define ioctl test_ioctl
 #include "../src/helper.c"
 #undef clock_gettime
+#undef flock
 #undef ioctl
 #undef main
 #include <assert.h>
 
-enum scenario { OK, VIDEO_OPEN_FAIL, VIDEO_START_FAIL, BAD_HEADERS, VIDEO_OVERSIZE, TRANSPORT_FAIL, CALLBACK_FAIL,
+static int test_capture_session(const struct start_req *request, const struct recovery_window *window, int paused)
+{
+    enum session_end end = capture_session(request, window, paused);
+    if (session_stop_race && (end == SESS_PAUSED || end == SESS_RECOVERABLE || !segment.cleanup_ok)) {
+        if (session_stop_race == 1) quit = 1;
+        else if (session_stop_race == 2) stop_requested = 1;
+        else net_dead = 1;
+    }
+    return end;
+}
+
+enum scenario { OK, VIDEO_OPEN_FAIL, VIDEO_START_FAIL, BAD_HEADERS, VIDEO_OVERSIZE, CALLBACK_FAIL,
                 NO_IDR, MODE_120HZ, MODE_120HZ_STOP, CLOSE_FAIL, MODE_TRANSITION, MODE_CHANGED, MODE_CHANGED_ZERO_PAUSE, CORE_CLOSES, BAD_PROFILE,
-                HANDLE_READ_FAIL, STOP_SETUP, EOF_SETUP, STOP_HEADERS, SLOW_SETUP, MODE_OTHER, MODE_ZERO, STOP_ATTACH, EOF_ATTACH, STOP_MODE, EOF_MODE, MODE_QUERY_ONCE, MODE_QUERY_FAIL, RESTORED_ABORT,
-                CHANGE_STATE_FAIL, ENABLE_SCAN_FAIL, READ_NOTHING_START, CLEANUP_MODE_QUERY_FAIL,
+                STOP_SETUP, EOF_SETUP, STOP_HEADERS, SLOW_SETUP, MODE_OTHER, MODE_ZERO, STOP_ATTACH, EOF_ATTACH, STOP_MODE, EOF_MODE, MODE_QUERY_ONCE, MODE_QUERY_FAIL,
+                CHANGE_STATE_FAIL, READ_NOTHING_START, CLEANUP_MODE_QUERY_FAIL,
                 SCENARIO_COUNT, READ_NOTHING_ONCE,
                 RECOVER_OK, RECOVER_ZERO_MODE, RECOVER_REOPEN_FAIL, RECOVER_SECOND_FAULT, RECOVER_BAD_CLEANUP,
-                RECOVER_TRANSPORT, RECOVER_UNKNOWN_ERROR, RECOVER_120HZ, RECOVER_EARLY_MODE, RECOVER_NOTHING,
+                RECOVER_UNKNOWN_ERROR, RECOVER_120HZ, RECOVER_EARLY_MODE, RECOVER_NOTHING,
                 RECOVER_NOTHING_ALWAYS, RECOVER_WINDOW_ELAPSED, RECOVER_WINDOW_EXHAUSTED,
-                RECOVER_LAST = RECOVER_WINDOW_EXHAUSTED };
+                RECOVER_LAST = RECOVER_WINDOW_EXHAUSTED, RA_TIMEOUT, RA_REFUSED, RA_REVOKED, REVOKE_STREAM, RA_RUNNING_FAIL, RA_LIST_FAIL, INIT_FAIL, REVOKE_MODE, REVOKE_KEY };
 static enum scenario scenario;
-static int optional_exports, adaptive_case, start_retry;
-static unsigned trace[256], trace_count;
-static int force_read_pause;
-static uint32_t forced_pause_mode;
-static uint8_t scratch[0x4000], video_mem[FRAME_CAP];
-static const uint64_t video_handle = 0x1234567800000012ull;
-static unsigned calls[FUNCTION_COUNT], vstop, vclose, detached, freed, attachments, mode_samples, reads_in_session, mode_calls_in_session;
+static unsigned trace[4096], trace_count, calls[FUNCTION_COUNT];
+static unsigned vstop, vclose, unregistered, sessions, mode_samples, reads_in_session, mode_calls_in_session;
 static uint64_t pause_zero_since;
 static unsigned pause_trans_samples;
-static int saw_video_start, saw_bitrate, error_fired, arbitrator_running;
+static int force_read_pause;
+static uint32_t forced_pause_mode;
+static int error_fired, arbitrator_running;
 static unsigned arbitrator_starts, arbitrator_stops;
-static unsigned stop_write_failures, stop_writes;
-static int64_t stop_result;
+static int cleanup_error = -1, cleanup_function = -1;
+static int layout_test, accept_shift, open_result, start_result, busy_left, cancel_open;
+static int pause_race, pause_gate, pause_samples, stop_after_reads, busy_mode, preserve_stable;
+static unsigned pause_after_reads, busy_step_ms;
+static uint64_t busy_for_ms, busy_started_ms, last_open_ms;
+static uint32_t opened_mode;
+static int attempted_shifts[64];
+static unsigned attempted_count;
+static const intptr_t video_handle = 0x1234567800000012ull;
 static const uint8_t real_sps[] = {
     0x67,0x4d,0x40,0x28,0x91,0x8a,0x01,0x40,0x16,0xec,0x05,0xa8,0x08,0x08,
     0x0a,0x00,0x00,0x1f,0x48,0x00,0x07,0x53,0x01,0x13,0x43,0xc7,0xc5,0x40
 };
 static struct start_req profile;
-static _Atomic int fake_core_fd = -1; // set by main after the helper thread starts, read by it (TSan, R0-5)
-static int end_holds, end_attempts;
-static unsigned end_delay_us;
-static int end_report_fd = -1;
+static _Atomic int fake_core_fd = -1;
 static void send_simple(int fd, uint8_t type);
-
-int sl_inject_begin(const char *name, sl_inject *ctx)
+static int recovery_scenario(void) { return scenario >= RECOVER_OK && scenario <= RECOVER_LAST; }
+static int hit(unsigned id)
 {
-    assert(!strcmp(name, "SceRemotePlay"));
-    memset(ctx, 0, sizeof *ctx);
-    ctx->attached = 1; ctx->target_pid = 123;
-    attachments++; reads_in_session = 0; mode_calls_in_session = 0; saw_video_start = saw_bitrate = 0;
-    if (attachments == 2 && scenario != RECOVER_ZERO_MODE) { pause_zero_since = now_ms(); pause_trans_samples = 0; }
-    ctx->scratch = (intptr_t)scratch; ctx->scratch_len = sizeof scratch;
-    memcpy(ctx->scratch_backup, scratch, sizeof scratch); ctx->scratch_saved = 1;
+    calls[id]++;
+    if (trace_count < sizeof trace / sizeof *trace) trace[trace_count++] = id;
+    return cleanup_function == (int)id ? cleanup_error : 0;
+}
+static int fake_reg(int id, void *callback, void *user)
+{
+    assert(id == RESOURCE && callback == (void *)resource_event && !user);
+    hit(RA_REGISTER);
+    assert(calls[INITIALIZE] && mode_calls_in_session >= 3);
+    if (pause_gate) assert(pause_samples >= 8 && !arbitrator_running);
+    if (scenario == CALLBACK_FAIL) return -1;
+    sessions++;
     if (scenario == STOP_ATTACH) send_simple(fake_core_fd, CAP_STOP);
     if (scenario == EOF_ATTACH) shutdown(fake_core_fd, SHUT_WR);
     return 0;
 }
-int sl_inject_end(sl_inject *ctx)
+static int fake_unreg(int id)
 {
-    if (!ctx->attached) return 0;
-    end_attempts++;
-    if (end_delay_us) usleep(end_delay_us);
-    if (end_report_fd >= 0) assert(write(end_report_fd, "R", 1) == 1);
-    if (end_holds > 0) { end_holds--; return SL_END_HELD; }
-    // Mirror inject.c: restore only journaled ranges marked in scratch_owned.
-    for (size_t i = 0; i < sizeof scratch; i++)
-        if (ctx->scratch_owned[i / 8] & (1u << (i % 8))) scratch[i] = ctx->scratch_backup[i];
-    ctx->attached = 0; detached++; return 0;
+    assert(id == RESOURCE && !arbitrator_running);
+    unregistered++;
+    return hit(RA_UNREGISTER);
 }
-int sl_inject_safe_to_exit(const sl_inject *ctx) { return !ctx->attached; }
-intptr_t sl_resolve_in(pid_t pid, const char *module, const char *name)
+static int fake_list(int32_t *active)
 {
-    assert(pid == 123 && module);
-    for (unsigned i = 0; i < FUNCTION_COUNT; i++)
-        if (!strcmp(name, symbols[i])) return i + 1;
-    assert(0); return 0;
+    if (pause_gate) assert(pause_samples >= 8);
+    hit(RA_LIST); memset(active, 0, 32 * sizeof *active);
+    return scenario == RA_LIST_FAIL ? -1 : 0;
 }
-intptr_t sl_resolve_nid_in(pid_t pid, const char *module, const char *nid)
+static int fake_request(int id, const char *state, void *data, int pid)
 {
-    assert(pid == 123 && !strcmp(module, "libSceAvcap2.sprx"));
-    const char *nids[] = {"RW88AiwmL+Y", "yN0w4tWivqs", "j7ClJpPRVQI"};
-    for (unsigned i = 0; i < 3; i++) if (!strcmp(nid, nids[i])) return optional_exports ? AVCAP2_STATUS + i + 1 : 0;
-    assert(0); return 0;
-}
-int sl_inject_read_at(sl_inject *ctx, intptr_t address, void *out, size_t n)
-{
-    assert(ctx->attached && !ctx->running);
-    if ((uintptr_t)address >= (uintptr_t)scratch && (uintptr_t)address < (uintptr_t)scratch + sizeof scratch)
-        assert((uintptr_t)address + n <= (uintptr_t)scratch + sizeof scratch);
-    else assert(address == (intptr_t)video_mem && n <= sizeof video_mem);
-    if (scenario == HANDLE_READ_FAIL && address == (intptr_t)scratch && n == 8) return -1;
-    memcpy(out, (void *)address, n); return 0;
-}
-int sl_inject_ensure_stopped(sl_inject *ctx) { return ctx->attached && !ctx->running ? 0 : -1; }
-int sl_inject_read_code_at(sl_inject *ctx, intptr_t address, void *out, size_t n)
-{ return sl_inject_read_at(ctx, address, out, n); }
-int sl_inject_write_at(sl_inject *ctx, intptr_t address, const void *input, size_t n)
-{
-    assert(ctx->attached && !ctx->running);
-    assert((uintptr_t)address >= (uintptr_t)scratch && (uintptr_t)address + n <= (uintptr_t)scratch + sizeof scratch);
-    if (n == 5 && !memcmp(input, "STOP", 5)) {
-        ++stop_writes;
-        if (stop_write_failures) { --stop_write_failures; return -1; }
+    assert(id == RESOURCE && !data && pid == getpid());
+    int result = hit(RA_REQUEST);
+    if (!strcmp(state, "RUNNING")) {
+        assert(!arbitrator_running); arbitrator_running = 1; arbitrator_starts++;
+        if (pause_gate && pause_samples < 8) return -1;
+        if (scenario == RA_RUNNING_FAIL || scenario == CHANGE_STATE_FAIL) return -1;
+        uint8_t grant = scenario == RA_REFUSED ? 2 : 1;
+        if (scenario == RA_REVOKED) resource_event(RESOURCE, 2, NULL);
+        else if (scenario != RA_TIMEOUT) resource_event(RESOURCE, 1, &grant);
+        if (expire_before_open) atomic_fetch_add(&test_clock_offset_ms, 100001);
+        return 0;
     }
-    size_t begin = (size_t)((uintptr_t)address - (uintptr_t)scratch);
-    for (size_t i = begin; i < begin + n; i++) ctx->scratch_owned[i / 8] |= (uint8_t)(1u << (i % 8));
-    memcpy((void *)address, input, n); return 0;
+    assert(!strcmp(state, "STOP") && arbitrator_running);
+    arbitrator_running = 0; arbitrator_stops++;
+    return result;
 }
-
-static int recovery_scenario(void) { return scenario >= RECOVER_OK; }
-
-int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t a[6], int save_fp)
+static int fake_init(void)
 {
-    assert(ctx->attached && !ctx->quarantined && save_fp == 1);
-    unsigned id = (unsigned)fn - 1;
-    assert(id < FUNCTION_COUNT);
-    calls[id]++;
-    if (trace_count < sizeof trace / sizeof *trace) trace[trace_count++] = id;
-    switch (id) {
-    case MODE:
+    hit(INITIALIZE); reads_in_session = mode_calls_in_session = 0;
+    if (calls[INITIALIZE] == 2 && scenario != RECOVER_ZERO_MODE) { pause_zero_since = now_ms(); pause_trans_samples = 0; }
+    return scenario == INIT_FAIL ? -1 : 0;
+}
+static int fake_terminate(void) { return hit(TERMINATE); }
+static int fake_mode(int *output)
+{
+    hit(MODE);
+    if (fail_busy_mode && calls[OPEN_VIDEO]) return -1;
+    if (pause_race && arbitrator_running && calls[OPEN_VIDEO] && reads_in_session >= pause_after_reads) {
+        *output = forced_pause_mode;
+        if (preserve_stable == 1 || preserve_stable == 3) { segment.paused_display = 1; segment.stable_mode = 0; }
+        else if (preserve_stable == 2) segment.stable_mode = 0x13c;
+        resource_event(RESOURCE, 2, NULL);
+        return 0;
+    }
+    if (pause_gate) {
+        assert(!arbitrator_running || pause_samples >= 8);
+        mode_calls_in_session++;
+        *output = ++pause_samples <= 5 ? (int)forced_pause_mode : 0x30;
+        return 0;
+    }
+    if (busy_mode && calls[OPEN_VIDEO]) {
+        *output = busy_mode;
+        return 0;
+    }
+    if (scenario == REVOKE_MODE && calls[INITIALIZE] == 1 && reads_in_session >= 2) resource_event(RESOURCE, 2, NULL);
         if (force_read_pause && error_fired) {
-            *(uint32_t *)(uintptr_t)a[0] = forced_pause_mode;
-            break;
+            *output = forced_pause_mode;
+            return 0;
         }
         mode_calls_in_session++;
         // R7-6: teardown's output-mode read is diagnostic, after the encoder closes.
@@ -185,23 +220,23 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t a[6], int save
         }
         if (calls[MODE] == 2 && scenario == STOP_MODE) send_simple(fake_core_fd, CAP_STOP);
         if (calls[MODE] == 2 && scenario == EOF_MODE) shutdown(fake_core_fd, SHUT_WR);
-        if (scenario == MODE_TRANSITION) *(uint32_t *)(uintptr_t)a[0] = mode_calls_in_session <= 6 ? 0 : 0x30;
-        else if (scenario == MODE_120HZ) *(uint32_t *)(uintptr_t)a[0] = mode_calls_in_session <= 6 ? 0x40 : 0x30;
-        else if (scenario == MODE_120HZ_STOP) *(uint32_t *)(uintptr_t)a[0] = 0x40;
-        else if (scenario == MODE_CHANGED && attachments > 1)
-            *(uint32_t *)(uintptr_t)a[0] = mode_calls_in_session <= 6 ? 0x40 : 0x30;
-        else if (scenario == MODE_CHANGED_ZERO_PAUSE && attachments > 1) {
+        if (scenario == MODE_TRANSITION) *output = mode_calls_in_session <= 6 ? 0 : 0x30;
+        else if (scenario == MODE_120HZ) *output = mode_calls_in_session <= 6 ? 0x40 : 0x30;
+        else if (scenario == MODE_120HZ_STOP) *output = 0x40;
+        else if (scenario == MODE_CHANGED && calls[INITIALIZE] > 1)
+            *output = mode_calls_in_session <= 6 ? 0x40 : 0x30;
+        else if (scenario == MODE_CHANGED_ZERO_PAUSE && calls[INITIALIZE] > 1) {
             // Transitional mode 0 longer than both MODE_WAIT_MS and START_WAIT_MS, then jitter, then 0x30.
             if (now_ms() - pause_zero_since < MODE_WAIT_MS + 150) {
-                *(uint32_t *)(uintptr_t)a[0] = 0;
+                *output = 0;
             } else {
                 pause_trans_samples++;
-                *(uint32_t *)(uintptr_t)a[0] = pause_trans_samples == 1 ? 0x31 :
+                *output = pause_trans_samples == 1 ? 0x31 :
                                                pause_trans_samples == 2 ? 0 :
                                                pause_trans_samples == 3 ? 0x40 : 0x30;
             }
         }
-        else if (scenario == RECOVER_EARLY_MODE && attachments == 1 && reads_in_session && !error_fired) *(uint32_t *)(uintptr_t)a[0] = 0;
+        else if (scenario == RECOVER_EARLY_MODE && calls[INITIALIZE] == 1 && reads_in_session && !error_fired) *output = 0;
         else if (scenario == RECOVER_ZERO_MODE && error_fired) {
             // Console regression: 12 s of mode 0 after ReadVideo 0x81950009, with one
             // stray 0x13c halfway through. No 0x40 sample occurs anywhere in this case.
@@ -212,169 +247,142 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t a[6], int save
                     sample = 0x13c;
                     pause_trans_samples++;
                 }
-                *(uint32_t *)(uintptr_t)a[0] = sample;
+                *output = sample;
             } else {
                 mode_samples++;
-                *(uint32_t *)(uintptr_t)a[0] = 0x13c;
+                *output = 0x13c;
             }
         }
-        else if (recovery_scenario() && error_fired && attachments == 1) {
+        else if (recovery_scenario() && error_fired && calls[INITIALIZE] == 1) {
             mode_samples++;
-            *(uint32_t *)(uintptr_t)a[0] = scenario == RECOVER_120HZ ? 0x40 : 0x13c;
-        } else if (scenario == RECOVER_120HZ && attachments > 1)
-            *(uint32_t *)(uintptr_t)a[0] = mode_calls_in_session <= 6 ? 0x40 : 0x13c;
-        else if (recovery_scenario() && attachments > 1) *(uint32_t *)(uintptr_t)a[0] = 0x13c;
-        else *(uint32_t *)(uintptr_t)a[0] = calls[READ_VIDEO] > 0 ?
-            (scenario == MODE_CHANGED || scenario == MODE_CHANGED_ZERO_PAUSE) ? 0x40 : scenario == MODE_OTHER ? 0x31 : scenario == MODE_ZERO && attachments == 1 ? 0 : 0x30 : 0x30;
-        break;
-    case SET_CALLBACK:
-        assert(a[0] == FEATURE && a[1] == REMOTE_GETPID + 1);
-        if (scenario == CALLBACK_FAIL) return -1;
-        break;
-    case CHANGE_STATE:
-        assert(a[0] == FEATURE);
-        if (!strcmp((const char *)(uintptr_t)a[1], "RUNNING")) {
-            assert(!arbitrator_running);
-            if (scenario == CHANGE_STATE_FAIL) return -1;
-            arbitrator_running = 1; arbitrator_starts++;
-        } else {
-            assert(!strcmp((const char *)(uintptr_t)a[1], "STOP") && arbitrator_running);
-            assert(!calls[OPEN_VIDEO] || vclose == calls[OPEN_VIDEO] || scenario == VIDEO_OPEN_FAIL ||
-                   scenario == HANDLE_READ_FAIL || scenario == RECOVER_REOPEN_FAIL);
-            arbitrator_running = 0; arbitrator_stops++;
-            return stop_result;
-        }
-        break;
-    case CLEAR_CALLBACK: assert(!arbitrator_running); break;
-    case ENABLE_SCAN: if (scenario == ENABLE_SCAN_FAIL) return -1; break;
-    case AVCAP2_STATUS: break;
-    case AVCAP2_QUERY:
-        if (adaptive_case == 4) return -1;
-        memset((void *)(uintptr_t)a[1], 0x11, 0x20);
-        memset((void *)(uintptr_t)a[2], 0x22, 0x20); break;
-    case AVCAP2_STREAM_BUFFER:
-        *(uint64_t *)(uintptr_t)a[1] = (uintptr_t)video_mem;
-        *(uint64_t *)(uintptr_t)a[2] = adaptive_case == 5 ? STREAM_BUFFER_MAX + 1ull : sizeof video_mem;
-        break;
-    case REMOTE_MEMSET:
-        assert(a[0] == (uintptr_t)video_mem && a[1] == 0x80 && a[2] == sizeof video_mem);
-        memset(video_mem, 0x80, sizeof video_mem); return a[0];
-    case OPEN_VIDEO:
-        if (adaptive_case) {
-            unsigned size = le32(scratch + 8);
-            if (adaptive_case == 11 && calls[OPEN_VIDEO] <= 2) return (int32_t)OPEN_BUSY;
-            if (adaptive_case == 2 || ((adaptive_case == 1 || adaptive_case == 4) && size == 0x2e0)) return (int32_t)OPEN_BUSY;
-            if (adaptive_case == 6 || (adaptive_case == 8 && size == 0x2e8) ||
-                (adaptive_case == 9 && size == 0x2e0)) return -1;
-            if (size == 0x2e8) {
-                assert(!le32(scratch + 0x238) && !le32(scratch + 0x23c));
-                assert(le32(scratch + 0xdc) == 0x23);
-                assert(le32(scratch + 0x1b8) == (adaptive_case == 4 ? 0u : 0x11111111u));
-            }
-            *(uint64_t *)(uintptr_t)a[0] = video_handle; break;
-        }
-        if (scenario == RECOVER_ZERO_MODE && attachments > 1) {
-            // Neither the stray sample nor a partial stable run may reopen the encoder.
-            assert(now_ms() - pause_zero_since >= RECOVERY_ZERO_PAUSE_MS);
-            assert(pause_trans_samples == 1 && mode_samples >= 3);
-        }
-        assert(a[0] == (uint64_t)(uintptr_t)scratch && a[1] == a[0] + 8 && a[2] == 0);
-        assert(*(uint32_t *)(scratch + 8) == 0x2e0);
-        assert(*(uint32_t *)(scratch + 0x20) == profile.selector);
-        assert(*(uint32_t *)(scratch + 0x24) == profile.fps_flag);
-        assert(*(uint32_t *)(scratch + 0x2c) == 0);
-        assert(*(uint32_t *)(scratch + 0xd0) == profile.bitrate && *(uint32_t *)(scratch + 0xd4) == profile.bitrate);
-        assert(*(uint32_t *)(scratch + 0x210) == profile.width && *(uint32_t *)(scratch + 0x214) == profile.height);
-        assert(*(uint32_t *)(scratch + 0x2a8) != 0x40u); // never capture in 120 Hz mode
-        assert(*(uint32_t *)(scratch + 0x2a8) == (recovery_scenario() && attachments > 1 ? 0x13cu : 0x30u));
-        if (scenario == RECOVER_REOPEN_FAIL && attachments > 1) return -1;
-        if (scenario == VIDEO_OPEN_FAIL) return -1;
-        *(uint64_t *)(uintptr_t)a[0] = video_handle; break;
-    case BITRATE_SET:
-        assert(a[0] == video_handle && !saw_video_start);   // before Start, never after
-        assert(*(uint32_t *)(scratch + 0x780 + 8) == profile.bitrate);
-        saw_bitrate = 1; break;
-    case START:
-        if (scenario == STOP_SETUP) send_simple(fake_core_fd, CAP_STOP);
-        if (scenario == EOF_SETUP) shutdown(fake_core_fd, SHUT_WR);
-        if (scenario == SLOW_SETUP) usleep(START_WAIT_MS * 1000 + 10000);
-        assert(a[0] == video_handle && (saw_bitrate || adaptive_case));
-        if (start_retry == 2 && calls[START] == 1) return (int64_t)(int32_t)START_NO_STREAMBUF;
-        if (start_retry && calls[START] == 1) return -1;
-        saw_video_start = 1;
-        if (scenario == VIDEO_START_FAIL) return -1;
-        break;
-    case STOP: assert(a[0] == video_handle); vstop++; break;
-    case CLOSE:
-        assert(a[0] == video_handle); vclose++;
-        if (scenario == CLOSE_FAIL || scenario == RECOVER_BAD_CLEANUP) return -1;
-        break;
-    case HEADERS: {
-        assert(a[0] == video_handle && saw_video_start);
-        if (scenario == STOP_HEADERS) { send_simple(fake_core_fd, CAP_STOP); return 0; }
-        uint8_t *p = (void *)(uintptr_t)a[1];
-        put32(p, 0x10, scenario == BAD_HEADERS ? 129 : sizeof real_sps); put32(p, 0x98, 2);
-        memcpy(p + 0x18, real_sps, sizeof real_sps); p[0xa0] = 0x68; p[0xa1] = 0xee;
-        break;
+            *output = scenario == RECOVER_120HZ ? 0x40 : 0x13c;
+        } else if (scenario == RECOVER_120HZ && calls[INITIALIZE] > 1)
+            *output = mode_calls_in_session <= 6 ? 0x40 : 0x13c;
+        else if (recovery_scenario() && calls[INITIALIZE] > 1) *output = 0x13c;
+        else *output = calls[READ_VIDEO] > 0 ?
+            (scenario == MODE_CHANGED || scenario == MODE_CHANGED_ZERO_PAUSE) ? 0x40 : scenario == MODE_OTHER ? 0x31 : scenario == MODE_ZERO && calls[INITIALIZE] == 1 ? 0 : 0x30 : 0x30;
+    return 0;
+}
+static int fake_open(intptr_t *handle, const void *config, uint8_t flags)
+{
+    const uint8_t *record = config;
+    last_open_ms = now_ms();
+    hit(OPEN_VIDEO); assert(!flags && owned());
+    int shift = (int)cap_get32(record) - 0x2e0;
+    if (attempted_count < sizeof attempted_shifts / sizeof *attempted_shifts) attempted_shifts[attempted_count++] = shift;
+    assert(cap_get32(record + 0x18) == profile.selector);
+    assert(cap_get32(record + 0x1c) == profile.fps_flag);
+    assert(cap_get32(record + 0x28) == RESOURCE);
+    if (shift >= 0) {
+        assert(cap_get32(record + 0xc8) == profile.bitrate && cap_get32(record + 0xcc) == profile.bitrate);
+        assert(cap_get32(record + 0xd0) == (uint32_t)((uint64_t)profile.bitrate * 1001 / (profile.fps * 1000u)));
     }
-    case KEYFRAME: assert(a[0] == video_handle); break;
-    case READ_VIDEO:
-        assert(a[0] == video_handle && a[1] == (uint64_t)(uintptr_t)video_mem && a[2] == FRAME_CAP &&
-               a[3] == (uint64_t)(uintptr_t)(scratch + READ_META_OFF) && a[4] == 0);
-        // Simulate sceAvcap2ReadVideo writing output metadata into SceRemotePlay's scratch page.
-        memset((void *)(uintptr_t)a[3], 0x55, READ_META_LEN);
-        usleep(1000);
-        reads_in_session++;
+    opened_mode = cap_get32(record + 0x2a0 + shift);
+    assert(opened_mode != 0x40);
+    if (cancel_open && calls[OPEN_VIDEO] == 2) {
+        if (cancel_open == 1) quit = 1;
+        else if (cancel_open == 2) stop_requested = 1;
+        else if (cancel_open == 3) resource_event(RESOURCE, 2, NULL);
+        else atomic_fetch_add(&test_clock_offset_ms, 100001);
+    }
+    if (layout_test == 3 && shift == 0) return (int32_t)0x81950001u;
+    if (layout_test == 3 && shift == -0x18) return -2;
+    if (layout_test == 1 && shift != accept_shift) return open_result;
+    if (busy_for_ms && sessions == 1) {
+        if (!busy_started_ms) busy_started_ms = now_ms();
+        if (now_ms() - busy_started_ms < busy_for_ms) {
+            atomic_fetch_add(&test_clock_offset_ms, busy_step_ms);
+            return (int32_t)OPEN_BUSY;
+        }
+    }
+    if (busy_left) { busy_left--; return (int32_t)OPEN_BUSY; }
+    if (scenario == VIDEO_OPEN_FAIL || (scenario == RECOVER_REOPEN_FAIL && sessions > 1)) return (int32_t)CAPTURE_STUCK;
+    if (scenario == RECOVER_ZERO_MODE && sessions > 1) {
+        assert(now_ms() - pause_zero_since >= RECOVERY_ZERO_PAUSE_MS);
+        assert(pause_trans_samples == 1 && mode_samples >= 3);
+    }
+    *handle = video_handle;
+    return 0;
+}
+static int fake_start(intptr_t handle)
+{
+    hit(START); assert(handle == video_handle && owned());
+    if (scenario == STOP_SETUP) send_simple(fake_core_fd, CAP_STOP);
+    if (scenario == EOF_SETUP) shutdown(fake_core_fd, SHUT_WR);
+    if (scenario == SLOW_SETUP) usleep(START_WAIT_MS * 1000 + 10000);
+    if (scenario == VIDEO_START_FAIL) return -2;
+    return layout_test && attempted_shifts[attempted_count - 1] != accept_shift ? start_result : 0;
+}
+static int fake_stop(intptr_t handle) { assert(handle == video_handle); vstop++; return hit(STOP); }
+static int fake_close(intptr_t handle)
+{
+    assert(handle == video_handle); vclose++;
+    int rc = hit(CLOSE);
+    return scenario == CLOSE_FAIL || scenario == RECOVER_BAD_CLEANUP ? -1 : rc;
+}
+static int fake_headers(intptr_t handle, void *block)
+{
+    uint8_t *p = block;
+    uint64_t size; memcpy(&size, p, 8);
+    hit(HEADERS); assert(handle == video_handle && owned() && size == 0x1a8);
+    if (scenario == STOP_HEADERS) { send_simple(fake_core_fd, CAP_STOP); return 0; }
+    put64(p, 0x10, (scenario == BAD_HEADERS || (layout_test == 3 && attempted_shifts[attempted_count - 1] == 8)) ? 129 : sizeof real_sps); put64(p, 0x98, 2);
+    memcpy(p + 0x18, real_sps, sizeof real_sps); p[0xa0] = 0x68; p[0xa1] = 0xee;
+    return 0;
+}
+static int fake_keyframe(intptr_t handle)
+{
+    assert(handle == video_handle && owned());
+    if (scenario == REVOKE_KEY && sessions == 1 && reads_in_session >= 2) resource_event(RESOURCE, 2, NULL);
+    return hit(KEYFRAME);
+}
+static int big_idr; // 1: IDRs are 4000 bytes (a real picture), else 6
+static int fake_read(intptr_t handle, void *buffer, size_t capacity, void *desc, uint32_t flags)
+{
+    uint8_t *video_mem = buffer;
+    uint64_t size; memcpy(&size, desc, 8);
+    hit(READ_VIDEO);
+    assert(handle == video_handle && capacity == FRAME_CAP && size == 0x70 && flags == 1 && owned());
+    usleep(1000); reads_in_session++;
+    if (stop_after_reads && reads_in_session >= (unsigned)stop_after_reads) quit = 1;
+    if (scenario == REVOKE_STREAM && sessions == 1 && reads_in_session == 3) {
+        resource_event(RESOURCE, 2, NULL); return (int32_t)0x81950009u;
+    }
         if (force_read_pause) { error_fired = 1; return (int64_t)(int32_t)0x81950009u; }
-        if (scenario == RESTORED_ABORT) { ctx->quarantined = ctx->aborted_restored = 1; return SL_CALL_ERROR; }
-        if (scenario == TRANSPORT_FAIL) { ctx->quarantined = 1; return SL_CALL_ERROR; }
         if (scenario == READ_NOTHING_START || (scenario == READ_NOTHING_ONCE && reads_in_session == 3)) return (int64_t)(int32_t)0x81950002u;
         if ((scenario == RECOVER_NOTHING || scenario == RECOVER_NOTHING_ALWAYS) &&
-            (attachments == 1 || scenario == RECOVER_NOTHING_ALWAYS) && reads_in_session >= 3) {
+            (sessions == 1 || scenario == RECOVER_NOTHING_ALWAYS) && reads_in_session >= 3) {
             error_fired = 1;
             return (int64_t)(int32_t)0x81950002u;
         }
         if (recovery_scenario() && scenario != RECOVER_NOTHING && scenario != RECOVER_NOTHING_ALWAYS &&
-            attachments == 1 && reads_in_session == 3) {
+            sessions == 1 && reads_in_session == 3) {
             error_fired = 1;
             if (scenario == RECOVER_ZERO_MODE) pause_zero_since = now_ms();
-            if (scenario == RECOVER_TRANSPORT) { ctx->quarantined = 1; return SL_CALL_ERROR; }
             if (scenario == RECOVER_UNKNOWN_ERROR) return (int64_t)(int32_t)0x81950001u;
             return (int64_t)(int32_t)0x81950009u;
         }
         // R7-12: advance the monotonic clock deterministically inside live reads so session 5
         // starts with all 4 reopens in the rolling minute, then ages the oldest reopen out.
         if ((scenario == RECOVER_WINDOW_ELAPSED || scenario == RECOVER_WINDOW_EXHAUSTED) && reads_in_session == 2) {
-            if (attachments == 2 || attachments == 3)
+            if (sessions == 2 || sessions == 3)
                 atomic_fetch_add(&test_clock_offset_ms, (uint64_t)RECOVERY_WINDOW_MS / 3u);
-            else if (attachments == RECOVERY_MAX + 1)
+            else if (sessions == RECOVERY_MAX + 1)
                 atomic_fetch_add(&test_clock_offset_ms, (uint64_t)RECOVERY_WINDOW_MS / 3u + 5000u);
         }
-        if (scenario == RECOVER_SECOND_FAULT && attachments > 1 && reads_in_session == 3)
+        if (scenario == RECOVER_SECOND_FAULT && sessions > 1 && reads_in_session == 3)
             return (int64_t)(int32_t)0x81950009u;
-        if (scenario == RECOVER_WINDOW_ELAPSED && attachments > 1 && attachments <= RECOVERY_MAX + 1 && reads_in_session == 3)
+        if (scenario == RECOVER_WINDOW_ELAPSED && sessions > 1 && sessions <= RECOVERY_MAX + 1 && reads_in_session == 3)
             return (int64_t)(int32_t)0x81950009u;
-        if (scenario == RECOVER_WINDOW_EXHAUSTED && attachments > 1 && reads_in_session == 3)
+        if (scenario == RECOVER_WINDOW_EXHAUSTED && sessions > 1 && reads_in_session == 3)
             return (int64_t)(int32_t)0x81950009u;
         if (scenario == VIDEO_OVERSIZE) return FRAME_CAP + 1;
         // an IDR, or (second read on) a P slice, as Annex-B access units
         if (scenario == NO_IDR || (reads_in_session % 2 == 0 && scenario != OK)) memcpy(video_mem, "\0\0\0\1\x41\x80", 6);
         else memcpy(video_mem, "\0\0\0\1\x65\x80", 6);
+        if (big_idr && video_mem[4] == 0x65) { memset(video_mem + 6, 0x55, 3994); return 4000; }
         return 6;
-    case REMOTE_MALLOC: return (intptr_t)video_mem;
-    case REMOTE_FREE: assert(a[0] == (uint64_t)(uintptr_t)video_mem); freed++; return (int64_t)0xffffffffu;
-    default: break;
-    }
-    return 0;
 }
-
-int64_t sl_inject_cleanup_call(sl_inject *ctx, intptr_t fn, const uint64_t args[6])
-{
-    int q = ctx->quarantined; ctx->quarantined = 0;
-    int64_t rc = inj_call_fast(ctx, fn, args, 1);
-    ctx->quarantined |= q; return rc;
-}
-
 // ---- the fake core -------------------------------------------------------------------------
 
 static const uint8_t token[CAP_TOKEN_BYTES] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0xfe};
@@ -440,6 +448,7 @@ static int run_helper(const struct start_req *req, struct seen *s, int *rc_out, 
     } else unlink(CONN_FILE);
     net_fd = -1; net_dead = stop_requested = key_requested = 0; inbox_len = 0; quit = 0;
     pthread_t t;
+    atomic_store(&watchdog_stop, 0);
     pthread_create(&t, NULL, helper_thread, NULL);
     int fd = -1;
     struct pollfd pf = {.fd = listener, .events = POLLIN};
@@ -456,7 +465,7 @@ static int run_helper(const struct start_req *req, struct seen *s, int *rc_out, 
         }
         fake_core_fd = fd;
         if (send_start_msg) send_start(fd, req);
-        unsigned want_videos = (scenario == RECOVER_OK || scenario == RECOVER_ZERO_MODE || scenario == RECOVER_NOTHING || scenario == RECOVER_120HZ || scenario == MODE_CHANGED || scenario == MODE_CHANGED_ZERO_PAUSE || scenario == MODE_ZERO) ? 6 :
+        unsigned want_videos = ((scenario == REVOKE_STREAM || scenario == REVOKE_MODE || scenario == REVOKE_KEY) || scenario == RECOVER_OK || scenario == RECOVER_ZERO_MODE || scenario == RECOVER_NOTHING || scenario == RECOVER_120HZ || scenario == MODE_CHANGED || scenario == MODE_CHANGED_ZERO_PAUSE || scenario == MODE_ZERO) ? 6 :
                                (scenario == RECOVER_WINDOW_ELAPSED) ? (RECOVERY_MAX + 2u) * 2u + 1u :
                                (scenario == RECOVER_SECOND_FAULT || scenario == RECOVER_NOTHING_ALWAYS || scenario == RECOVER_WINDOW_EXHAUSTED || scenario == RECOVER_UNKNOWN_ERROR) ? 1000 : 8; // fault ends it
         for (;;) {
@@ -470,7 +479,7 @@ static int run_helper(const struct start_req *req, struct seen *s, int *rc_out, 
             case CAP_VIDEO:
                 s->videos++;
                 if (hh.flags & CAP_KEY) s->keys++;
-                assert(hh.len == 6 && !memcmp(buf, "\0\0\0\1", 4));
+                assert((hh.len == 6 || (big_idr && hh.len == 4000)) && !memcmp(buf, "\0\0\0\1", 4));
                 if (s->last_state == CAP_RECOVERING || s->headers > 1) s->frames_after_recovering++;
                 break;
             case CAP_HEADERS:
@@ -498,7 +507,7 @@ static int run_helper(const struct start_req *req, struct seen *s, int *rc_out, 
             default: assert(0);
             }
             if (s->videos >= 2 && !keyed) { send_simple(fd, CAP_KEYFRAME); keyed = 1; }
-            const int need_post_recover = scenario == RECOVER_OK || scenario == RECOVER_ZERO_MODE || scenario == RECOVER_NOTHING || scenario == RECOVER_120HZ || scenario == MODE_CHANGED || scenario == MODE_CHANGED_ZERO_PAUSE || scenario == MODE_ZERO;
+            const int need_post_recover = (scenario == REVOKE_STREAM || scenario == REVOKE_MODE || scenario == REVOKE_KEY) || scenario == RECOVER_OK || scenario == RECOVER_ZERO_MODE || scenario == RECOVER_NOTHING || scenario == RECOVER_120HZ || scenario == MODE_CHANGED || scenario == MODE_CHANGED_ZERO_PAUSE || scenario == MODE_ZERO;
             if (!stopped && s->videos >= want_videos && (!need_post_recover || s->frames_after_recovering >= 3) &&
                 s->last_state == CAP_LIVE) {
                 stopped = 1;
@@ -511,24 +520,33 @@ static int run_helper(const struct start_req *req, struct seen *s, int *rc_out, 
     close(listener);
     void *res = NULL;
     pthread_join(t, &res);
+    assert(atomic_load(&watchdog_stop));
     *rc_out = (int)(intptr_t)res;
-    assert(arbitrator_stops == arbitrator_starts - (unsigned)(scenario == TRANSPORT_FAIL || scenario == RECOVER_TRANSPORT));
+    assert(arbitrator_stops == arbitrator_starts);
     return 0;
 }
 
 static void reset_fake(void)
 {
-    force_read_pause = optional_exports = adaptive_case = start_retry = 0;
-    v1_fill = 0;
-    trace_count = 0; winner = (struct avcap_cache){0};
-    unlink(ABI_CACHE_PATH); unlink(ABI_CACHE_PATH ".tmp");
+    session_stop_race = fail_busy_mode = expire_before_open = 0;
+    force_read_pause = layout_test = busy_left = error_fired = arbitrator_running = cancel_open = 0;
+    pause_race = pause_gate = pause_samples = stop_after_reads = busy_mode = preserve_stable = 0;
+    pause_after_reads = opened_mode = busy_step_ms = 0;
+    busy_for_ms = busy_started_ms = last_open_ms = 0;
+    big_idr = opened_shift = opened_by_discovery = 0;
+    cleanup_function = -1; cleanup_error = -1;
+    open_result = (int32_t)0x81950001u; start_result = 0; accept_shift = 0;
+    trace_count = attempted_count = 0;
+    winner = (struct layout_cache){0}; have_winner = 0; layout_attempts = 0;
+    unlink(LAYOUT_CACHE_PATH); unlink(LAYOUT_CACHE_PATH ".tmp");
     atomic_store(&test_clock_offset_ms, 0);
-    memset(scratch, 0xab, sizeof scratch);
     memset(calls, 0, sizeof calls);
-    vstop = vclose = detached = freed = attachments = mode_samples = reads_in_session = mode_calls_in_session = 0;
+    vstop = vclose = unregistered = sessions = mode_samples = reads_in_session = mode_calls_in_session = 0;
     pause_zero_since = 0; pause_trans_samples = 0;
-    saw_video_start = saw_bitrate = error_fired = arbitrator_running = 0;
     arbitrator_starts = arbitrator_stops = 0;
+    firmware_sdk = 0x13000000u; api_state = 1;
+    avcap = (struct avcap_api){fake_reg, fake_unreg, fake_request, fake_list, fake_init, fake_terminate,
+                             fake_mode, fake_open, fake_start, fake_stop, fake_close, fake_headers, fake_keyframe, fake_read};
 }
 
 static const struct start_req profiles[] = {
@@ -536,179 +554,92 @@ static const struct start_req profiles[] = {
     {4, 0, 15000000, 1920, 1080, 30}, {4, 1, 15000000, 1920, 1080, 60},
 };
 
-static int supervisor_cases(void)
+static void test_watchdog_exit(int status)
 {
-    for (int phase = 0; phase < 4; phase++) {
-        assert(!sl_broker_open(&supervisor));
-        end_holds = end_attempts = 0;
-        if (phase != 0) {
-            memset(&supervisor.context, 0, sizeof supervisor.context);
-            supervisor.context.attached = 1;
-            memcpy(supervisor.context.scratch_backup, scratch, sizeof scratch);
-            end_holds = phase == 3 ? RESTORE_MAX_ATTEMPTS - 1 : 0;
-        }
-        progress = mmap(NULL, sizeof *progress, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
-        assert(progress != MAP_FAILED);
-        memset(progress, 0, sizeof *progress); atomic_init(&progress->heartbeat_ms, now_ms());
-        log_file = fopen(LOG_PATH, "w"); assert(log_file);
-        int lock_fd = open(LOCK_PATH, O_CREAT | O_RDWR, 0600); assert(lock_fd >= 0);
-        pid_t child = fork(); assert(child >= 0);
-        if (!child) {
-            sl_broker_worker(&supervisor);
-            signal(SIGTERM, SIG_IGN);
-            if (phase == 0 || phase == 3) _exit(phase == 3);
-            if (phase == 2) {
-                sl_inject view = {0};
-                (void)sl_broker_request(&view, (enum sl_rpc_op)999, 0, NULL, 0, NULL, 0, NULL);
-                _exit(1);
-            }
-            for (;;) pause(); // stopped by the real supervisor watchdog
-        }
-        sl_broker_parent(&supervisor); quit = 0;
-        struct supervision request = {child, lock_fd};
-        int result = (int)(intptr_t)supervise(&request);
-        assert(result == (phase == 0 ? 0 : 1));
-        assert(!supervisor.context.attached && !progress && !supervisor.shared);
-        assert(end_attempts == (phase == 0 ? 0 : phase == 3 ? (int)RESTORE_MAX_ATTEMPTS : 1));
-        int status; assert(waitpid(child, &status, WNOHANG) == -1 && errno == ECHILD);
-        log_file = NULL;
-    }
-    // Permanent restoration failure must exit the entire tracer, not return a thread
-    // result or retry forever. A pipe exposes each attempt and closes on process exit.
-    int report[2]; assert(!pipe(report));
-    uint64_t started = now_ms();
-    pid_t tracer = fork(); assert(tracer >= 0);
-    if (!tracer) {
-        close(report[0]); end_report_fd = report[1];
-        assert(!sl_broker_open(&supervisor));
-        supervisor.context.attached = 1;
-        supervisor.context.target_pid = 123;
-        supervisor.context.stage = "end-stop-failed";
-        end_holds = RESTORE_MAX_ATTEMPTS + 1;
-        progress = mmap(NULL, sizeof *progress, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
-        assert(progress != MAP_FAILED);
-        memset(progress, 0, sizeof *progress); atomic_init(&progress->heartbeat_ms, now_ms());
-        log_file = fopen(LOG_PATH, "w"); assert(log_file);
-        int lock_fd = open(LOCK_PATH, O_CREAT | O_RDWR, 0600); assert(lock_fd >= 0);
-        pid_t child = fork(); assert(child >= 0);
-        if (!child) { sl_broker_worker(&supervisor); _exit(0); }
-        sl_broker_parent(&supervisor); quit = 0;
-        struct supervision request = {child, lock_fd};
-        (void)supervise(&request);
-        _exit(99); // exhaustion must terminate inside supervise()
-    }
-    close(report[1]);
-    unsigned attempts = 0;
-    for (;;) {
-        struct pollfd p = {.fd = report[0], .events = POLLIN};
-        assert(poll(&p, 1, 3000) > 0); // an unbounded retention loop must fail this test
-        char marker;
-        ssize_t n = read(report[0], &marker, 1);
-        if (!n) break;
-        assert(n == 1 && marker == 'R' && ++attempts <= RESTORE_MAX_ATTEMPTS);
-    }
-    close(report[0]);
-    int status; assert(waitpid(tracer, &status, 0) == tracer);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 1);
-    assert(attempts == RESTORE_MAX_ATTEMPTS);
-    assert(now_ms() - started >= (RESTORE_MAX_ATTEMPTS - 1) * RECOVERY_POLL_US / 1000);
-    FILE *log = fopen(LOG_PATH, "r"); assert(log);
-    char lines[4096] = {0}; assert(fread(lines, 1, sizeof lines - 1, log) > 0); fclose(log);
-    for (unsigned i = 1; i < RESTORE_MAX_ATTEMPTS; i++) {
-        char expect[64];
-        snprintf(expect, sizeof expect, "retaining tracer and retrying (%u/%u)", i, RESTORE_MAX_ATTEMPTS);
-        assert(strstr(lines, expect));
-    }
-    char final_line[96];
-    snprintf(final_line, sizeof final_line, "after %u attempts; supervisor exiting to release target=123", RESTORE_MAX_ATTEMPTS);
-    assert(strstr(lines, final_line));
-    return 5;
+    atomic_store(&watchdog_exit_status, status);
+    atomic_fetch_add(&watchdog_exits, 1);
 }
 
-static int always_cancelled(void) { return 1; }
-static unsigned cancel_checks;
-static int cancel_after_publish(void) { return ++cancel_checks > 1; }
-
-static void broker_cancelled_handle(void)
+static void wait_atomic(atomic_int *value)
 {
-    sl_broker b;assert(!sl_broker_open(&b));
-    b.context.attached = 1;
-    b.context.scratch = (intptr_t)scratch;
-    memcpy(scratch, &video_handle, sizeof video_handle); // OpenVideo succeeded in supervisor
-    pid_t child = fork();assert(child >= 0);
-    if (!child) {
-        sl_broker_worker(&b);sl_broker_set_cancel(always_cancelled);
-        struct capture c = {0};c.ctx.attached = 1;c.ctx.scratch = (intptr_t)scratch;
-        c.fn[CLOSE] = CLOSE + 1;
-        uint64_t handle = 0;
-        assert(sl_broker_request(&c.ctx, SL_RPC_READ, (intptr_t)scratch, &handle, 8, NULL, 0, NULL) == SL_CALL_ERROR);
-        assert(errno == ECANCELED);
-        assert(!take_handle(&c, (intptr_t)scratch) && c.video_open && c.video == video_handle);
-        vclose = 0;
-        cleanup(&c);
-        assert(vclose == 1 && !c.cleanup_failed && !c.video_unknown);
-        _exit(0);
+    // Use real time here: the watchdog's clock stays fixed until the test advances it.
+    struct timespec start, now; assert(!clock_gettime(CLOCK_MONOTONIC, &start));
+    while (!atomic_load(value)) {
+        assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+        assert(now.tv_sec - start.tv_sec < 3);
+        usleep(1000);
     }
-    sl_broker_parent(&b);
-    assert(!sl_broker_poll(&b, 1000));
-    int status;assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
-    assert(!sl_broker_recover(&b) && !sl_broker_close(&b));
 }
 
-static void broker_deadline_cases(void)
+static int watchdog_cases(void)
 {
-    for (int phase = 0; phase < 4; phase++) {
-        int cancel = phase == 1;
-        sl_broker b;
-        assert(!sl_broker_open(&b));
-        b.timeout_ms = 30;
-        if (phase >= 2) {
-            b.context.attached = 1;
-            end_holds = phase == 2;
-            end_delay_us = phase == 2 ? 60000 : 10000;
-            if (phase == 3) b.timeout_ms = 1000;
+    for (int phase = 0; phase < 7; phase++) {
+        atomic_store(&test_clock_fixed_ms, 100000);
+        atomic_store(&test_clock_fixed, 1);
+        atomic_store(&watchdog_clock_reads, 0);
+        atomic_store(&watchdog_exits, 0);
+        atomic_store(&watchdog_exit_status, 0);
+        atomic_store(&watchdog_stop, 0);
+        atomic_store(&progress.heartbeat_ms, 100000);
+        atomic_store(&progress.function, READ_VIDEO + 1);
+        quit = phase == 4;
+        int held_fd = -1;
+        if (phase == 5) assert(!pthread_mutex_lock(&log_mutex));
+        if (phase == 6) {
+            held_fd = open(LOG_PATH ".lock", O_CREAT | O_RDWR, 0600);
+            assert(held_fd >= 0 && !flock(held_fd, LOCK_EX));
         }
-        pid_t child = fork(); assert(child >= 0);
-        if (!child) {
-            sl_broker_worker(&b);
-            if (cancel) sl_broker_set_cancel(always_cancelled);
-            if (phase == 3) { cancel_checks = 0; sl_broker_set_cancel(cancel_after_publish); }
-            sl_inject view = {0};
-            uint64_t start = now_ms();
-            int64_t result = sl_broker_request(&view, SL_RPC_END, 0, NULL, 0, NULL, 0, NULL);
-            if (phase == 3) {
-                assert(!result && cancel_checks > 1 && !view.attached && !view.quarantined && !b.failed);
-            } else {
-                assert(result == SL_CALL_ERROR && errno == (cancel ? ECANCELED : ETIMEDOUT));
-                assert(view.quarantined == !cancel && b.failed == !cancel && now_ms() - start < 1000);
-            }
-            unsigned sequence = b.sequence;
-            assert(sl_broker_request(&view, SL_RPC_END, 0, NULL, 0, NULL, 0, NULL) == SL_CALL_ERROR);
-            assert(b.sequence == sequence);
-            _exit(0);
+        pthread_t thread; assert(!pthread_create(&thread, NULL, watchdog_run, NULL));
+        wait_atomic(&watchdog_clock_reads);
+        if ((phase >= 1 && phase <= 3) || phase >= 5) {
+            atomic_store(&test_clock_fixed_ms, 100000 + WATCHDOG_SOFT_MS);
+            wait_atomic(&quit);
         }
-        sl_broker_parent(&b);
-        if (phase >= 2) {
-            assert(sl_broker_poll(&b, 1000) == (phase == 2 ? -1 : 0));
-            assert(b.context.attached == (phase == 2));
+        if (phase == 2 || phase >= 5) {
+            atomic_store(&test_clock_fixed_ms, 100000 + WATCHDOG_HARD_MS);
+            wait_atomic(&watchdog_exits);
+        } else if (phase == 3) {
+            uint64_t resumed = 100000 + WATCHDOG_SOFT_MS + TERM_GRACE_MS;
+            atomic_store(&progress.heartbeat_ms, resumed);
+            atomic_store(&test_clock_fixed_ms, resumed);
+            wait_atomic(&watchdog_exits);
+        } else if (phase == 4) {
+            // External quit gets the same grace bound, even with a fresh heartbeat.
+            atomic_store(&progress.heartbeat_ms, 100000 + TERM_GRACE_MS);
+            atomic_store(&test_clock_fixed_ms, 100000 + TERM_GRACE_MS);
+            wait_atomic(&watchdog_exits);
+        } else {
+            atomic_store(&watchdog_stop, 1);
         }
-        int status; assert(waitpid(child, &status, 0) == child);
-        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-        end_delay_us = 0;
-        assert(!sl_broker_recover(&b) && !sl_broker_close(&b));
+        assert(!pthread_join(thread, NULL));
+        if (phase == 5) assert(!pthread_mutex_unlock(&log_mutex));
+        if (held_fd >= 0) close(held_fd);
+        assert(atomic_load(&watchdog_exits) == (phase >= 2));
+        if (phase >= 2) assert(atomic_load(&watchdog_exit_status) == 1);
+        if (!phase) assert(!quit);
+        atomic_store(&test_clock_fixed, 0);
     }
+    FILE *file = fopen(LOG_PATH, "r"); assert(file);
+    char line[600]; int stage = 0;
+    while (fgets(line, sizeof line, file))
+        if (strstr(line, "watchdog exiting capture process; stage=ReadVideo; encoder cleanup unconfirmed")) stage = 1;
+    fclose(file); assert(stage);
+    atomic_store(&watchdog_stop, 1); quit = 0; beat();
+    return 7;
 }
 
 static void log_cases(void)
 {
-    fclose(log_file); log_file = NULL;
+    atomic_store(&flock_calls, 0); atomic_store(&flock_interrupts, 1);
+    log_write("EINTR retry fixture\n");
+    assert(atomic_load(&flock_calls) == 2 && !atomic_load(&flock_interrupts));
     unlink(LOG_PATH);
     assert(!symlink("log-victim", LOG_PATH));
     log_line("must not follow symlink");
     assert(access("log-victim", F_OK) == -1);
     unlink(LOG_PATH);
-    log_file = log_open(); assert(log_file);
-    assert(!ftruncate(fileno(log_file), LOG_LIMIT - 10));
+    FILE *sized = log_open(); assert(sized);
+    assert(!ftruncate(fileno(sized), LOG_LIMIT - 10)); fclose(sized);
     pid_t child = fork(); assert(child >= 0);
     if (!child) { log_line("worker after rotation"); _exit(0); }
     int status; assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
@@ -771,100 +702,394 @@ static void first_read_pause_cases(void)
             int pair[2]; assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
             net_fd = pair[0]; net_dead = stop_requested = key_requested = quit = 0; inbox_len = 0;
             assert(capture_session(&profile, &window, 0) == SESS_PAUSED);
-            assert(!segment.frames && segment.paused_display && vstop == 1 && vclose == 1 && detached == 1);
+            assert(!segment.frames && segment.paused_display && vstop == 1 && vclose == 1 && unregistered == 1);
             close(pair[0]); close(pair[1]); net_fd = -1;
         }
     }
     force_read_pause = 0;
 }
 
-static void adaptive_cases(void)
+
+static uint64_t get64(const uint8_t *p) { uint64_t n; memcpy(&n, p, 8); return n; }
+static void write_cache(const void *p, size_t n)
 {
-    for (int test = 0; test < 13; test++) {
-        scenario = OK; reset_fake(); profile = profiles[0];
-        optional_exports = test != 0 && test != 6;
-        adaptive_case = test == 0 || test == 10 || test == 12 ? 0 : test == 2 ? 2 : test == 4 ? 4 : test == 5 ? 5 : test == 6 ? 6 : test == 8 ? 8 : test == 9 ? 9 : test == 11 ? 11 : 1;
-        start_retry = test == 7 ? 1 : test == 12 ? 2 : 0;
-        if (test == 3 || test == 4 || test == 5 || test == 7 || test == 8) winner.abi = ABI_V2_BUFS;
-        net_fd = -1; net_dead = stop_requested = quit = 0;
-        struct capture c = {.startup_deadline = now_ms() + 3000};
-        assert(!sl_inject_begin("SceRemotePlay", &c.ctx));
-        assert(!bind_functions(&c));
-        assert(good(REMOTE(&c, INITIALIZE))); c.initialized = 1;
-        uint32_t mode = 0x30;
-        int64_t rc = open_adaptive(&c, c.ctx.scratch, &mode, &profile);
-        if (test == 2) {
-            assert((uint32_t)rc == OPEN_BUSY && calls[OPEN_VIDEO] == 2 + OPEN_RETRIES);
-            // Primary exhausted its retries before the single V2 attempt.
-            assert(c.abi == ABI_V2_BUFS && calls[AVCAP2_QUERY] == 1);
-        } else if (test == 6) {
-            assert(!good(rc) && calls[OPEN_VIDEO] == 1 && !calls[AVCAP2_QUERY]);
+    FILE *f = fopen(LAYOUT_CACHE_PATH, "w"); assert(f);
+    assert(fwrite(p, 1, n, f) == n && !fclose(f));
+}
+
+static void direct_cases(void)
+{
+    scenario = OK; profile = profiles[0]; reset_fake();
+    assert(firmware_select(0x13000000u, 0x10200000u, 4, 0) == 0x13000000u);
+    assert(firmware_select(0, 0x07000000u, 4, 0) == 0x07000000u);
+    assert(!firmware_select(0, 0x07000000u, 3, 0));
+    assert(!firmware_select(0, 0x07000000u, 4, -1));
+    static const struct { uint32_t fw; int shift; uint8_t size[8], rate_block[8]; } known[] = {
+        {0x13000000u, 0, {0xe0,2,0,0,0,0,0,0}, {0xe0,0,0,0,0,0,0,0}},
+        {0x13600000u, 8, {0xe8,2,0,0,0,0,0,0}, {0xe8,0,0,0,0,0,0,0}},
+        {0x10200000u, -0x18, {0xc8,2,0,0,0,0,0,0}, {0xc8,0,0,0,0,0,0,0}},
+        {0x07000000u, -0x20, {0xc0,2,0,0,0,0,0,0}, {0xc0,0,0,0,0,0,0,0}},
+        {0x09600000u, -0x20, {0xc0,2,0,0,0,0,0,0}, {0xc0,0,0,0,0,0,0,0}},
+    };
+    for (unsigned i = 0; i < sizeof known / sizeof *known; i++) {
+        assert(record_shift(known[i].fw) == known[i].shift);
+        uint8_t record[RECORD_CAPACITY];
+        assert(build_config(record, known[i].shift, 0x13c, &profile) == get64(known[i].size));
+        assert(!memcmp(record, known[i].size, 8) && !memcmp(record + 0xb8, known[i].rate_block, 8));
+        assert(get64(record + 8) == 0x28 && get64(record + 0x30) == 0x58);
+        assert(get64(record + 0x38) == 0x18 && get64(record + 0x50) == 0x10 && get64(record + 0x88) == 0x30);
+        assert(get64(record + 0x1e8 + known[i].shift) == 0xf8);
+        assert(get64(record + 0x1f0 + known[i].shift) == 0x28);
+        assert(get64(record + 0x218 + known[i].shift) == 0x88);
+        assert(get64(record + 0x2a8 + known[i].shift) == 0x10);
+        assert(cap_get32(record + 0x2a0 + known[i].shift) == 0x13c);
+        assert(cap_get32(record + 0x94) == 300);
+        if (known[i].shift >= 0) {
+            assert(get64(record + 0xc0) == 0x20 && get64(record + 0xe0) == 0x20 && get64(record + 0x100) == 0x20);
+            assert(get64(record + 0x120) == 0x18);
+            assert(cap_get32(record + 0xc8) == 10000000 && cap_get32(record + 0xcc) == 10000000);
+            assert(cap_get32(record + 0xd0) == 333666);
         } else {
-            assert(good(rc));
-            assert(c.abi == (test == 0 || test == 8 || test == 10 || test == 11 || test == 12 ? ABI_V1 : test == 4 ? ABI_V2_PLAIN : ABI_V2_BUFS));
-            if (test == 0 || test == 10) {
-                assert(trace_count == 3 && trace[0] == INITIALIZE && trace[1] == ENABLE_SCAN && trace[2] == OPEN_VIDEO);
+            assert(!get64(record + 0xe0) && !get64(record + 0x100) && !get64(record + 0x120));
+            size_t qp = known[i].shift == -0x20 ? 0xac : 0xc4;
+            assert(cap_get32(record + qp) == 27 && cap_get32(record + qp + 4) == 31);
+            assert(cap_get32(record + 0xcc) == 0 && cap_get32(record + 0xd0) == 0);
+        }
+    }
+    assert(record_shift(0x133fffffu) == 0 && record_shift(0x13400000u) == 8 && record_shift(0x14000000u) == 0);
+    uint8_t nal[0x1a8] = {0}, annexb[512]; size_t length = 0;
+    put64(nal, 0, sizeof nal); put64(nal, 0x10, sizeof real_sps); memcpy(nal + 0x18, real_sps, sizeof real_sps);
+    put64(nal, 0x98, 2); memcpy(nal + 0xa0, "\x68\xee", 2);
+    put64(nal, 0x120, 2); memcpy(nal + 0x128, "\x06\x80", 2);
+    assert(!headers_annexb(nal, sizeof nal, annexb, sizeof annexb, &length));
+    assert(length == sizeof real_sps + 16 && !memcmp(annexb + length - 6, "\0\0\0\1\x06\x80", 6));
+    put64(nal, 0x10, 0x100000005ull);
+    assert(headers_annexb(nal, sizeof nal, annexb, sizeof annexb, &length));
+
+    cache_save(-8); have_winner = 0; cache_load(); assert(have_winner && winner.shift == -8);
+    firmware_sdk++; cache_load(); assert(!have_winner); firmware_sdk--;
+    struct layout_cache hint = {firmware_sdk, 7}; write_cache(&hint, sizeof hint); cache_load(); assert(!have_winner);
+    hint.shift = 8; write_cache(&hint, sizeof hint - 1); cache_load(); assert(!have_winner);
+    uint8_t oversized[sizeof hint + 1] = {0}; memcpy(oversized, &hint, sizeof hint);
+    write_cache(oversized, sizeof oversized); cache_load(); assert(!have_winner);
+    unlink(LAYOUT_CACHE_PATH); assert(!symlink("missing-layout", LAYOUT_CACHE_PATH)); cache_load(); assert(!have_winner);
+    unlink(LAYOUT_CACHE_PATH); assert(!mkdir(LAYOUT_CACHE_PATH, 0700)); cache_load(); assert(!have_winner); rmdir(LAYOUT_CACHE_PATH);
+    assert(!mkfifo(LAYOUT_CACHE_PATH, 0600)); cache_load(); assert(!have_winner); unlink(LAYOUT_CACHE_PATH);
+
+    const int cleanups[] = {STOP, CLOSE, TERMINATE, RA_REQUEST, RA_UNREGISTER};
+    for (int failure = -1; failure < 5; failure++) {
+        for (int positive = 0; positive < 2; positive++) {
+            reset_fake(); scenario = OK;
+            cleanup_function = failure < 0 ? -1 : cleanups[failure]; cleanup_error = positive ? 1 : -1;
+            arbitrator_running = 1;
+            struct capture c = {.video = video_handle, .started = 1, .opened = 1, .initialized = 1,
+                                .requested = 1, .registered = 1, .output_mode = 0x30};
+            cleanup(&c);
+            const unsigned expected[] = {STOP, CLOSE, MODE, TERMINATE, RA_REQUEST, RA_UNREGISTER};
+            assert(trace_count == sizeof expected / sizeof *expected && !memcmp(trace, expected, sizeof expected));
+            assert(c.cleanup_failed == (failure >= 0 && (!positive || cleanups[failure] == RA_UNREGISTER)));
+        }
+    }
+    // Primary may retry busy; discovery candidates each get one clean session.
+    for (unsigned test = 0; test < 6; test++) {
+        reset_fake(); scenario = OK; profile = profiles[0]; net_fd = -1;
+        net_dead = stop_requested = quit = 0; inbox_len = 0;
+        memset(&segment, 0, sizeof segment);
+        layout_test = 1; accept_shift = 8;
+        if (test == 1) { cache_save(-8); accept_shift = -0x18; }
+        if (test == 2) accept_shift = 100;
+        if (test == 3) { accept_shift = 100; open_result = (int32_t)CAPTURE_STUCK; }
+        if (test == 4) { layout_test = 2; start_result = (int32_t)START_LAYOUT_ERROR; }
+        if (test == 5) { layout_test = 0; busy_left = 2; }
+        struct capture c = {.startup_deadline = now_ms() + 100000};
+        uint32_t mode = 0;
+        int rc = open_layout(&c, &profile, 0, annexb, &length, &mode);
+        if (test == 2 || test == 3) assert(rc);
+        else assert(!rc && c.started && opened_shift == attempted_shifts[attempted_count - 1]);
+        if (test == 4) assert(calls[START] == 2 && vclose == 1 && !vstop);
+        if (test == 0 || test == 4) {
+            assert(attempted_count == 2 && attempted_shifts[0] == 0 && attempted_shifts[1] == 8);
+            assert(calls[TERMINATE] == 1 && unregistered == 1 && sessions == 2);
+        }
+        if (test == 1) {
+            const int order[] = {-8, 0, 8, -0x18};
+            assert(attempted_count == 4 && !memcmp(attempted_shifts, order, sizeof order));
+            assert(opened_shift == -0x18 && opened_by_discovery && winner.shift == -8); // saved only after a picture
+        }
+        if (test == 2) assert(attempted_count == 12 && layout_attempts == 12);
+        if (test == 3) assert(attempted_count == 1 && sessions == 1);
+        if (test == 5) assert(attempted_count == 3 && layout_attempts == 1);
+        cleanup(&c); assert(!c.cleanup_failed);
+        assert(arbitrator_stops == arbitrator_starts && unregistered == sessions);
+    }
+    // Invalid headers and an unrelated later Open error do not accept a discovered layout.
+    reset_fake(); scenario = OK; profile = profiles[0]; net_fd = -1;
+    net_dead = stop_requested = quit = 0; inbox_len = 0;
+    memset(&segment, 0, sizeof segment);
+    layout_test = 3; accept_shift = -0x20;
+    struct capture discovered = {.startup_deadline = now_ms() + 100000}; uint32_t discovered_mode = 0;
+    assert(!open_layout(&discovered, &profile, 0, annexb, &length, &discovered_mode));
+    const int header_order[] = {0, 8, -0x18, -0x20};
+    assert(attempted_count == 4 && !memcmp(attempted_shifts, header_order, sizeof header_order));
+    assert(opened_shift == -0x20 && sessions == 4 && calls[TERMINATE] == 3 && vstop == 1);
+    cleanup(&discovered); assert(!discovered.cleanup_failed);
+    // Cancellation, revocation and the startup deadline stop discovery immediately.
+    for (int action = 1; action <= 4; action++) {
+        reset_fake(); scenario = OK; profile = profiles[0]; net_fd = -1;
+        net_dead = stop_requested = quit = 0; inbox_len = 0;
+        memset(&segment, 0, sizeof segment);
+        layout_test = 1; accept_shift = 100; cancel_open = action;
+        struct capture c = {.startup_deadline = now_ms() + 100000}; uint32_t mode = 0;
+        assert(open_layout(&c, &profile, 0, annexb, &length, &mode));
+        assert(attempted_count == 2 && sessions == 2);
+        cleanup(&c); assert(!c.cleanup_failed && unregistered == 2);
+    }
+    // Every teardown stage reports failure through the same public session result.
+    for (unsigned i = 0; i < sizeof cleanups / sizeof *cleanups; i++) {
+        reset_fake(); scenario = OK; profile = profiles[0];
+        cleanup_function = cleanups[i]; cleanup_error = -1;
+        force_read_pause = 1; forced_pause_mode = 0;
+        int pair[2]; assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+        net_fd = pair[0]; net_dead = stop_requested = key_requested = quit = 0; inbox_len = 0;
+        struct recovery_window w = {0};
+        assert(capture_session(&profile, &w, 0) == SESS_FAILED);
+        assert(!segment.cleanup_ok && !strcmp(segment.why, "Capture cleanup failed."));
+        close(pair[0]); close(pair[1]); net_fd = -1;
+    }
+    // Revocation cannot bypass an exhausted recovery budget.
+    reset_fake(); scenario = REVOKE_STREAM; profile = profiles[0];
+    int pair[2]; assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    net_fd = pair[0]; net_dead = stop_requested = key_requested = quit = 0; inbox_len = 0;
+    struct recovery_window full = {0};
+    for (int i = 0; i < RECOVERY_MAX; i++) recovery_record(&full, now_ms());
+    assert(capture_session(&profile, &full, 0) == SESS_FAILED);
+    assert(segment.frames == 2 && !segment.paused_display && strstr(segment.why, "revoked"));
+    close(pair[0]); close(pair[1]); net_fd = -1;
+    reset_fake(); scenario = OK; profile = profiles[0];
+}
+
+static atomic_int send_started;
+static void *stalled_send(void *unused)
+{
+    (void)unused;
+    static const uint8_t bytes[4096];
+    atomic_store(&send_started, 1);
+    return (void *)(intptr_t)net_send_raw(bytes, sizeof bytes);
+}
+
+static void send_cancel_case(void)
+{
+    int pair[2]; assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    int small = 4096; assert(!setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof small));
+    static const uint8_t bytes[16384];
+    while (send(pair[0], bytes, sizeof bytes, MSG_DONTWAIT | MSG_NOSIGNAL) > 0) {}
+    assert(errno == EAGAIN || errno == EWOULDBLOCK);
+    net_fd = pair[0]; net_dead = stop_requested = key_requested = quit = 0;
+    atomic_store(&send_started, 0);
+    pthread_t thread; assert(!pthread_create(&thread, NULL, stalled_send, NULL));
+    wait_atomic(&send_started); usleep(10000);
+    uint64_t at = now_ms(); quit = 1;
+    void *result; assert(!pthread_join(thread, &result));
+    assert((intptr_t)result == -1 && net_dead && now_ms() - at < 500);
+    close(pair[0]); close(pair[1]); net_fd = -1; quit = net_dead = 0;
+}
+
+static void startup_error_cases(void)
+{
+    for (unsigned test = 0; test < 3; test++) {
+        scenario = OK; reset_fake(); profile = profiles[0];
+        net_fd = -1; net_dead = stop_requested = key_requested = quit = 0; inbox_len = 0;
+        memset(&segment, 0, sizeof segment);
+        struct capture c = {.startup_deadline = now_ms() + (test ? 20000u : 0u)};
+        if (test == 1) expire_before_open = 1;
+        if (test == 2) { busy_left = 1; fail_busy_mode = 1; }
+        struct stat before; assert(!stat(LOG_PATH, &before));
+        uint32_t mode = 0; uint8_t annexb[512]; size_t length = 0;
+        assert(open_layout(&c, &profile, 0, annexb, &length, &mode));
+        assert(!strcmp(segment.why, test == 2 ? "The display mode could not be checked." : "The encoder did not open in time. Try again."));
+        assert(calls[OPEN_VIDEO] == (test == 2 ? 1u : 0u));
+        FILE *file = fopen(LOG_PATH, "r"); assert(file && !fseeko(file, before.st_size, SEEK_SET));
+        char line[600];
+        while (fgets(line, sizeof line, file)) assert(!strstr(line, "layout: no shift worked"));
+        fclose(file);
+        cleanup(&c); assert(!c.cleanup_failed);
+    }
+    scenario = OK; reset_fake();
+}
+
+static void stop_race_cases(void)
+{
+    for (unsigned outcome = 0; outcome < 3; outcome++) {
+        for (int stop = 1; stop <= 3; stop++) {
+            reset_fake(); profile = profiles[0];
+            scenario = outcome == 0 ? MODE_ZERO : outcome == 1 ? RECOVER_OK : RECOVER_BAD_CLEANUP;
+            session_stop_race = stop;
+            struct seen seen; int rc;
+            run_helper(&profile, &seen, &rc, 1, 1);
+            if (outcome < 2) assert(!rc && segment.cleanup_ok && !seen.states[CAP_ERROR]);
+            else {
+                assert(rc == 1 && !segment.cleanup_ok && !strcmp(segment.why, "Capture cleanup failed."));
+                // A quit must not hide a failed cleanup from the core: the final error still goes out.
+                if (stop == 1) assert(seen.states[CAP_ERROR] == 1 && strstr(seen.error, "cleanup failed"));
             }
-            if (test == 1) {
-                unsigned stop = 0, init = 0, second = 0;
-                for (unsigned i = 0; i < trace_count; i++) {
-                    if (trace[i] == TERMINATE) stop = i;
-                    if (trace[i] == INITIALIZE) init = i;
-                    if (trace[i] == OPEN_VIDEO) second = i;
+            assert(atomic_load(&watchdog_stop));
+        }
+    }
+    scenario = OK; reset_fake();
+}
+
+static void busy_cases(void)
+{
+    scenario = OK; profile = profiles[0]; reset_fake();
+    const uint32_t firmwares[] = {0x13000000u, 0x13000007u, 0x10200000u, 0x10200009u, 0x13600000u};
+    for (unsigned i = 0; i < sizeof firmwares / sizeof *firmwares; i++) {
+        firmware_sdk = firmwares[i];
+        assert(measured_layout() == (i < 4));
+        assert(layout_error(OPEN_BUSY, 0) == (i == 4));
+        assert(layout_error(0x81950001u, 0) && layout_error(0x80c70010u, 0));
+        assert(layout_error(START_LAYOUT_ERROR, 1) && !layout_error(OPEN_BUSY, 1));
+    }
+    for (unsigned resolution = 0; resolution < 2; resolution++) {
+        for (unsigned outcome = 0; outcome < 4; outcome++) {
+            scenario = OK; reset_fake(); profile = profiles[resolution ? 2 : 0];
+            firmware_sdk = outcome == 2 ? 0x13600007u : 0x13000009u;
+            net_fd = -1; net_dead = stop_requested = key_requested = quit = 0; inbox_len = 0;
+            memset(&segment, 0, sizeof segment);
+            busy_for_ms = outcome ? 100000 : 1000;
+            busy_step_ms = outcome == 3 ? 100 : 200;
+            struct capture c = {.startup_deadline = now_ms() + (outcome == 3 ? 700u : 20000u)};
+            uint32_t mode = 0; uint8_t annexb[512]; size_t length = 0;
+            struct stat log_before; assert(!stat(LOG_PATH, &log_before));
+            int rc = open_layout(&c, &profile, 0, annexb, &length, &mode);
+            uint64_t busy_elapsed = now_ms() - busy_started_ms;
+            FILE *log = fopen(LOG_PATH, "r"); assert(log && !fseeko(log, log_before.st_size, SEEK_SET));
+            char line[600]; unsigned summaries = 0, retries = 0; unsigned long long elapsed = 0;
+            while (fgets(line, sizeof line, log)) {
+                char *summary = strstr(line, "OpenVideo busy: ");
+                if (summary) {
+                    assert(sscanf(summary, "OpenVideo busy: %u retries in %llu ms", &retries, &elapsed) == 2);
+                    summaries++;
                 }
-                assert(stop > 2 && init == stop + 1 && second > init);
-                unsigned opens = 0;
-                for (unsigned i = 0; i < stop; i++) opens += trace[i] == OPEN_VIDEO;
-                assert(opens == 1 + OPEN_RETRIES && calls[OPEN_VIDEO] == 2 + OPEN_RETRIES);
-                assert(calls[TERMINATE] == 1 && calls[INITIALIZE] == 2);
             }
-            if (test == 11) {
-                assert(calls[OPEN_VIDEO] == 3 && calls[MODE] == 2);
-                assert(!calls[AVCAP2_STATUS] && !calls[AVCAP2_QUERY]);
-                assert(!calls[TERMINATE] && calls[INITIALIZE] == 1 && calls[ENABLE_SCAN] == 1);
+            fclose(log); assert(summaries == 1);
+            assert(retries == calls[OPEN_VIDEO] - (outcome == 2 ? 2u : 1u));
+            if (!outcome) {
+                assert(!rc && c.started && layout_attempts == 1 && sessions == 1);
+                assert(busy_elapsed >= 1000 && busy_elapsed < 1000 + busy_step_ms + 100);
+                assert(!opened_by_discovery && opened_shift == 0);
+            } else if (outcome == 1 || outcome == 3) {
+                assert(rc && !strcmp(segment.why, "The console's encoder is busy. Try again."));
+                assert(layout_attempts == 1 && sessions == 1 && !calls[START]);
+                if (outcome == 1) {
+                    assert(busy_elapsed >= OPEN_BUSY_MS && busy_elapsed < OPEN_BUSY_MS + busy_step_ms + 100);
+                    assert(last_open_ms - busy_started_ms < OPEN_BUSY_MS && elapsed >= OPEN_BUSY_MS);
+                }
+                else {
+                    assert(last_open_ms < c.startup_deadline);
+                    assert(now_ms() >= c.startup_deadline && now_ms() < c.startup_deadline + busy_step_ms + 100);
+                    assert(busy_elapsed < OPEN_BUSY_MS);
+                }
+            } else {
+                assert(!rc && c.started && layout_attempts == 2 && sessions == 2);
+                assert(opened_by_discovery && opened_shift == 0);
+                assert(attempted_count == calls[OPEN_VIDEO] && attempted_count > 2);
+                assert(attempted_shifts[0] == 8 && attempted_shifts[attempted_count - 1] == 0);
+                assert(calls[TERMINATE] == 1 && unregistered == 1);
             }
-            if (test == 9) assert(calls[OPEN_VIDEO] == 2); // non-busy primary skips retries
-            if (test == 3) assert(trace[1] == AVCAP2_STATUS && calls[ENABLE_SCAN] == 0 && calls[OPEN_VIDEO] == 1);
-            assert(!take_handle(&c, c.ctx.scratch));
-            assert(!start_adaptive(&c, c.ctx.scratch, &mode, &profile));
-            assert(calls[AVCAP2_STREAM_BUFFER] == (test == 0 || test == 8 || test == 10 || test == 11 ? 0u : test == 7 ? 2u : 1u));
-            assert(calls[REMOTE_MEMSET] == (test == 0 || test == 5 || test == 8 || test == 10 || test == 11 ? 0u : test == 7 ? 2u : 1u));
-            assert(calls[BITRATE_SET] == (test == 0 || test == 7 || test == 8 || test == 10 || test == 11 ? 1u : test == 12 ? 2u : 0u));
-            // v1 opened but Start wanted the 13.60 stream-buffer fill: one reopen + fill, then remembered.
-            if (test == 12) assert(calls[START] == 2 && calls[OPEN_VIDEO] == 2 && vclose == 1 && v1_fill);
-            else assert(!v1_fill);
-            if (test == 0 || test == 10) {
-                const unsigned expected[] = {INITIALIZE, ENABLE_SCAN, OPEN_VIDEO, BITRATE_SET, START};
-                assert(trace_count == sizeof expected / sizeof *expected && !memcmp(trace, expected, sizeof expected));
-            }
-            if (test == 8) assert(calls[OPEN_VIDEO] == 2 && calls[TERMINATE] == 1);
-            enum avcap_abi selected = c.abi;
-            cache_load(); assert(winner.abi == (unsigned)selected);
-            // A different SDK discards the hint, leaving ordinary probing available.
-            firmware_sdk++; cache_load(); assert(winner.abi == ABI_NONE);
-        }
-        assert(!sl_inject_end(&c.ctx));
-    }
-    // SDK equality includes unknown firmware: only zero matches zero.
-    const uint32_t sdks[] = {0, 0x13000000u, 0x13600007u};
-    struct capture cached = {.abi = ABI_V2_BUFS};
-    for (unsigned stored = 0; stored < sizeof sdks / sizeof *sdks; stored++) {
-        firmware_sdk = sdks[stored]; cache_save(&cached, 0);
-        for (unsigned current = 0; current < sizeof sdks / sizeof *sdks; current++) {
-            firmware_sdk = sdks[current]; cache_load();
-            assert(winner.abi == (stored == current ? ABI_V2_BUFS : ABI_NONE));
+            cleanup(&c); assert(!c.cleanup_failed);
         }
     }
-    firmware_sdk = 0;
-    reset_fake();
+    // Masking includes measured 10.20 patch versions when reporting contention.
+    scenario = OK; reset_fake(); profile = profiles[0]; firmware_sdk = 0x10200009u;
+    net_fd = -1; net_dead = stop_requested = key_requested = quit = 0; inbox_len = 0;
+    memset(&segment, 0, sizeof segment);
+    busy_for_ms = 100000; busy_step_ms = 500;
+    struct capture c = {.startup_deadline = now_ms() + 20000};
+    uint32_t mode = 0; uint8_t annexb[512]; size_t length = 0;
+    assert(open_layout(&c, &profile, 0, annexb, &length, &mode));
+    assert(layout_attempts == 1 && sessions == 1 && !strcmp(segment.why, "The console's encoder is busy. Try again."));
+    cleanup(&c); assert(!c.cleanup_failed);
+    scenario = OK; reset_fake();
+}
+
+static void pause_ownership_cases(void)
+{
+    struct stat log_start; assert(!stat(LOG_PATH, &log_start));
+    // A display pause wins over revocation, even without frames or recovery capacity.
+    for (unsigned mode = 0; mode < 2; mode++) {
+        for (unsigned delivered = 0; delivered < 2; delivered++) {
+            scenario = OK; profile = profiles[0]; reset_fake();
+            forced_pause_mode = mode ? 0x40 : 0;
+            pause_race = 1; pause_after_reads = delivered ? 2 : 0;
+            int pair[2]; assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+            net_fd = pair[0]; net_dead = stop_requested = key_requested = quit = 0; inbox_len = 0;
+            struct recovery_window full = {0};
+            for (int i = 0; i < RECOVERY_MAX; i++) recovery_record(&full, now_ms());
+            struct recovery_window before = full;
+            assert(capture_session(&profile, &full, 0) == SESS_PAUSED);
+            assert(segment.paused_display && segment.stable_mode == forced_pause_mode);
+            assert((segment.frames > 0) == (delivered != 0));
+            assert(!memcmp(&full, &before, sizeof full) && arbitrator_stops == 1 && unregistered == 1);
+            // Re-entry remains paused without RA; a request during the pause would be refused.
+            pause_race = 0; pause_gate = 1; pause_samples = 0; stop_after_reads = 3;
+            assert(capture_session(&profile, &full, 1) == SESS_STOPPED);
+            assert(pause_samples >= 8 && sessions == 2 && arbitrator_starts == 2);
+            assert(!memcmp(&full, &before, sizeof full));
+            close(pair[0]); close(pair[1]); net_fd = -1;
+        }
+    }
+    // A later sample must not overwrite an already classified pause or measured stable mode.
+    for (int preserve = 1; preserve <= 3; preserve++) {
+        scenario = OK; profile = profiles[0]; reset_fake();
+        pause_race = 1; forced_pause_mode = preserve == 3 ? 0x13c : 0x40; preserve_stable = preserve;
+        int pair[2]; assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+        net_fd = pair[0]; net_dead = stop_requested = key_requested = quit = 0; inbox_len = 0;
+        struct recovery_window w = {0};
+        assert(capture_session(&profile, &w, 0) == SESS_PAUSED);
+        assert(segment.stable_mode == (preserve == 2 ? 0x13cu : 0u));
+        close(pair[0]); close(pair[1]); net_fd = -1;
+    }
+    // Busy retries use the freshly sampled mode for PROFILE and HDMI diagnostics.
+    scenario = OK; profile = profiles[0]; reset_fake();
+    busy_left = 1; busy_mode = 0x13c; stop_after_reads = 3;
+    int pair[2]; assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    net_fd = pair[0]; net_dead = stop_requested = key_requested = quit = 0; inbox_len = 0;
+    struct recovery_window w = {0};
+    assert(capture_session(&profile, &w, 0) == SESS_STOPPED);
+    assert(calls[OPEN_VIDEO] == 2 && opened_mode == 0x13c && segment.initial_mode == 0x13c);
+    const unsigned opening[] = {INITIALIZE, MODE, MODE, MODE, RA_LIST, RA_REGISTER, RA_REQUEST, OPEN_VIDEO};
+    assert(trace_count >= sizeof opening / sizeof *opening && !memcmp(trace, opening, sizeof opening));
+    uint8_t wire[1024]; ssize_t n = recv(pair[1], wire, sizeof wire, MSG_DONTWAIT); assert(n > 0);
+    cap_header header; assert(!cap_parse_header(wire, &header) && header.type == CAP_PROFILE && header.len == 16);
+    assert(cap_get32(wire + CAP_HEADER_BYTES + 12) == 0x13c);
+    close(pair[0]); close(pair[1]); net_fd = -1;
+    FILE *f = fopen(LOG_PATH, "r"); assert(f); char line[600]; int found = 0;
+    while (fgets(line, sizeof line, f)) if (strstr(line, "HDMI mode before=0x13c after=0x13c")) found = 1;
+    fclose(f); assert(found);
+    // A busy retry that observes a blocked mode releases RA instead of waiting with it held.
+    scenario = OK; reset_fake(); busy_left = 1; busy_mode = 0x40;
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    net_fd = pair[0]; net_dead = stop_requested = key_requested = quit = 0; inbox_len = 0;
+    assert(capture_session(&profile, &w, 0) == SESS_PAUSED);
+    assert(!segment.frames && calls[OPEN_VIDEO] == 1 && arbitrator_stops == 1 && unregistered == 1);
+    close(pair[0]); close(pair[1]); net_fd = -1;
+    f = fopen(LOG_PATH, "r"); assert(f && !fseeko(f, log_start.st_size, SEEK_SET));
+    while (fgets(line, sizeof line, f)) assert(!strstr(line, "output mode query missed"));
+    fclose(f);
+    scenario = OK; reset_fake();
 }
 
 int main(void)
 {
     char dir[] = "/tmp/capture-helper-XXXXXX";
     assert(mkdtemp(dir) && !chdir(dir));
-    log_file = fopen(LOG_PATH, "w");
-    adaptive_cases();
+    FILE *initial_log = fopen(LOG_PATH, "w"); assert(initial_log && !fclose(initial_log));
+    direct_cases();
+    busy_cases();
+    startup_error_cases();
+    pause_ownership_cases();
+    send_cancel_case();
+    stop_race_cases();
     assert(watchdog_state(0) == 0 && watchdog_state(WATCHDOG_SOFT_MS - 1) == 0);
     assert(watchdog_state(WATCHDOG_SOFT_MS) == 1 && watchdog_state(WATCHDOG_HARD_MS - 1) == 1 && watchdog_state(WATCHDOG_HARD_MS) == 2);
     // no total duration: a run of any length with progress never trips
@@ -893,31 +1118,13 @@ int main(void)
         assert(!recovery_allowed(&w, 200 + RECOVERY_WINDOW_MS - 1u));
         assert(recovery_allowed(&w, 200 + RECOVERY_WINDOW_MS));
     }
-    // R7-5: one retry, retain pending STOP on unsent cleanup; API result stays log-only.
-    for (unsigned failures = 0; failures <= 2; failures++) {
-        struct capture c = {0};
-        assert(!sl_inject_begin("SceRemotePlay", &c.ctx));
-        for (unsigned i = 0; i < FUNCTION_COUNT; i++) c.fn[i] = i + 1;
-        c.arbitrator_running = arbitrator_running = 1;
-        stop_write_failures = failures; stop_writes = 0; stop_result = -1;
-        unsigned before = arbitrator_stops;
-        cleanup(&c);
-        assert(stop_writes == (failures ? 2u : 1u));
-        assert(c.arbitrator_running == (failures == 2));
-        assert(c.cleanup_failed == (failures == 2));
-        assert(arbitrator_stops == before + (failures < 2));
-        arbitrator_running = 0;
-    }
-    stop_result = 0;
     log_cases();
     command_cases();
-    broker_cancelled_handle();
-    broker_deadline_cases();
     first_read_pause_cases();
     int cases = 0;
 
-    // Every profile: the selector/fps flag/bitrate/size/rate budget reach the encoder, the bitrate
-    // is set once before Start, headers and profile arrive before the first IDR, keyframe request
+    // Every profile: selector/fps/bitrate reach OpenVideo; headers and profile arrive before
+    // the first IDR, keyframe request
     // round trip, clean stop by the core's CAP_STOP.
     for (unsigned p = 0; p < 4; p++) {
         scenario = OK; profile = profiles[p];
@@ -936,7 +1143,6 @@ int main(void)
         assert(s.states[CAP_STARTING] == 1 && s.states[CAP_LIVE] == 1 && !s.states[CAP_ERROR] && !s.states[CAP_RECOVERING]);
         assert(s.videos >= 8 && s.keys == s.videos);
         assert(calls[KEYFRAME] >= 2); // once at setup, once for the core's request
-        assert(calls[BITRATE_SET] == 1);
         FILE *evidence = fopen(LOG_PATH, "r"); assert(evidence);
         char line[600]; int idr_log = 0, warning = 0;
         while (fgets(line, sizeof line, evidence)) {
@@ -944,11 +1150,19 @@ int main(void)
             warning |= strstr(line, "picture may be black; send this log") != NULL;
         }
         fclose(evidence); assert(idr_log && warning);
+        assert(!have_winner); // a 6-byte "picture" never becomes the remembered layout
         assert(arbitrator_starts == 1 && arbitrator_stops == 1);
-        assert(vstop == 1 && vclose == 1 && freed == 1 && calls[CLEAR_CALLBACK] == 1 && calls[TERMINATE] == 1);
-        assert(attachments == 1 && detached == 1);
-        for (size_t j = 0; j < sizeof scratch; j++) assert(scratch[j] == 0xab);
+        assert(vstop == 1 && vclose == 1 && calls[RA_UNREGISTER] == 1 && calls[TERMINATE] == 1);
+        assert(sessions == 1 && unregistered == 1);
         cases++;
+    }
+    {   // A real first picture saves the layout that opened it.
+        profile = profiles[0]; reset_fake(); scenario = OK; big_idr = 1;
+        struct seen s; int rc;
+        run_helper(&profile, &s, &rc, 1, 1);
+        assert(rc == 0 && s.states[CAP_LIVE] == 1);
+        have_winner = 0; cache_load(); assert(have_winner && winner.shift == record_shift(firmware_sdk));
+        big_idr = 0; cases++;
     }
 
     for (scenario = VIDEO_OPEN_FAIL; scenario < SCENARIO_COUNT; scenario++) {
@@ -957,11 +1171,10 @@ int main(void)
         reset_fake();
         struct seen s; int rc;
         run_helper(&profile, &s, &rc, 1, 1);
-        const int quarantined = scenario == TRANSPORT_FAIL;
         const int ends_ok = scenario == CLEANUP_MODE_QUERY_FAIL || scenario == CORE_CLOSES || scenario == MODE_OTHER || scenario == MODE_ZERO || scenario == STOP_SETUP || scenario == EOF_SETUP || scenario == STOP_HEADERS || scenario == STOP_ATTACH || scenario == EOF_ATTACH ||
                              scenario == STOP_MODE || scenario == EOF_MODE || scenario == MODE_QUERY_ONCE || scenario == MODE_120HZ || scenario == MODE_120HZ_STOP || scenario == MODE_TRANSITION || scenario == MODE_CHANGED || scenario == MODE_CHANGED_ZERO_PAUSE;
         if (scenario == BAD_PROFILE) {
-            assert(rc == 1 && attachments == 0 && s.states[CAP_ERROR] == 1);
+            assert(rc == 1 && sessions == 0 && s.states[CAP_ERROR] == 1);
             cases++;
             continue;
         }
@@ -969,57 +1182,43 @@ int main(void)
         assert((rc == 0) == ends_ok);
         if (scenario == CLEANUP_MODE_QUERY_FAIL) {
             assert(segment.cleanup_ok && !s.states[CAP_ERROR]);
-            assert(vstop == 1 && vclose == 1 && detached == 1);
+            assert(vstop == 1 && vclose == 1 && unregistered == 1);
         }
         const int paused_reopen = scenario == MODE_CHANGED || scenario == MODE_CHANGED_ZERO_PAUSE || scenario == MODE_ZERO;
-        const unsigned expected_att = paused_reopen ? 2u : 1u;
-        assert(attachments == expected_att && detached == expected_att);
-        for (size_t j = 0; j < sizeof scratch; j++) assert(scratch[j] == 0xab);
+        const unsigned expected_att = scenario == CALLBACK_FAIL || scenario == MODE_120HZ_STOP || scenario == STOP_MODE || scenario == EOF_MODE ? 0u : paused_reopen ? 2u : 1u;
+        assert(sessions == expected_att && unregistered == expected_att);
         if (scenario == STOP_ATTACH || scenario == EOF_ATTACH || scenario == STOP_MODE || scenario == EOF_MODE) {
-            assert(rc == 0 && !s.videos && !calls[OPEN_VIDEO] && !vclose && !freed);
-            assert(calls[TERMINATE] == (unsigned)(scenario == STOP_MODE || scenario == EOF_MODE));
+            assert(rc == 0 && !s.videos && !calls[OPEN_VIDEO] && !vclose);
+            assert(calls[TERMINATE] == 1);
             cases++; continue;
         }
-        assert(calls[TERMINATE] == (quarantined ? 0u : expected_att));
-        assert(calls[CLEAR_CALLBACK] == (paused_reopen ? 2u : (unsigned)(scenario != CALLBACK_FAIL && !quarantined && scenario != MODE_120HZ_STOP)));
+        assert(calls[TERMINATE] == (paused_reopen ? 2u : 1u));
+        assert(calls[RA_UNREGISTER] == expected_att);
         if (!ends_ok) assert(s.states[CAP_ERROR] == 1 && s.error[0]); // the core is told why
         if (scenario == CLOSE_FAIL) assert(!strcmp(s.error, "Capture cleanup failed."));
-        if (scenario == CORE_CLOSES) assert(s.states[CAP_LIVE] == 1 && !s.states[CAP_ERROR] && s.videos >= 8 && vstop == 1 && vclose == 1 && freed == 1);
+        if (scenario == CORE_CLOSES) assert(s.states[CAP_LIVE] == 1 && !s.states[CAP_ERROR] && s.videos >= 8 && vstop == 1 && vclose == 1);
         if (scenario == STOP_SETUP || scenario == EOF_SETUP || scenario == STOP_HEADERS || scenario == SLOW_SETUP)
-            assert(!s.states[CAP_LIVE] && !s.videos && vstop == 1 && vclose == 1 && !freed);
-        if (scenario == HANDLE_READ_FAIL) assert(rc == 1 && !calls[START] && vclose == 0);
+            assert(!s.states[CAP_LIVE] && !s.videos && vstop == 1 && vclose == 1);
         if (paused_reopen) {
             assert(rc == 0 && s.states[CAP_RECOVERING] >= 1 && s.paused_states >= 1 && s.states[CAP_LIVE] == 2 && !s.states[CAP_ERROR]);
             assert(calls[OPEN_VIDEO] == 2 && vstop == 2 && vclose == 2 && s.frames_after_recovering >= 3 && s.profile_mode == 0x30);
             if (scenario == MODE_CHANGED_ZERO_PAUSE) assert(pause_trans_samples >= 6);
         }
-        if (scenario == RESTORED_ABORT) {
-            assert(vstop == 1 && vclose == 1 && freed == 1 && calls[TERMINATE] == 1);
-            assert(!strstr(s.error, "cleanup failed"));
-        }
         if (scenario == MODE_QUERY_FAIL) assert(strstr(s.error, "could not be checked"));
         if (scenario == MODE_QUERY_ONCE) assert(rc == 0 && s.videos >= 8);
         if (scenario == MODE_OTHER) assert(rc == 0 && s.videos >= 8 && !s.states[CAP_ERROR]);
-        if (scenario == VIDEO_OPEN_FAIL) {
-            assert(vclose == 0);
-            FILE *file = fopen(LOG_PATH, "r"); assert(file);
-            char line[600]; int found = 0;
-            while (fgets(line, sizeof line, file))
-                if (strstr(line, "OpenVideo failed: result=0xffffffffffffffff mode=0x30 profile=1280x720@30 bitrate=10000000")) found = 1;
-            fclose(file); assert(found);
-        }
-        if (scenario == VIDEO_START_FAIL) assert(vstop == 1 && vclose == 1);
+        if (scenario == VIDEO_OPEN_FAIL) assert(vclose == 0 && calls[OPEN_VIDEO] == 1);
+        if (scenario == VIDEO_START_FAIL) assert(vstop == 0 && vclose == 1);
         if (scenario == MODE_120HZ || scenario == MODE_TRANSITION) {
             assert(rc == 0 && s.states[CAP_RECOVERING] >= 1 && s.paused_states >= 1 && s.states[CAP_LIVE] == 1 && !s.states[CAP_ERROR]);
             assert(calls[OPEN_VIDEO] == 1 && s.profile_mode == 0x30 && s.videos >= 8);
         }
         if (scenario == MODE_120HZ_STOP)
             assert(rc == 0 && s.states[CAP_RECOVERING] >= 1 && s.paused_states >= 1 && !s.states[CAP_LIVE] && !s.states[CAP_ERROR] && !calls[OPEN_VIDEO] && !s.videos);
-        if (scenario == READ_NOTHING_START) assert(!s.videos && !s.states[CAP_RECOVERING] && attachments == 1);
+        if (scenario == READ_NOTHING_START) assert(!s.videos && !s.states[CAP_RECOVERING] && sessions == 1);
         if (scenario == NO_IDR) assert(s.videos == 0 && !s.states[CAP_LIVE] && calls[KEYFRAME] >= 2);
         if (scenario == BAD_HEADERS) assert(s.headers == 0 && s.videos == 0);
-        if (scenario == VIDEO_OVERSIZE || scenario == TRANSPORT_FAIL) assert(attachments == 1 && s.videos == 0);
-        if (quarantined) assert(calls[CLOSE] == 0 && calls[REMOTE_FREE] == 0);
+        if (scenario == VIDEO_OVERSIZE) assert(sessions == 1 && s.videos == 0);
         if (scenario == CLOSE_FAIL) assert(s.states[CAP_ERROR] == 1 && strstr(s.error, "cleanup failed"));
         cases++;
     }
@@ -1030,7 +1229,7 @@ int main(void)
         struct seen s; int rc;
         run_helper(&profile, &s, &rc, 1, 1);
         assert(rc == 0 && s.videos >= 8 && !s.states[CAP_ERROR] && !s.states[CAP_RECOVERING]);
-        assert(attachments == 1 && vstop == 1 && vclose == 1);
+        assert(sessions == 1 && vstop == 1 && vclose == 1);
         cases++;
     }
 
@@ -1047,9 +1246,8 @@ int main(void)
         const unsigned expected = (scenario == RECOVER_WINDOW_ELAPSED || scenario == RECOVER_WINDOW_EXHAUSTED) ? RECOVERY_MAX + 2 :
                                   (scenario == RECOVER_SECOND_FAULT || scenario == RECOVER_NOTHING_ALWAYS) ? RECOVERY_MAX + 1 : reopens ? 2 : 1;
         assert(s.hello);
-        assert(attachments == expected && detached == expected && calls[OPEN_VIDEO] == expected);
-        assert(calls[TERMINATE] == (scenario == RECOVER_TRANSPORT ? 0 : expected));
-        for (size_t j = 0; j < sizeof scratch; j++) assert(scratch[j] == 0xab);
+        assert(sessions == expected && unregistered == expected && calls[OPEN_VIDEO] == expected);
+        assert(calls[TERMINATE] == expected);
         if (scenario == RECOVER_OK || scenario == RECOVER_ZERO_MODE || scenario == RECOVER_EARLY_MODE || scenario == RECOVER_NOTHING || scenario == RECOVER_120HZ ||
             scenario == RECOVER_WINDOW_ELAPSED) {
             assert(rc == 0 && s.states[CAP_RECOVERING] >= (expected - 1) && s.states[CAP_LIVE] == expected && !s.states[CAP_ERROR]);
@@ -1067,7 +1265,7 @@ int main(void)
             assert(vclose == expected && vstop == expected);
         } else {
             assert(rc == 1 && s.states[CAP_ERROR] == 1 && s.error[0]);
-            if (scenario == RECOVER_BAD_CLEANUP || scenario == RECOVER_TRANSPORT || scenario == RECOVER_UNKNOWN_ERROR)
+            if (scenario == RECOVER_BAD_CLEANUP || scenario == RECOVER_UNKNOWN_ERROR)
                 assert(s.states[CAP_LIVE] == 1);
             if (scenario == RECOVER_UNKNOWN_ERROR)
                 assert(!s.states[CAP_RECOVERING]);
@@ -1081,20 +1279,32 @@ int main(void)
     }
 
     // A missing connection file and a core that never sends a start are clean failures: nothing
-    // attached, nothing touched.
+    // acquired, nothing touched.
     scenario = OK; profile = profiles[0]; reset_fake();
     {
         struct seen s; int rc;
         run_helper(&profile, &s, &rc, 0, 1);
-        assert(rc == 1 && attachments == 0 && !s.hello);
+        assert(rc == 1 && sessions == 0 && !s.hello);
         reset_fake();
         run_helper(&profile, &s, &rc, 1, 0);
-        assert(rc == 1 && attachments == 0 && s.hello);
+        assert(rc == 1 && sessions == 0 && s.hello);
         cases += 2;
     }
-    fclose(log_file); log_file = NULL;
-    cases += supervisor_cases();
-    unlink(ABI_CACHE_PATH); unlink(ABI_CACHE_PATH ".tmp");
+    const enum scenario resources[] = {RA_TIMEOUT, RA_REFUSED, RA_REVOKED, RA_RUNNING_FAIL, RA_LIST_FAIL, INIT_FAIL, REVOKE_STREAM, REVOKE_MODE, REVOKE_KEY};
+    for (unsigned i = 0; i < sizeof resources / sizeof *resources; i++) {
+        scenario = resources[i]; profile = profiles[0]; reset_fake();
+        struct seen s; int rc;
+        run_helper(&profile, &s, &rc, 1, 1);
+        if (scenario == REVOKE_STREAM || scenario == REVOKE_MODE || scenario == REVOKE_KEY) {
+            assert(!rc && sessions == 2 && s.headers == 2 && s.states[CAP_RECOVERING] && s.frames_after_recovering >= 3);
+        } else {
+            assert(rc == 1 && s.states[CAP_ERROR] && !s.videos && !calls[OPEN_VIDEO]);
+            assert(calls[INITIALIZE] == 1 && calls[TERMINATE] == (unsigned)(scenario != INIT_FAIL));
+        }
+        cases++;
+    }
+    cases += watchdog_cases();
+    unlink(LAYOUT_CACHE_PATH); unlink(LAYOUT_CACHE_PATH ".tmp");
     unlink(CONN_FILE); unlink(LOCK_PATH); unlink(LOG_PATH);
     unlink(LOG_PREV_PATH); unlink(LOG_PATH ".lock");
     assert(!chdir("/") && !rmdir(dir));
