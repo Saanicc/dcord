@@ -570,10 +570,12 @@ $(HOST_BUILD)/browser-storage-test: tests/browser_storage.c src/browser_storage.
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ $^ -lm $(HOST_LDFLAGS)
 # web.c's helpers (tests/web.c includes it): every other module of the host core, not main.
+WEB_TEST_CONSOLE_DEFS := $(if $(and $(filter src/console_user.c,$(APP_SRC)),$(wildcard src/console_user_test.h)),,-DWEB_TEST_LOCAL_CONSOLE_USER)
 $(HOST_BUILD)/web-test: $(HOST_BUILD)/tests/web.o $(filter-out $(HOST_BUILD)/src/main.o $(HOST_BUILD)/src/web.o,$(HOST_OBJ))
 	@mkdir -p $(@D)
 	@echo "  LD    $@"
 	@$(HOST_CC) -o $@ $^ $(HOST_DAVE_LINK) -lm $(HOST_LDFLAGS)
+$(HOST_BUILD)/tests/web.o: HOST_CFLAGS += $(WEB_TEST_CONSOLE_DEFS)
 $(HOST_BUILD)/tests/web.o: src/web.c | build/build_config.h
 # gateway.c's session choices over a fake WebSocket (tests/gateway.c stands in for ws.c).
 $(HOST_BUILD)/gateway-test: $(HOST_BUILD)/tests/gateway.o \

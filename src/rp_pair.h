@@ -39,7 +39,9 @@ const char *rp_zero_account_error(int32_t user);
 // Persists host keys under user's own uid (0600) and updates remoteplay-use if none is set
 // or user is the managed dummy. 0 on success.
 int rp_save_pairing(int32_t user, const void *host, size_t size, const char *console_name, const char *user_name);
-// For the session: the Go Live user's pairing (a ChiakiRegisteredHost of size bytes) and
-// account id; *foreground is 1 when that user is on screen and is not the managed dummy. 0 on success.
+// For the session: the pairing (a ChiakiRegisteredHost of size bytes) and account id for
+// a specific uid (rp_load_user) or the current rp_used() (rp_load); *foreground is 1 when
+// that user is on screen and is not the managed dummy. 0 on success.
+int rp_load_user(int32_t user, void *host, size_t size, uint64_t *account, int *foreground);
 int rp_load(void *host, size_t size, uint64_t *account, int *foreground);
 int rp_chiaki_ready(void); // chiaki's one-time init, shared with broadcast.c

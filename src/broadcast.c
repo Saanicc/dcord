@@ -114,6 +114,8 @@ static int bitrate_for(int prof)
 enum { WIRELESS = 1, REMOTE_PLAY = 2 };
 static _Atomic int backend; // of the running (or last) Go Live
 static _Atomic int running_now; // a Go Live is running: bc_profile reads the encoder's own numbers
+static _Atomic int32_t rp_target_uid = -1; // approved Remote Play target uid for the active run
+static _Atomic int rp_target_dummy; // 1 when the active run was approved for dummy transport
 static _Atomic int dummy_session; // 1 while a dummy Remote Play session is connected/live
 
 void bc_profile(int *w, int *h, int *fps)
@@ -161,12 +163,6 @@ void bc_set_usb_probe(int (*probe)(void))
     usb_at = 0; // look again
 }
 
-static int rp_is_dummy_target(void)
-{
-    int32_t user = rp_used();
-    return user >= 0 && console_is_dummy(user);
-}
-
 int bc_rp_is_mine(int32_t user, int32_t foreground_raw)
 {
     return user >= 0 && !console_is_dummy(user) && user == foreground_raw;
@@ -183,13 +179,23 @@ const char *bc_notice(void)
 }
 
 // Phase-1 backend choice: allow Remote Play only when a paired managed dummy user is selected;
-// otherwise fall back to the hardware encoder.
-static int choose_backend(int log_fallback)
+// otherwise fall back to the hardware encoder. Snapshots the approved target uid in one read.
+static int choose_backend(int log_fallback, int32_t *target_uid, int *target_dummy)
 {
+    if (target_uid)
+        *target_uid = -1;
+    if (target_dummy)
+        *target_dummy = 0;
     if (prefs_get("golive_method") != 1)
         return WIRELESS;
-    if (rp_is_dummy_target())
+    const int32_t user = rp_used();
+    if (user >= 0 && console_is_dummy(user)) {
+        if (target_uid)
+            *target_uid = user;
+        if (target_dummy)
+            *target_dummy = 1;
         return REMOTE_PLAY;
+    }
     if (log_fallback)
         LOG("broadcast: Remote Play requested, but no paired dummy user (%s) is selected; "
             "falling back to hardware encoder",
@@ -199,7 +205,7 @@ static int choose_backend(int log_fallback)
 
 int bc_needs_pairing(void)
 {
-    return running_now ? backend == REMOTE_PLAY : choose_backend(0) == REMOTE_PLAY;
+    return running_now ? backend == REMOTE_PLAY : choose_backend(0, NULL, NULL) == REMOTE_PLAY;
 }
 
 // What start/stop/worker share; each backend's run() below uses them.
@@ -255,8 +261,10 @@ static const char *run_wireless(void)
 }
 
 #ifndef __PROSPERO__
-static const char *run(void)
+static const char *run(int32_t target_uid, int is_dummy)
 {
+    (void)target_uid;
+    (void)is_dummy;
     return "Broadcasting needs the console.";
 }
 
@@ -486,16 +494,15 @@ static void *usb_main(void *arg)
 
 // ---- the session -------------------------------------------------------------------
 
-static const char *run(void)
+static const char *run(int32_t target_uid, int is_dummy)
 {
     ChiakiRegisteredHost host;
     uint64_t id = 0;
     int mine = 0; // Go Live as the user on screen: the USB controller plays through the session
-    const int is_dummy = rp_is_dummy_target();
-    if (rp_load(&host, sizeof host, &id, &mine) != 0)
+    if (target_uid < 0 || rp_load_user(target_uid, &host, sizeof host, &id, &mine) != 0)
         return "Remote Play is not paired with this console.";
-    if (is_dummy)
-        mine = 0; // dummy transport never claims the player's controller, regardless of physical foreground
+    if (is_dummy || console_is_dummy(target_uid))
+        mine = 0; // dummy-approved transport never claims the player's controller, regardless of foreground
 
     if (!rp_chiaki_ready())
         return "Remote Play could not start.";
@@ -661,13 +668,15 @@ static void *worker(void *arg)
         pthread_mutex_lock(&run_lock);
         const unsigned seen = starts;
         const int b = backend;
+        const int32_t target_uid = rp_target_uid;
+        const int target_dummy = rp_target_dummy;
         pthread_mutex_unlock(&run_lock);
         // A stop/start during teardown can select Remote Play for the next run. Check
         // USB there too (skipped for dummy transport), after the previous run has released it.
-        if (b == REMOTE_PLAY && !rp_is_dummy_target() && !usb_pad())
+        if (b == REMOTE_PLAY && !target_dummy && !usb_pad())
             why = "Remote Play needs a DualSense connected by USB.";
         else
-            why = b == WIRELESS ? run_wireless() : run();
+            why = b == WIRELESS ? run_wireless() : run(target_uid, target_dummy);
         pthread_mutex_lock(&run_lock);
         // A user switch can invalidate the borrowed capture process during cleanup.
         // Keep other failures visible; cleanup diagnostics remain in the helper log.
@@ -679,8 +688,12 @@ static void *worker(void *arg)
         if (!again)
             exiting = 1;
         else {
+            int32_t next_uid = -1;
+            int next_dummy = 0;
             profile = prefs_get("golive_quality");
-            backend = choose_backend(1);
+            backend = choose_backend(1, &next_uid, &next_dummy);
+            rp_target_uid = next_uid;
+            rp_target_dummy = next_dummy;
         }
         pthread_mutex_unlock(&run_lock);
         if (!again)
@@ -698,6 +711,8 @@ static void *worker(void *arg)
     want = 0;
     running = 0;
     running_now = 0;
+    rp_target_uid = -1;
+    rp_target_dummy = 0;
     dummy_session = 0;
     exiting = 0;
     pthread_mutex_unlock(&run_lock);
@@ -711,9 +726,9 @@ int bc_start(void)
         return -1;
     }
     pthread_mutex_lock(&run_lock);
-    const int b = running ? (int)backend : choose_backend(1);
-    const int32_t rp_user_id = b == REMOTE_PLAY ? rp_used() : -1;
-    const int dummy = rp_user_id >= 0 && console_is_dummy(rp_user_id);
+    int32_t rp_user_id = rp_target_uid;
+    int dummy = rp_target_dummy;
+    const int b = running ? (int)backend : choose_backend(1, &rp_user_id, &dummy);
 #ifdef __PROSPERO__
     if (!running && b == REMOTE_PLAY && !dummy && vau_remote_play_reserved()) {
         pthread_mutex_unlock(&run_lock);
@@ -749,6 +764,8 @@ int bc_start(void)
     user_changed = 0;
     running_now = 1;
     backend = b;
+    rp_target_uid = rp_user_id;
+    rp_target_dummy = dummy;
     profile = prefs_get("golive_quality");
     set_state("starting", "");
     pthread_t t;
@@ -757,8 +774,11 @@ int bc_start(void)
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     int failed = pthread_create(&t, &attr, worker, NULL) != 0;
     pthread_attr_destroy(&attr);
-    if (failed)
+    if (failed) {
         want = running = running_now = 0;
+        rp_target_uid = -1;
+        rp_target_dummy = 0;
+    }
     pthread_mutex_unlock(&run_lock);
     if (failed) {
         set_state("error", "Broadcasting could not start.");
@@ -814,9 +834,13 @@ void bc_request_keyframe(void)
 const char *bc_controller(void)
 {
     // Only same-user Remote Play needs this prompt; dummy transport never claims the controller.
-    if (running_now ? backend == WIRELESS : choose_backend(0) == WIRELESS)
-        return "ok";
-    if (rp_is_dummy_target())
-        return "ok";
+    if (running_now) {
+        if (backend == WIRELESS || rp_target_dummy)
+            return "ok";
+    } else {
+        int dummy = 0;
+        if (choose_backend(0, NULL, &dummy) == WIRELESS || dummy)
+            return "ok";
+    }
     return rp_controller();
 }

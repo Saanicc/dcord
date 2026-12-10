@@ -222,13 +222,19 @@ int rp_pair(int32_t user, const char *pin)
     return -1;
 }
 
-int rp_load(void *host, size_t size, uint64_t *account, int *foreground)
+int rp_load_user(int32_t user, void *host, size_t size, uint64_t *account, int *foreground)
 {
+    (void)user;
     (void)host;
     (void)size;
     (void)account;
     (void)foreground;
     return -1;
+}
+
+int rp_load(void *host, size_t size, uint64_t *account, int *foreground)
+{
+    return rp_load_user(rp_used(), host, size, account, foreground);
 }
 
 int rp_chiaki_ready(void)
@@ -361,9 +367,8 @@ int rp_users(rp_user *out, int max)
     return k;
 }
 
-int rp_load(void *host, size_t size, uint64_t *account, int *foreground)
+int rp_load_user(int32_t user, void *host, size_t size, uint64_t *account, int *foreground)
 {
-    int32_t user = rp_used();
     if (user < 0)
         return -1;
     char p[256];
@@ -377,6 +382,11 @@ int rp_load(void *host, size_t size, uint64_t *account, int *foreground)
     *account = account_of(user);
     *foreground = !console_is_dummy(user) && user == rp_foreground();
     return 0;
+}
+
+int rp_load(void *host, size_t size, uint64_t *account, int *foreground)
+{
+    return rp_load_user(rp_used(), host, size, account, foreground);
 }
 
 // ---- pairing ------------------------------------------------------------------------
@@ -424,6 +434,14 @@ static void *pair_main(void *arg)
     pair_job job = *(pair_job *)arg;
     free(arg);
     const char *why = NULL;
+    uint64_t id = account_of(job.user);
+    LOG("remote play: pairing user %#x, account id %s", (unsigned)job.user, id ? "present" : "missing");
+    if (!id) {
+        why = rp_zero_account_error(job.user);
+        LOG("remote play: pairing failed: %s", why);
+        set_pair("error", why);
+        return NULL;
+    }
     int made_pin = job.pin == 0;
     if (made_pin && !(job.pin = system_pin())) {
         set_pair("need_pin", "Open Settings > System > Remote Play > Link Device on the PS5 and enter its PIN.");
@@ -431,8 +449,6 @@ static void *pair_main(void *arg)
     }
     char name[64] = "";
     sceUserServiceGetUserName(job.user, name, sizeof name);
-    uint64_t id = account_of(job.user);
-    LOG("remote play: pairing user %#x, account id %s", (unsigned)job.user, id ? "present" : "missing");
     static ChiakiLog log;
     chiaki_log_init(&log, CHIAKI_LOG_ERROR | CHIAKI_LOG_WARNING, chiaki_log_cb, NULL);
     ChiakiRegistInfo info;
@@ -444,9 +460,7 @@ static void *pair_main(void *arg)
         info.psn_account_id[i] = (uint8_t)(id >> (8 * i));
     ChiakiRegist regist;
     regist_done = 0;
-    if (!id)
-        why = rp_zero_account_error(job.user);
-    else if (chiaki_regist_start(&regist, &log, &info, regist_cb, NULL) != CHIAKI_ERR_SUCCESS)
+    if (chiaki_regist_start(&regist, &log, &info, regist_cb, NULL) != CHIAKI_ERR_SUCCESS)
         why = "Pairing could not start.";
     else {
         for (int i = 0; i < 300 && !regist_done; i++) // 30 s

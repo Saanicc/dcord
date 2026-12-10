@@ -18,8 +18,6 @@
 #define bc_needs_pairing web_bc_needs_pairing
 #define bc_dummy_active web_bc_dummy_active
 #define bc_notice web_bc_notice
-#define console_dummy_user web_console_dummy_user
-#define console_is_dummy web_console_is_dummy
 #include "../src/web.c"
 #undef http_request
 #undef vau_routes
@@ -38,8 +36,6 @@
 #undef bc_needs_pairing
 #undef bc_dummy_active
 #undef bc_notice
-#undef console_dummy_user
-#undef console_is_dummy
 
 #include <assert.h>
 #include <signal.h>
@@ -50,29 +46,86 @@ int rp_use(int32_t user);
 int32_t rp_used(void);
 int rp_unpair(int32_t user);
 
-// Weak test fakes for console_user.h so web-test links before console_user.c is added,
-// while letting a linked console_user.o override cleanly without duplicate symbols.
-int32_t console_foreground_raw(void);
-int32_t console_effective_user(void);
-int32_t console_dummy_user(void);
-int console_is_dummy(int32_t uid);
-uint32_t console_identity_generation(void);
+#ifdef WEB_TEST_LOCAL_CONSOLE_USER
+// Deterministic test-local console_user fake used only before src/console_user.c is linked.
+static struct {
+    int32_t uid;
+    char name[64];
+} fake_console_users[RP_MAX_USERS];
+static int fake_console_user_count;
+static int32_t fake_console_fg = -1, fake_console_last_real = -1;
+static uint32_t fake_console_gen = 1;
+
+static void console_user_test_reset(void)
+{
+    fake_console_user_count = 0;
+    fake_console_fg = fake_console_last_real = -1;
+    fake_console_gen = 1;
+}
+
+static void console_user_test_name(int32_t uid, const char *name)
+{
+    for (int i = 0; i < fake_console_user_count; i++) {
+        if (fake_console_users[i].uid == uid) {
+            snprintf(fake_console_users[i].name, sizeof fake_console_users[i].name, "%s", name ? name : "");
+            return;
+        }
+    }
+    if (fake_console_user_count < RP_MAX_USERS) {
+        fake_console_users[fake_console_user_count].uid = uid;
+        snprintf(fake_console_users[fake_console_user_count].name,
+                 sizeof fake_console_users[fake_console_user_count].name, "%s", name ? name : "");
+        fake_console_user_count++;
+    }
+}
+
+static void console_user_test_foreground(int32_t uid)
+{
+    int32_t prev = console_effective_user();
+    fake_console_fg = uid;
+    if (uid >= 0 && !console_is_dummy(uid))
+        fake_console_last_real = uid;
+    if (console_effective_user() != prev)
+        fake_console_gen++;
+}
+
+int32_t console_foreground_raw(void) { return fake_console_fg; }
+
+int32_t console_dummy_user(void)
+{
+    for (int i = 0; i < fake_console_user_count; i++)
+        if (strcmp(fake_console_users[i].name, CONSOLE_DUMMY_NAME) == 0)
+            return fake_console_users[i].uid;
+    return -1;
+}
+
+int console_is_dummy(int32_t uid)
+{
+    int32_t d = console_dummy_user();
+    return uid >= 0 && d >= 0 && uid == d;
+}
+
+int32_t console_effective_user(void)
+{
+    if (fake_console_fg < 0)
+        return -1;
+    return console_is_dummy(fake_console_fg) ? fake_console_last_real : fake_console_fg;
+}
+
+uint32_t console_identity_generation(void) { return fake_console_gen; }
+#else
+#include "console_user_test.h"
+#endif
 
 static rp_user web_rp_list[RP_MAX_USERS];
 static int web_rp_count;
-static int32_t web_rp_use_val = -1, web_rp_fg_val = -1, web_dummy_uid_val = -1, web_eff_uid_val = -1;
+static int32_t web_rp_use_val = -1, web_rp_fg_val = -1;
 static int web_bc_needs_pairing_val, web_bc_dummy_active_val;
 static const char *web_bc_notice_val = "";
 static const char *web_rp_pair_state_val = "idle", *web_rp_pair_error_val = "";
 static int web_pair_calls, web_unpair_calls, web_use_calls;
 static int32_t web_last_pair_user = -1, web_last_unpair_user = -1, web_last_use_user = -1;
 static char web_last_pair_pin[32];
-
-__attribute__((weak)) int32_t console_foreground_raw(void) { return web_rp_fg_val; }
-__attribute__((weak)) int32_t console_effective_user(void) { return web_eff_uid_val; }
-__attribute__((weak)) int32_t console_dummy_user(void) { return web_dummy_uid_val; }
-__attribute__((weak)) int console_is_dummy(int32_t uid) { return uid >= 0 && uid == web_dummy_uid_val; }
-__attribute__((weak)) uint32_t console_identity_generation(void) { return 1; }
 
 int web_rp_users(rp_user *out, int max)
 {
@@ -107,8 +160,6 @@ const char *web_rp_pair_error(void) { return web_rp_pair_error_val; }
 int web_bc_needs_pairing(void) { return web_bc_needs_pairing_val; }
 int web_bc_dummy_active(void) { return web_bc_dummy_active_val; }
 const char *web_bc_notice(void) { return web_bc_notice_val; }
-int32_t web_console_dummy_user(void) { return web_dummy_uid_val; }
-int web_console_is_dummy(int32_t uid) { return uid >= 0 && uid == web_dummy_uid_val; }
 
 static int power_calls, power_on;
 int web_hs_power(int on)
@@ -446,13 +497,14 @@ static void effective_owner_json(void)
 static void remoteplay_dummy_api(void)
 {
     // 1. No dummy user: /api/voice reports exists/activated/paired/in_use all false.
+    console_user_test_reset();
+    console_user_test_name(0x100, "Player");
+    console_user_test_foreground(0x100);
     memset(web_rp_list, 0, sizeof web_rp_list);
     web_rp_list[0] = (rp_user){.id = 0x100, .name = "Player", .has_account = 1, .paired = 0};
     web_rp_count = 1;
     web_rp_fg_val = 0x100;
-    web_eff_uid_val = 0x100;
     web_rp_use_val = -1;
-    web_dummy_uid_val = -1;
     web_bc_needs_pairing_val = 0;
     web_bc_dummy_active_val = 0;
     web_bc_notice_val = "";
@@ -476,7 +528,10 @@ static void remoteplay_dummy_api(void)
     cJSON_Delete(o);
 
     // 2. Dummy exists, not activated and not paired.
-    web_dummy_uid_val = 0x200;
+    console_user_test_reset();
+    console_user_test_name(0x100, "Player");
+    console_user_test_name(0x200, CONSOLE_DUMMY_NAME);
+    console_user_test_foreground(0x100);
     web_rp_list[1] = (rp_user){.id = 0x200, .name = CONSOLE_DUMMY_NAME, .has_account = 0, .paired = 0};
     web_rp_count = 2;
     json = voice_json();
@@ -580,18 +635,20 @@ static void remoteplay_dummy_api(void)
     assert(rp_use(0x100) == 0 && rp_used() == 0x100);
     assert(rp_use(0x200) == 0 && rp_used() == 0x200);
     // Zero-account error text distinguishes dummy (offline activation + reboot) from normal user.
+    assert(console_dummy_user() == 0x200);
+    assert(console_is_dummy(0x200) && !console_is_dummy(0x100));
     assert(strstr(rp_zero_account_error(0x100), "PSN account id"));
-    if (console_is_dummy(0x200))
-        assert(strstr(rp_zero_account_error(0x200), "offline activation") &&
-               strstr(rp_zero_account_error(0x200), "reboot"));
+    assert(strstr(rp_zero_account_error(0x200), "offline activation") &&
+           strstr(rp_zero_account_error(0x200), "reboot"));
     assert(rp_unpair(0x200) == 0 && !rp_is_paired(0x200) && stat(bin_dummy, &st) != 0 && stat(use_file, &st) != 0);
     assert(rp_unpair(0x100) == 0 && !rp_is_paired(0x100));
     rp_init("");
     assert(rmdir(rpdir) == 0);
 
-    // Reset web fakes so later tests see clean defaults.
+    // Reset identity and web fakes so later tests see clean defaults.
+    console_user_test_reset();
     web_rp_count = 0;
-    web_rp_use_val = web_rp_fg_val = web_dummy_uid_val = web_eff_uid_val = -1;
+    web_rp_use_val = web_rp_fg_val = -1;
     web_bc_needs_pairing_val = web_bc_dummy_active_val = 0;
     web_bc_notice_val = "";
 }

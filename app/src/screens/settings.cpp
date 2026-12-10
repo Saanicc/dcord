@@ -706,6 +706,8 @@ void SettingsScreen::update_pair(const discord::Snapshot &s, const hui::InputFra
     if (pair_ == Pair::users)
     {
         const int n = static_cast<int>(v.rp_users.size());
+        if (n > 0)
+            user_at_ = std::clamp(user_at_, 0, n - 1);
         if (input.is_pressed(Action::back))
         {
             pair_ = Pair::none;
@@ -1665,12 +1667,15 @@ void SettingsScreen::draw_pair(const discord::Snapshot &s, DrawList &list, float
         ui::text(list, ink_.fonts.regular, "Each console user pairs once. Go Live runs as the one marked.", left,
                  card.y + 146.0f, 25.0f, kDim);
         const int n = static_cast<int>(v.rp_users.size());
+        constexpr int kVisible = 4;
+        const int focused = n > 0 ? std::clamp(user_at_, 0, n - 1) : 0;
+        const int first = n <= kVisible ? 0 : std::clamp(focused - kVisible + 1, 0, n - kVisible);
         if (n == 0)
             ui::text(list, ink_.fonts.regular, "Reading the console's users…", left, card.y + 230.0f, 26.0f, kDim);
-        for (int i = 0; i < n && i < 4; ++i)
+        for (int i = first; i < n && i < first + kVisible; ++i)
         {
             const discord::RemotePlayUser &u = v.rp_users[i];
-            const Rect r{card.x + 56.0f, card.y + 180.0f + i * 104.0f, card.w - 112.0f, 90.0f};
+            const Rect r{card.x + 56.0f, card.y + 180.0f + (i - first) * 104.0f, card.w - 112.0f, 90.0f};
             list.push_opacity(u.account && (u.paired || u.on_screen) ? 1.0f : 0.45f);
             list.rounded_rect(r, kCardRadius, kRaisedHigh);
             ui::text(list, ink_.fonts.semibold,
@@ -1694,9 +1699,12 @@ void SettingsScreen::draw_pair(const discord::Snapshot &s, DrawList &list, float
                          gfx::Align::center);
             }
             list.pop_opacity();
-            if (i == user_at_)
+            if (i == focused)
                 focus_outline(list, r, kCardRadius, 1.0f);
         }
+        if (n > kVisible)
+            ui::text(list, ink_.fonts.regular, std::to_string(focused + 1) + " / " + std::to_string(n),
+                     left, card.y + card.h - 36.0f, 22.0f, kDim);
         ui::paragraph(list, ink_.fonts.regular,
                       "Only the user on screen can pair: for another, switch to them on the PS5 and open the app "
                       "there. Turn Remote Play on first (PS5 Settings › System › Remote Play). Removing a pairing "

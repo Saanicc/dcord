@@ -18,10 +18,20 @@ namespace hui::gfx
 {
 void DrawList::rounded_rect(const Rect &, float, Color) {}
 void DrawList::shadow(const Rect &, float, float, Color) {}
+void DrawList::push_opacity(float) {}
+void DrawList::pop_opacity() {}
 float DrawList::text(const Font &, std::uint32_t, std::string_view text, float, float, float, Color, Align, float)
 {
     g_drawn_texts.emplace_back(text);
     return 0.0f;
+}
+std::vector<std::string> Font::wrap(std::string_view text, float, float) const
+{
+    return {std::string(text)};
+}
+std::string Font::fit(std::string_view text, float, float, float) const
+{
+    return std::string(text);
 }
 } // namespace hui::gfx
 
@@ -54,9 +64,14 @@ struct SettingsTestAccess
     {
         screen.draw_usb(s, list);
     }
+    static void draw_pair(const SettingsScreen &screen, const discord::Snapshot &s, DrawList &list, float t)
+    {
+        screen.draw_pair(s, list, t);
+    }
     static bool bt_open(const SettingsScreen &screen) { return screen.bt_open_; }
     static int bt_at(const SettingsScreen &screen) { return screen.bt_at_; }
     static bool usb_open(const SettingsScreen &screen) { return screen.usb_open_; }
+    static int pair_user_at(const SettingsScreen &screen) { return screen.user_at_; }
     static const std::string &bt_connecting_addr(const SettingsScreen &screen) { return screen.bt_connecting_addr_; }
 };
 } // namespace screens
@@ -458,6 +473,53 @@ int main()
             cross();
             assert(requests.size() == 2 && requests[0].value == 0x1111 && requests[1].value == 0x2222);
             assert(!screens::SettingsTestAccess::usb_open(screen));
+
+            // Pairing dialog scrolls when >4 users exist so a dummy at index >= 4 is visible.
+            snapshot = {};
+            snapshot.prefs.golive_method = 1;
+            snapshot.voice.rp_dummy = {true, false, false, false, false, "00000200"};
+            snapshot.voice.rp_users = {
+                {"00000001", "User 1", true, false, true, "", 0, false},
+                {"00000002", "User 2", true, false, false, "", 0, false},
+                {"00000003", "User 3", true, false, false, "", 0, false},
+                {"00000004", "User 4", true, false, false, "", 0, false},
+                {"00000200", "dcord-live-dummy", false, false, false, "", 0, true},
+            };
+            screen.open();
+            step(Direction::down);  // Voice
+            step(Direction::down);  // Headsets
+            step(Direction::down);  // Go Live
+            step(Direction::right); // Stream quality
+            step(Direction::down);  // Bitrate
+            step(Direction::down);  // Capture method
+            step(Direction::down);  // Pairing
+            cross();                // open pairing dialog (focus lands on dummy at index 4)
+            assert(screens::SettingsTestAccess::pair_user_at(screen) == 4);
+            g_focus_outlines = 0;
+            g_drawn_texts.clear();
+            screens::SettingsTestAccess::draw_pair(screen, snapshot, list, 0.0f);
+            assert(g_focus_outlines == 1);
+            assert(std::find(g_drawn_texts.begin(), g_drawn_texts.end(),
+                             "dcord-live-dummy  · Go Live dummy") != g_drawn_texts.end());
+            assert(std::find(g_drawn_texts.begin(), g_drawn_texts.end(), "5 / 5") != g_drawn_texts.end());
+            step(Direction::down); // wrap to index 0
+            assert(screens::SettingsTestAccess::pair_user_at(screen) == 0);
+            g_focus_outlines = 0;
+            g_drawn_texts.clear();
+            screens::SettingsTestAccess::draw_pair(screen, snapshot, list, 0.0f);
+            assert(g_focus_outlines == 1);
+            assert(std::find(g_drawn_texts.begin(), g_drawn_texts.end(),
+                             "User 1  · on screen") != g_drawn_texts.end());
+            assert(std::find(g_drawn_texts.begin(), g_drawn_texts.end(), "1 / 5") != g_drawn_texts.end());
+            step(Direction::up); // wrap back to index 4
+            assert(screens::SettingsTestAccess::pair_user_at(screen) == 4);
+            snapshot.voice.rp_users.resize(2);
+            g_focus_outlines = 0;
+            g_drawn_texts.clear();
+            screens::SettingsTestAccess::draw_pair(screen, snapshot, list, 0.0f);
+            assert(g_focus_outlines == 1);
+            assert(std::find(g_drawn_texts.begin(), g_drawn_texts.end(), "User 2") != g_drawn_texts.end());
+            back();
 
             fonts.regular.font = fonts.semibold.font = fonts.display.font = nullptr;
         }

@@ -30,8 +30,8 @@
 // ---- stubs for the rest of the core -----------------------------------------------------------
 
 static _Atomic int call_on = 1, usb_on, rp_paired = -1;
-static _Atomic int32_t fake_dummy_uid = -1, fake_fg_raw = 5, fake_eff_uid = 5;
-static _Atomic unsigned fallback_logs;
+static _Atomic int32_t fake_dummy_uid = -1, fake_fg_raw = 5, fake_eff_uid = 5, rp_used_flip_to = -1;
+static _Atomic unsigned fallback_logs, rp_used_calls;
 static int usb_probes;
 static int usb_probe(void) { usb_probes++; return usb_on; }
 static int pref_quality, pref_method, pref_bitrate;
@@ -65,7 +65,15 @@ int prefs_get(const char *key)
            : !strcmp(key, "golive_bitrate") ? pref_bitrate
                                             : 0;
 }
-int32_t rp_used(void) { return rp_paired; }
+int32_t rp_used(void)
+{
+    rp_used_calls++;
+    int32_t cur = rp_paired;
+    int32_t flip = atomic_exchange(&rp_used_flip_to, -1);
+    if (flip >= 0)
+        rp_paired = flip;
+    return cur;
+}
 void stream_stop(void) { stops_of_stream++; }
 void app_alert(const char *context, const char *text, const char *icon, int urgent)
 {
@@ -1235,12 +1243,33 @@ int main(void)
     assert(!bc_dummy_active() && !strcmp(bc_notice(), ""));
     check_stopped_clean();
 
+    // Target selection changing right after backend approval must not re-read rp_used() or
+    // switch a dummy-approved Remote Play start to a real user / USB requirement.
+    pref_method = 1;
+    fake_dummy_uid = 0x200;
+    fake_fg_raw = 5;
+    rp_paired = 0x200;
+    rp_used_flip_to = 5;
+    rp_used_calls = 0;
+    usb_on = 0;
+    usb_probes = 0;
+    fallback_logs = 0;
+    bc_set_usb_probe(usb_probe);
+    reset(H_NORMAL);
+    WAIT(bc_start() == 0, 2000);
+    WAIT(!strcmp(bc_state(), "error"), 5000);
+    assert(!strcmp(bc_error(), "Broadcasting needs the console."));
+    assert(rp_paired == 5 && rp_used_calls == 1);
+    assert(launches == 0 && usb_probes == 0 && fallback_logs == 0 && bc_holds_controller() == 0);
+    check_stopped_clean();
+
     pref_method = 0;
     fake_dummy_uid = -1;
     fake_fg_raw = 5;
+    rp_used_flip_to = -1;
     usb_on = 0;
     rp_paired = -1;
-    cases += 8;
+    cases += 9;
 
     printf("PASS: wireless backend: %d scenarios against a replayed console recording\n", cases);
     return 0;
