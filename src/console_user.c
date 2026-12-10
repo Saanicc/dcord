@@ -23,7 +23,7 @@ static int32_t sampled_raw = -1, sampled_dummy = -1, previous_raw = -1;
 static uint32_t generation;
 static struct { int32_t uid; int known, dummy; } classifications[USER_LIMIT];
 static time_t dummy_checked;
-static int first_poll = 1;
+static int32_t saved_uid = -1; // the id last written to saved_path
 #ifdef __PROSPERO__
 static char saved_path[1024] = "/data/dcord/last-real-user";
 #else
@@ -117,7 +117,7 @@ void console_user_test_reset(void)
     memset(classifications, 0, sizeof classifications);
     fake_name_calls = fake_raw_calls = 0;
     generation = 0;
-    first_poll = 1;
+    saved_uid = -1;
     saved_path[0] = 0;
     fake_time = dummy_checked = 0;
     pthread_mutex_unlock(&lock);
@@ -200,18 +200,21 @@ static int classify(int32_t uid, int retry)
 }
 
 // The poll lock covers persistence too; snapshot readers never wait for file I/O.
-static void save_real(int32_t uid)
+// 1 when uid is on disk; a failure is retried on the next poll.
+static int save_real(int32_t uid)
 {
-    if (!saved_path[0] || uid <= 0) return;
+    if (!saved_path[0] || uid <= 0) return 0;
     char name[NAME_LIMIT];
-    if (!user_name(uid, name, sizeof name) || strcmp(name, CONSOLE_DUMMY_NAME) == 0) return;
+    if (!user_name(uid, name, sizeof name) || strcmp(name, CONSOLE_DUMMY_NAME) == 0) return 0;
     char tmp[sizeof saved_path + 5];
     snprintf(tmp, sizeof tmp, "%s.tmp", saved_path);
     FILE *f = fopen(tmp, "w");
-    if (!f) return;
+    if (!f) return 0;
     int ok = fprintf(f, "%ld\n", (long)uid) > 0;
     if (fclose(f) != 0) ok = 0;
-    if (!ok || rename(tmp, saved_path) != 0) remove(tmp);
+    if (ok && rename(tmp, saved_path) == 0) return 1;
+    remove(tmp);
+    return 0;
 }
 
 static int32_t load_real(void)
@@ -268,10 +271,9 @@ void console_user_poll(void)
         dummy_checked = now;
         dummy = raw >= 0 && raw == dummy_uid;
     }
-    if (first_poll && dummy && last_real < 0)
+    // Until a real user is known (also after a failed first query), the dummy uses the saved one.
+    if (dummy && last_real < 0)
         last_real = load_real();
-    first_poll = 0;
-    int32_t old_real = last_real;
     int32_t next = -1;
     if (raw >= 0) {
         if (dummy) {
@@ -281,8 +283,8 @@ void console_user_poll(void)
             next = last_real = raw;
         }
     }
-    if (last_real != old_real && !dummy)
-        save_real(last_real);
+    if (!dummy && last_real >= 0 && last_real != saved_uid && save_real(last_real))
+        saved_uid = last_real;
     previous_raw = raw;
     pthread_mutex_lock(&lock);
     sampled_raw = raw;

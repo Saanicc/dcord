@@ -108,6 +108,21 @@ static void saved_dummy_first(void)
     console_user_test_path(path);
     assert(expect(DUMMY, B) == 1);
 
+    setup(); // An unknown first foreground must not skip the restore.
+    console_user_test_path(path);
+    expect(-1, -1);
+    expect(DUMMY, B);
+
+    setup(); // A failed save is retried: A replaces B once A's name lookup works.
+    console_user_test_path(path);
+    console_user_test_name(A, "Alice", 0);
+    expect(A, A);
+    console_user_test_name(A, "Alice", 1);
+    expect(A, A);
+    setup();
+    console_user_test_path(path);
+    expect(DUMMY, A);
+
     assert(unlink(path) == 0);
     assert(rmdir(dir) == 0); // No temporary file left after atomic writes.
     console_user_test_reset();
