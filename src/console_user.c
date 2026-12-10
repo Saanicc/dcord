@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "console_user.h"
 
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -19,6 +23,12 @@ static int32_t sampled_raw = -1, sampled_dummy = -1, previous_raw = -1;
 static uint32_t generation;
 static struct { int32_t uid; int known, dummy; } classifications[USER_LIMIT];
 static time_t dummy_checked;
+static int first_poll = 1;
+#ifdef __PROSPERO__
+static char saved_path[1024] = "/data/dcord/last-real-user";
+#else
+static char saved_path[1024]; // Host fakes persist only with an explicit test path.
+#endif
 
 #ifdef __PROSPERO__
 #include <dlfcn.h>
@@ -107,8 +117,17 @@ void console_user_test_reset(void)
     memset(classifications, 0, sizeof classifications);
     fake_name_calls = fake_raw_calls = 0;
     generation = 0;
+    first_poll = 1;
+    saved_path[0] = 0;
     fake_time = dummy_checked = 0;
     pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&poll_lock);
+}
+
+void console_user_test_path(const char *path)
+{
+    pthread_mutex_lock(&poll_lock);
+    snprintf(saved_path, sizeof saved_path, "%s", path ? path : "");
     pthread_mutex_unlock(&poll_lock);
 }
 
@@ -180,6 +199,47 @@ static int classify(int32_t uid, int retry)
     return dummy;
 }
 
+// The poll lock covers persistence too; snapshot readers never wait for file I/O.
+static void save_real(int32_t uid)
+{
+    if (!saved_path[0] || uid <= 0) return;
+    char name[NAME_LIMIT];
+    if (!user_name(uid, name, sizeof name) || strcmp(name, CONSOLE_DUMMY_NAME) == 0) return;
+    char tmp[sizeof saved_path + 5];
+    snprintf(tmp, sizeof tmp, "%s.tmp", saved_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    int ok = fprintf(f, "%ld\n", (long)uid) > 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, saved_path) != 0) remove(tmp);
+}
+
+static int32_t load_real(void)
+{
+    if (!saved_path[0]) return -1;
+    FILE *f = fopen(saved_path, "r");
+    if (!f) return -1;
+    char text[64], *end;
+    int ok = fgets(text, sizeof text, f) != NULL;
+    fclose(f);
+    if (!ok) return -1;
+    errno = 0;
+    long uid = strtol(text, &end, 10);
+    if (errno || end == text || uid <= 0 || uid > INT32_MAX) return -1;
+    while (isspace((unsigned char)*end)) ++end;
+    if (*end) return -1;
+    int32_t ids[USER_LIMIT];
+    if (!user_list(ids)) return -1;
+    for (int i = 0; i < USER_LIMIT; ++i) {
+        if (ids[i] != uid) continue;
+        char name[NAME_LIMIT];
+        if (user_name((int32_t)uid, name, sizeof name) && strcmp(name, CONSOLE_DUMMY_NAME) != 0)
+            return (int32_t)uid;
+        break;
+    }
+    return -1;
+}
+
 void console_user_poll(void)
 {
     pthread_mutex_lock(&poll_lock);
@@ -208,6 +268,10 @@ void console_user_poll(void)
         dummy_checked = now;
         dummy = raw >= 0 && raw == dummy_uid;
     }
+    if (first_poll && dummy && last_real < 0)
+        last_real = load_real();
+    first_poll = 0;
+    int32_t old_real = last_real;
     int32_t next = -1;
     if (raw >= 0) {
         if (dummy) {
@@ -217,6 +281,8 @@ void console_user_poll(void)
             next = last_real = raw;
         }
     }
+    if (last_real != old_real && !dummy)
+        save_real(last_real);
     previous_raw = raw;
     pthread_mutex_lock(&lock);
     sampled_raw = raw;

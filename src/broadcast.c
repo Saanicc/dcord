@@ -175,7 +175,7 @@ int bc_dummy_active(void)
 
 const char *bc_notice(void)
 {
-    return dummy_session ? "Press the PS button on your controller and pick your account." : "";
+    return ""; // ponytail: the dummy session needs no user action; keep the field for a future notice
 }
 
 // Phase-1 backend choice: allow Remote Play only when a paired managed dummy user is selected;
@@ -301,6 +301,7 @@ static const char *rp_controller(void)
 
 static ChiakiSession session;
 static _Atomic int connected, quit, ds5_done, live;
+static _Atomic ChiakiQuitReason quit_reason;
 static unsigned frames, audio_frames, keyframes;
 
 static void rp_log(ChiakiLogLevel level, const char *msg, void *user)
@@ -317,6 +318,7 @@ static void event_cb(ChiakiEvent *e, void *user)
         connected = 1;
     else if (e->type == CHIAKI_EVENT_QUIT) {
         LOG("broadcast: Remote Play ended (%s)", chiaki_quit_reason_string(e->quit.reason));
+        quit_reason = e->quit.reason;
         quit = 1;
     } else if (e->type == CHIAKI_EVENT_LOGIN_PIN_REQUEST)
         quit = 1;
@@ -494,8 +496,9 @@ static void *usb_main(void *arg)
 
 // ---- the session -------------------------------------------------------------------
 
-static const char *run(int32_t target_uid, int is_dummy)
+static const char *run_once(int32_t target_uid, int is_dummy, int *retry)
 {
+    *retry = 0;
     ChiakiRegisteredHost host;
     uint64_t id = 0;
     int mine = 0; // Go Live as the user on screen: the USB controller plays through the session
@@ -522,12 +525,16 @@ static const char *run(int32_t target_uid, int is_dummy)
                                         profiles[profile].fps == 60 ? CHIAKI_VIDEO_FPS_PRESET_60
                                                                     : CHIAKI_VIDEO_FPS_PRESET_30);
     info.video_profile.codec = CHIAKI_CODEC_H264;
+    // chiaki's presets (10/15 Mbit/s) outran a viewer's ~4 Mbit/s estimate and turned blocky
+    // (console test 2026-12-10): use the same recommended or custom bitrate as wireless.
+    info.video_profile.bitrate = (unsigned)(bitrate_for(profile) / 1000); // kbit/s
     info.packet_loss_max = 0.05;
     info.enable_idr_on_fec_failure = true;
     for (int i = 0; i < 8; i++)
         info.psn_account_id[i] = (uint8_t)(id >> (8 * i));
 
     connected = quit = ds5_done = dummy_session = 0;
+    quit_reason = CHIAKI_QUIT_REASON_NONE;
     frames = audio_frames = keyframes = 0;
     if (chiaki_session_init(&session, &info, &log) != CHIAKI_ERR_SUCCESS)
         return "Remote Play could not start.";
@@ -553,6 +560,9 @@ static const char *run(int32_t target_uid, int is_dummy)
     if (!why && !connected)
         why = quit ? "Remote Play refused the session." : want ? "Remote Play did not answer." : NULL;
 
+    *retry = started && !connected && quit && want &&
+             quit_reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE;
+
     pthread_t usb;
     int usb_running = 0;
     if (!why && connected) {
@@ -564,8 +574,7 @@ static const char *run(int32_t target_uid, int is_dummy)
         } else if (is_dummy) {
             LOG("broadcast: Remote Play connected as dummy user (%s); the controller stays yours",
                 CONSOLE_DUMMY_NAME);
-            dummy_session = 1;
-            app_alert("Go Live", "Press the PS button on your controller and pick your account.", NULL, 1);
+            dummy_session = 1; // no prompt: the user keeps the screen and controller (console test 2026-12-10)
         } else // another console user's session: the controller stays the user's own
             LOG("broadcast: Remote Play connected as another console user; the controller stays yours");
         pthread_mutex_lock(&live_lock);
@@ -621,6 +630,20 @@ static const char *run(int32_t target_uid, int is_dummy)
     if (reserve_controller)
         vau_remote_play_release(1);
     return why;
+}
+
+static const char *run(int32_t target_uid, int is_dummy)
+{
+    const char *why = NULL;
+    for (int attempt = 0; attempt < 3 && want; ++attempt) {
+        int retry;
+        why = run_once(target_uid, is_dummy, &retry);
+        if (!retry || attempt == 2 || !want) break;
+        LOG("broadcast: Remote Play still in use; retrying in 2 seconds");
+        for (int i = 0; i < 20 && want; ++i)
+            usleep(100000);
+    }
+    return want ? why : NULL;
 }
 
 // ---- Remote Play: what the common parts below call -------------------------------------------

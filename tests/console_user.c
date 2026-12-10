@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#define _POSIX_C_SOURCE 200809L
 #include "../src/console_user.h"
 #include "../src/console_user_test.h"
 
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <stdatomic.h>
 #include <sched.h>
 
@@ -58,6 +62,55 @@ static void dummy_first(void)
     assert(expect(DUMMY, -1) == 0);
     assert(expect(A, A) == 1);
     assert(expect(DUMMY, A) == 1);
+}
+
+static void saved_dummy_first(void)
+{
+    char dir[] = "/tmp/dcord-console-user-XXXXXX";
+    assert(mkdtemp(dir));
+    char path[128];
+    snprintf(path, sizeof path, "%s/last-real-user", dir);
+    setup();
+    console_user_test_path(path);
+    expect(A, A);
+    struct stat before, after;
+    assert(stat(path, &before) == 0);
+    expect(A, A);
+    expect(DUMMY, A);
+    assert(stat(path, &after) == 0 && before.st_ino == after.st_ino);
+
+    setup(); // Simulated core restart retains the file, resets memory.
+    console_user_test_path(path);
+    assert(expect(DUMMY, A) == 1);
+    assert(console_is_dummy(DUMMY));
+    assert(stat(path, &after) == 0 && before.st_ino == after.st_ino);
+
+    console_user_test_reset();
+    console_user_test_path(path);
+    console_user_test_name(DUMMY, CONSOLE_DUMMY_NAME, 1); // A no longer registered.
+    assert(expect(DUMMY, -1) == 0);
+
+    setup();
+    console_user_test_path(path);
+    console_user_test_name(A, "Alice", 0);
+    assert(expect(DUMMY, -1) == 0); // Cannot confirm saved user is not dummy.
+
+    FILE *f = fopen(path, "w");
+    assert(f && fprintf(f, "%d\n", DUMMY) > 0 && fclose(f) == 0);
+    setup();
+    console_user_test_path(path);
+    assert(expect(DUMMY, -1) == 0); // Saved dummy is never an account.
+
+    setup();
+    console_user_test_path(path);
+    expect(B, B); // A real foreground user supersedes the saved value.
+    setup();
+    console_user_test_path(path);
+    assert(expect(DUMMY, B) == 1);
+
+    assert(unlink(path) == 0);
+    assert(rmdir(dir) == 0); // No temporary file left after atomic writes.
+    console_user_test_reset();
 }
 
 static void name_failure(void)
@@ -204,6 +257,7 @@ int main(void)
 {
     transitions();
     dummy_first();
+    saved_dummy_first();
     name_failure();
     revalidation();
     cached_samples();

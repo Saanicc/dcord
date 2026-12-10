@@ -6,6 +6,7 @@
 static int initial_user = 17, opened_user = -1;
 static int open_calls, closes, terminations, initial_calls;
 static bool fail_open, fail_initial;
+static int foreground_user = -1; // -1: the query fails, as before the foreground rule
 static std::int64_t clock_us = 10000000;
 namespace hui::sys
 {
@@ -22,6 +23,11 @@ int sceUserServiceGetInitialUser(int *user)
     ++initial_calls;
     *user = initial_user;
     return fail_initial ? -1 : 0;
+}
+int sceUserServiceGetForegroundUser(int *user)
+{
+    *user = foreground_user;
+    return foreground_user < 0 ? -1 : 0;
 }
 int scePadInit() { return 0; }
 int scePadOpen(int user, int, int, const void *)
@@ -80,4 +86,14 @@ int main()
     fail_open = false;
     pad.update_user(41, clock_us);
     assert(pad.user() == 41 && open_calls == attempts + 1);
+    // The user on screen wins over the core's owner (the Go Live dummy keeps the real owner).
+    foreground_user = 50;
+    clock_us += 1000000; // the foreground is sampled once a second
+    pad.update_user(41, clock_us);
+    assert(pad.user() == 50 && opened_user == 50);
+    // A failed foreground query falls back to the core's owner.
+    foreground_user = -1;
+    clock_us += 1000000;
+    pad.update_user(41, clock_us);
+    assert(pad.user() == 41);
 }

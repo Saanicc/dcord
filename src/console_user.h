@@ -16,7 +16,7 @@ void console_effective_snapshot(int32_t *user, uint32_t *generation);
 // The sampled system foreground user, unchanged; -1 when unknown.
 int32_t console_foreground_raw(void);
 // The raw foreground user, except that the dummy maps to the last real user; -1 when unknown
-// (including when the dummy is in front before any real user was seen).
+// (including when the dummy is in front with no registered saved real user).
 int32_t console_effective_user(void);
 // The sampled managed dummy id (exact name match), or -1 when none has been found.
 int32_t console_dummy_user(void);
