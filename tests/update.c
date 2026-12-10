@@ -41,6 +41,7 @@ static int update_test_statvfs(const char *path, struct statvfs *fs);
 #undef write
 #undef unlink
 #include "../src/update_verify.c"
+#include "../src/update_zip.c"
 
 #include <assert.h>
 
