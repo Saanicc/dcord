@@ -830,14 +830,96 @@ static void test_r13_2_bounded_readds(void)
     ws_sent_count = 0;
 }
 
+// Remote Play enqueues without taking mlock; overflow drops the oldest AU and
+// prediction resumes only from an IDR newer than the loss. No device or timing sleeps.
+static void test_remote_video_queue(void)
+{
+    const uint8_t ps[] = {0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0x11};
+    const uint8_t p[] = {0, 0, 0, 1, 0x41, 0x22};
+    const uint8_t idr[] = {0, 0, 0, 1, 0x65, 0x33};
+    fake_bc_paced = 0;
+    on_video(ps, sizeof ps, 0); // before stream_main/worker startup
+    assert(video_ps_len == sizeof ps && !memcmp(video_ps, ps, sizeof ps));
+    assert(!video_active);
+
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+    conn *c = calloc(1, sizeof *c);
+    assert(c);
+    c->udp = sv[0];
+    c->media_ok = 1;
+    c->video_ssrc = 123;
+    pthread_mutex_lock(&mlock);
+    media = c;
+    media_id = ++next_media_id;
+    // Holding mlock proves the callback never enters the sending/encryption lock.
+    video_id = media_id;
+    video_active = 1;
+    video_head = video_count = video_dropped = 0;
+    video_seq = video_loss_seq = 0;
+    const int requested = fake_keyframes;
+    freeze_media_clock = 1;
+    for (unsigned j = 0; j < VIDEO_QUEUE_CAP + 1; j++)
+        on_video(p, sizeof p, 0);
+    freeze_media_clock = 0;
+    assert(video_count == VIDEO_QUEUE_CAP && video_dropped == 1);
+    assert(video_queue[video_head].seq == 2 && video_loss_seq == 1);
+    assert(video_queue[video_head].arrived_us == 100000000);
+    assert(fake_keyframes == requested + 1);
+    pthread_mutex_unlock(&mlock);
+
+    unsigned dropped = video_dropped;
+    video_dropped = 0;
+    while (video_count) {
+        struct queued_video f = video_queue[video_head];
+        video_head = (video_head + 1) % VIDEO_QUEUE_CAP;
+        video_count--;
+        process_video(f.au, f.n, f.arrived_us, f.id, f.seq, video_loss_seq, dropped);
+        dropped = 0;
+        free(f.au);
+    }
+    assert(c->need_idr && c->dropped == 1 && !c->sent_frames);
+    // An already-popped IDR preceding the loss must not clear recovery state.
+    process_video(idr, sizeof idr, 100000000, media_id, 1, video_loss_seq, 0);
+    assert(c->need_idr && !c->sent_frames);
+    // Keep the original arrival timestamp, even though sending happens much later.
+    process_video(idr, sizeof idr, 100033333, media_id, ++video_seq, video_loss_seq, 0);
+    assert(!c->need_idr && c->sent_frames == 1);
+    assert(c->last_in_us == 100033333 && c->last_ts_us == 100033333);
+    process_video(ps, sizeof ps, 100066666, media_id, 0, 0, 0);
+    process_video(p, sizeof p, 100066666, media_id, ++video_seq, video_loss_seq, 0);
+    assert(!c->need_idr && c->sent_frames == 2); // PS replay must not reset the loss boundary
+    process_video(p, sizeof p, 100066666, media_id + 1, ++video_seq, video_loss_seq, 0);
+    assert(c->sent_frames == 2); // stale generation cannot reach a replacement
+    // Allocation failure can lose a newer AU before an older queued AU is evicted.
+    video_lost(100);
+    video_lost(99);
+    assert(video_loss_seq == 100 && video_dropped == 2);
+    video_dropped = 0;
+
+    // Stop joins the idle worker; no detached sender survives teardown.
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, video_main, NULL) == 0);
+    assert(video_stop(thread) == 0);
+    assert(!video_active && !video_count);
+    pthread_mutex_lock(&mlock);
+    media = NULL;
+    media_id = 0;
+    pthread_mutex_unlock(&mlock);
+    close(sv[0]);
+    close(sv[1]);
+    free(c);
+}
+
 int main(void)
 {
     test_r1_4_golive_and_getters();
     test_failed_starts_without_gateway_drain();
     test_r7_7_generation_teardown();
     test_r1_17_pacing_generation();
+    test_remote_video_queue();
     test_r14_12_stream_cancel_and_wait();
     test_r13_2_bounded_readds();
-    printf("PASS: stream-test (R1-4, R7-7, R1-17, R14-12, R13-2)\n");
+    printf("PASS: stream-test (R1-4, R7-7, R1-17, R14-12, R13-2, Remote Play queue)\n");
     return 0;
 }
