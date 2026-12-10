@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#endif
-#ifndef _DEFAULT_SOURCE
-#define _DEFAULT_SOURCE
-#endif
+// Built with -std=gnu11 (see Makefile): the PS5 headers need the BSD names visible.
 #include "pkg.h"
 #include "../../src/update_guard.h"
 
 #include <arpa/inet.h>
+#include <netinet/in.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>

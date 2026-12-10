@@ -12,23 +12,37 @@ ZLIB_SRC := $(addprefix $(ZLIB)/,adler32.c crc32.c inffast.c inflate.c inftrees.
 # Prefer the extracted unzip unit. Until available, discard unused signature
 # verification sections from update_verify.c (no mbedTLS library linkage needed).
 ZIP_SRC := $(or $(wildcard ../../src/update_zip.c),../../src/update_verify.c)
-PKG_SRC := pkg.c $(ZIP_SRC) $(ZLIB_SRC) $(CJSON)/cJSON.c
+DEP_SRC := $(ZLIB_SRC) $(CJSON)/cJSON.c
+PKG_SRC := pkg.c $(ZIP_SRC)
+# Third-party sources build without -Werror, as in the root Makefile.
+PS5_DEP_OBJ := $(patsubst %.c,build-ps5/%.o,$(notdir $(DEP_SRC)))
+HOST_DEP_OBJ := $(patsubst %.c,build-host/%.o,$(notdir $(DEP_SRC)))
+vpath %.c $(ZLIB) $(CJSON)
 INCLUDES := -I../../src -I$(ZLIB) -I$(CJSON) -I$(MBED)/include
-WARN := -std=c11 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror
+# gnu11 as the root build: the PS5 (FreeBSD) headers hide BSD types and flock under strict c11.
+WARN := -std=gnu11 -Wall -Wextra -Werror
 SECTIONS := -ffunction-sections -fdata-sections -Wl,--gc-sections
 HARDEN := -fstack-protector-strong -Wformat -Wformat-security
 
 .PHONY: all test clean
 all: usb-installer.elf
 
-usb-installer.elf: main.c pkg.h $(PKG_SRC) ../../src/update_guard.h Makefile
-	PS5_PAYLOAD_SDK=$(SDK) $(PS5_CC) $(WARN) $(HARDEN) -O2 $(SECTIONS) $(INCLUDES) -o $@ main.c $(PKG_SRC) -lkernel_sys
+build-ps5/%.o: %.c
+	@mkdir -p $(@D)
+	PS5_PAYLOAD_SDK=$(SDK) $(PS5_CC) -std=gnu11 -O2 $(SECTIONS) $(INCLUDES) -c -o $@ $<
 
-test_pkg: test_pkg.c pkg.h $(PKG_SRC) Makefile
-	$(HOST_CC) $(WARN) -g $(SECTIONS) $(INCLUDES) -o $@ test_pkg.c $(PKG_SRC)
+build-host/%.o: %.c
+	@mkdir -p $(@D)
+	$(HOST_CC) -std=gnu11 -g $(INCLUDES) -c -o $@ $<
+
+usb-installer.elf: main.c pkg.h $(PKG_SRC) $(PS5_DEP_OBJ) ../../src/update_guard.h Makefile
+	PS5_PAYLOAD_SDK=$(SDK) $(PS5_CC) $(WARN) $(HARDEN) -O2 $(SECTIONS) $(INCLUDES) -o $@ main.c $(PKG_SRC) $(PS5_DEP_OBJ) -lkernel_sys
+
+test_pkg: test_pkg.c pkg.h $(PKG_SRC) $(HOST_DEP_OBJ) Makefile
+	$(HOST_CC) $(WARN) -g $(SECTIONS) $(INCLUDES) -o $@ test_pkg.c $(PKG_SRC) $(HOST_DEP_OBJ)
 
 test: test_pkg
 	./test_pkg
 
 clean:
-	rm -f usb-installer.elf test_pkg
+	rm -rf usb-installer.elf test_pkg build-ps5 build-host
