@@ -20,8 +20,8 @@ enum ui_step {
 
 enum ui_state { UI_WAITING, UI_RUNNING, UI_DONE, UI_FAILED, UI_SKIPPED };
 
-// Starts the server thread. 0 on success; -1 if the port cannot be bound (the install
-// still runs, with notifications only).
+// Starts the server thread. 0 on success; -1 with errno on failure. EADDRINUSE
+// identifies an existing server; other startup errors stop installation.
 int ui_start(void);
 // Sets a step's state and a short user-facing detail (may be NULL). Thread-safe.
 void ui_step(enum ui_step step, enum ui_state state, const char *detail);

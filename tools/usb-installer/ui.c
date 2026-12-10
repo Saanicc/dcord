@@ -320,12 +320,15 @@ static void *server_main(void *arg)
 int ui_start(void)
 {
     pthread_mutex_lock(&mu);
-    if (started) { pthread_mutex_unlock(&mu); return -1; }
+    if (started) { pthread_mutex_unlock(&mu); errno = EADDRINUSE; return -1; }
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { pthread_mutex_unlock(&mu); return -1; }
+    if (fd < 0) { int error = errno; pthread_mutex_unlock(&mu); errno = error; return -1; }
     int yes = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
-    if (set_nonblock(fd) != 0) { close(fd); pthread_mutex_unlock(&mu); return -1; }
+    if (set_nonblock(fd) != 0) {
+        int error = errno;
+        close(fd); pthread_mutex_unlock(&mu); errno = error; return -1;
+    }
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof addr);
 #ifndef __linux__
@@ -335,17 +338,22 @@ int ui_start(void)
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons((uint16_t)UI_PORT);
     if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(fd, 8) != 0) {
-        close(fd); pthread_mutex_unlock(&mu); return -1;
+        int error = errno;
+        close(fd); pthread_mutex_unlock(&mu); errno = error; return -1;
     }
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    (void)pthread_attr_setstacksize(&attr, 256 * 1024);
+    int rc = pthread_attr_init(&attr);
+    if (rc != 0) { close(fd); pthread_mutex_unlock(&mu); errno = rc; return -1; }
+    rc = pthread_attr_setstacksize(&attr, 256 * 1024);
+    if (rc != 0) {
+        pthread_attr_destroy(&attr); close(fd); pthread_mutex_unlock(&mu); errno = rc; return -1;
+    }
     st.closed = 0;
     listen_fd = fd;
     atomic_store(&stopping, 0);
-    int rc = pthread_create(&server_tid, &attr, server_main, NULL);
+    rc = pthread_create(&server_tid, &attr, server_main, NULL);
     pthread_attr_destroy(&attr);
-    if (rc != 0) { listen_fd = -1; close(fd); pthread_mutex_unlock(&mu); return -1; }
+    if (rc != 0) { listen_fd = -1; close(fd); pthread_mutex_unlock(&mu); errno = rc; return -1; }
     generation++;
     started = 1;
     pthread_mutex_unlock(&mu);

@@ -26,6 +26,10 @@
 
 #include <cJSON.h>
 
+#ifdef __PROSPERO__
+#include <ps5/klog.h>
+#endif
+
 #define INSTALL "/data/homebrew/" PKG_TITLE
 #define STAGE "/data/homebrew/." PKG_TITLE ".install"
 #define OLD "/data/homebrew/." PKG_TITLE ".old"
@@ -55,6 +59,9 @@ static void message(int toast, const char *fmt, ...)
                  saved_errno ? strerror(saved_errno) : "", saved_errno ? ": " : "", message);
     if (page_started) ui_log(message);
     fprintf(stderr, "Dcord installer: %s\n", message);
+#ifdef __PROSPERO__
+    klog_printf("Dcord installer: %s\n", message);
+#endif
     if (log_file) {
         fprintf(log_file, "%lld Dcord installer: %s\n", (long long)time(NULL), message);
         fflush(log_file);
@@ -79,7 +86,9 @@ static int directory(const char *path)
 {
     struct stat st;
     if (FS_CALL(mkdir(path, 0777)) != 0 && errno != EEXIST) return -1;
-    return FS_CALL(lstat(path, &st)) == 0 && S_ISDIR(st.st_mode) ? 0 : -1;
+    if (FS_CALL(lstat(path, &st)) != 0) return -1;
+    if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }
+    return 0;
 }
 
 // Use path-based metadata/removal: PS5 *at stubs may fail without errno.
@@ -122,7 +131,11 @@ static int sync_dir(const char *path)
 static int lock_app(const char *path, int *guard)
 {
     *guard = FS_CALL(update_guard_open(path, LOCK_EX | LOCK_NB));
-    return *guard < 0 && (errno == EWOULDBLOCK || errno == EAGAIN) ? -1 : 0;
+    if (*guard >= 0) return 0;
+    int error = errno;
+    detail("App folder lock %s: rc=0xffffffff errno=%d (%s)%s", path, error,
+           strerror(error), error == EWOULDBLOCK || error == EAGAIN ? "" : "; cannot lock, continuing");
+    return error == EWOULDBLOCK || error == EAGAIN ? -1 : 0;
 }
 
 static int64_t now_ms(void)
@@ -130,6 +143,77 @@ static int64_t now_ms(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+#ifdef __PROSPERO__
+// Keep retry logs bounded even when the same service error repeats.
+static void launch_error(const char *step, int rc, int error, int *seen, unsigned *count)
+{
+    for (unsigned i = 0; i < *count; i++) if (seen[i] == rc) return;
+    if (*count < 31) seen[(*count)++] = rc;
+    detail("%s: rc=0x%08x errno=%d (%s)", step, (unsigned)rc, error, strerror(error));
+}
+#endif
+
+static void open_browser(int quiet)
+{
+#ifdef __PROSPERO__
+    errno = 0;
+    void *lib = dlopen("libSceUserService.sprx", RTLD_NOW);
+    if (!lib) {
+        int error = errno;
+        const char *why = dlerror();
+        detail("dlopen libSceUserService: rc=0x0 errno=%d (%s)", error, why ? why : "no loader detail");
+    }
+    int (*initialize)(void *) = lib ? (int (*)(void *))dlsym(lib, "sceUserServiceInitialize") : NULL;
+    int (*foreground)(int *) = lib ? (int (*)(int *))dlsym(lib, "sceUserServiceGetForegroundUser") : NULL;
+    int (*terminate)(void) = lib ? (int (*)(void))dlsym(lib, "sceUserServiceTerminate") : NULL;
+    if (lib && (!initialize || !foreground || !terminate))
+        detail("UserService symbols unavailable: rc=0x0 errno=%d; retrying browser directly", errno);
+    int init_seen[31], user_seen[31], browser_seen[31];
+    unsigned init_count = 0, user_count = 0, browser_count = 0;
+    int owned = 0, ready = 0;
+    // NULL browser options select the physical foreground user, never the sender.
+    int64_t until = now_ms() + 30000;
+    for (;;) {
+        int user = -1, can_launch = 1;
+        if (initialize && foreground && terminate) {
+            if (!ready) {
+                errno = 0;
+                int rc = initialize(NULL), error = errno;
+                owned = rc == 0;
+                ready = owned || (unsigned)rc == 0x80960003;
+                if (!ready) launch_error("sceUserServiceInitialize", rc, error, init_seen, &init_count);
+            }
+            can_launch = ready;
+            if (ready) {
+                errno = 0;
+                int rc = foreground(&user), error = errno;
+                can_launch = rc == 0 && user >= 0;
+                if (!can_launch) launch_error("sceUserServiceGetForegroundUser (no foreground user)",
+                                              rc, error, user_seen, &user_count);
+            }
+        }
+        if (can_launch) {
+            errno = 0;
+            int rc = sceSystemServiceLaunchWebBrowser(UI_URL, NULL), error = errno;
+            if (rc == 0) { browser_mode = 1; detail("Browser opened: rc=0x00000000"); break; }
+            launch_error("sceSystemServiceLaunchWebBrowser", rc, error, browser_seen, &browser_count);
+        }
+        if (now_ms() >= until) break;
+        sleep(1);
+    }
+    if (owned) {
+        errno = 0;
+        int rc = terminate(), error = errno;
+        if (rc != 0) detail("sceUserServiceTerminate: rc=0x%08x errno=%d", (unsigned)rc, error);
+    }
+    if (lib) dlclose(lib);
+    if (!browser_mode && !quiet)
+        message(3, "open " UI_URL " in the browser to see progress");
+#else
+    (void)quiet;
+#endif
 }
 
 static int app_running(void)
@@ -148,7 +232,9 @@ static int app_running(void)
         if (FS_CALL(stat(path, &st)) == 0) { running = 1; break; }
         if (!data_path_absent_error(errno)) { running = -1; break; }
     }
+    int error = errno;
     closedir(d);
+    errno = error;
     return running;
 }
 
@@ -178,6 +264,60 @@ static int wait_app(void)
     detail("Dcord is still open after 2 minutes; installation stopped");
     app_stayed_open = 1;
     return -1;
+}
+
+static int close_app(void)
+{
+    ui_step(UI_APP, UI_RUNNING, "Closing Dcord");
+    detail("Closing Dcord");
+    int running = app_running();
+    if (running < 0) {
+        detail("app_running: rc=0xffffffff errno=%d (%s)", errno, strerror(errno));
+        return -1;
+    }
+    if (!running) return wait_app();
+#ifdef __PROSPERO__
+    errno = 0;
+    void *lib = dlopen("libSceSystemService.sprx", RTLD_NOW);
+    if (!lib) {
+        int error = errno;
+        const char *why = dlerror();
+        detail("dlopen libSceSystemService: rc=0x0 errno=%d (%s)", error, why ? why : "no loader detail");
+    }
+    int (*get_id)(const char *) = lib ? (int (*)(const char *))dlsym(lib, "sceLncUtilGetAppId") : NULL;
+    int (*kill_app)(unsigned) = lib ? (int (*)(unsigned))dlsym(lib, "sceLncUtilKillApp") : NULL;
+    int (*kill_system)(int, int, int, int) = lib ?
+        (int (*)(int, int, int, int))dlsym(lib, "sceSystemServiceKillApp") : NULL;
+    if (get_id && (kill_app || kill_system)) {
+        errno = 0;
+        int id = get_id(PKG_TITLE), error = errno;
+        if (id < 0) detail("sceLncUtilGetAppId(" PKG_TITLE "): rc=0x%08x errno=%d", (unsigned)id, error);
+        else {
+            errno = 0;
+            int rc = kill_app ? kill_app((unsigned)id) : kill_system(id, -1, 0, 0);
+            error = errno;
+            if (rc != 0) detail("%s: rc=0x%08x errno=%d", kill_app ? "sceLncUtilKillApp" :
+                                 "sceSystemServiceKillApp", (unsigned)rc, error);
+            else {
+                int64_t until = now_ms() + 15000;
+                do {
+                    running = app_running();
+                    if (!running) { dlclose(lib); return 0; }
+                    if (running < 0) {
+                        detail("app_running: rc=0xffffffff errno=%d (%s)", errno, strerror(errno));
+                        dlclose(lib);
+                        return -1;
+                    }
+                    sleep(1);
+                } while (now_ms() < until);
+                detail("Dcord close timed out: rc=0xffffffff errno=%d", ETIMEDOUT);
+            }
+        }
+    } else detail("Dcord close API unavailable: rc=0x0 errno=%d; asking user to close app", errno);
+    if (lib) dlclose(lib);
+#endif
+    ui_step(UI_APP, UI_WAITING, "Close the Dcord app to continue");
+    return wait_app();
 }
 
 static int socket_timeout(int fd, int64_t until)
@@ -562,7 +702,7 @@ static int wait_version(const char *version, char *reply)
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
-    int lock = -1, guard = -1, new_guard = -1, had_old = 0, swapped = 0, result = 1;
+    int guard = -1, new_guard = -1, had_old = 0, swapped = 0, result = 1;
     char zip[1024], why[256] = "", version[64];
     char *reply = NULL;
     enum ui_step active_step = UI_FIND;
@@ -572,33 +712,31 @@ int main(void)
     const char *reason = "could not prepare installation";
     int rollback_failed = 0, rolled_back = 0, kept_files = 0, core_stopped = 0;
     if (directory("/data/homebrew") || directory(STATE_DIR)) {
-        detail("Cannot create installer log directory");
+        detail("Cannot create installer log directory: rc=0xffffffff errno=%d (%s)", errno, strerror(errno));
         report("Install failed: could not create installer log folder. Nothing was changed.");
         return 1;
     }
-    log_file = fopen(LOG_PATH, "a");
+    log_file = FS_CALL(fopen(LOG_PATH, "a"));
     if (!log_file) {
-        detail("Cannot open " LOG_PATH);
+        detail("Cannot open " LOG_PATH ": rc=0x0 errno=%d (%s)", errno, strerror(errno));
         report("Install failed: could not open installer log. Nothing was changed.");
         return 1;
     }
-    // Keep lock inode in place: unlinking it allows another process to lock a
-    // different inode while an existing installer still holds the original.
-    lock = open(STATE_DIR "/.lock", O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
-    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
-        detail("Another installer is running, or installer lock unavailable");
-        reason = "another installer is running or could not be locked";
+    errno = 0;
+    detail("Starting USB installer");
+    int ui_rc = ui_start(), ui_error = errno;
+    page_started = ui_rc == 0;
+    if (!page_started) {
+        detail("ui_start: rc=0x%08x errno=%d (%s)", (unsigned)ui_rc, ui_error, strerror(ui_error));
+        if (ui_error == EADDRINUSE) {
+            open_browser(1);
+            fclose(log_file);
+            return 0;
+        }
+        reason = "could not start progress server";
         goto done;
     }
-    errno = 0;
-    page_started = ui_start() == 0;
-    if (page_started) {
-#ifdef __PROSPERO__
-        int launched = sceSystemServiceLaunchWebBrowser(UI_URL, NULL);
-        browser_mode = launched == 0;
-        if (!browser_mode) detail("Browser launch failed: 0x%x; using notifications", (unsigned)launched);
-#endif
-    } else detail("Progress page unavailable (%s); using notifications", errno ? strerror(errno) : "server startup failed");
+    open_browser(0);
     if (browser_mode) message(3, "follow the progress in the browser");
     ui_step(UI_FIND, UI_RUNNING, NULL);
     detail("Finding Dcord package on USB");
@@ -615,7 +753,7 @@ int main(void)
     ui_step(UI_FIND, UI_DONE, name ? name + 1 : zip);
     active_step = UI_APP;
     ui_step(UI_APP, UI_RUNNING, NULL);
-    if (wait_app() != 0) {
+    if (close_app() != 0) {
         if (app_stayed_open) failure = APP_OPEN;
         else reason = "could not check whether Dcord is closed";
         goto done;
@@ -801,7 +939,6 @@ done:
     free(reply);
     if (guard >= 0) close(guard);
     if (new_guard >= 0) close(new_guard);
-    if (lock >= 0) close(lock);
     fclose(log_file);
     return result;
 }
