@@ -42,7 +42,5 @@ int update_manifest_parse(const char *text, update_manifest *m);
 int update_signature_ok(const char *text, size_t len, const unsigned char *sig, size_t sig_len,
                         const unsigned char (*keys)[65], int key_count);
 
-// The release zip (stored or deflated entries, one PPSA99072/ folder) into dir: 0 on success.
-// progress (may be NULL): bytes unpacked of all, after each entry. why: short.
-int update_unzip(const char *zip_path, const char *dir, uint64_t max_total, void (*progress)(uint64_t done, uint64_t total),
-                 char *why, size_t cap);
+// The release zip (update_zip.c).
+#include "update_zip.h"

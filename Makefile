@@ -35,7 +35,7 @@ OPUS_INCLUDES := -I$(OPUS)/include -I$(OPUS)/celt -I$(OPUS)/silk -I$(OPUS)/silk/
 
 DS5 := tools/ds5-usb-bridge
 APP_SRC := src/main.c src/data_paths.c src/log.c src/status.c src/web.c src/chat.c src/gateway.c src/remote_auth.c src/browser_auth.c src/browser_storage.c src/http.c src/props.c src/ws.c src/tls.c src/zstream.c src/ratelimit.c \
-	src/core_key.c src/app_path.c src/voice.c src/voice_proto.c src/voice_audio.c src/controller_voice.c src/broadcast.c src/capture_bc.c src/golive_opus.c src/rp_pair.c src/prefs.c src/notify.c src/stream.c src/playing.c src/update.c src/update_verify.c src/resample.c src/overlay.c src/png_circle.c $(DS5)/pcm_stream.c
+	src/core_key.c src/app_path.c src/voice.c src/voice_proto.c src/voice_audio.c src/controller_voice.c src/broadcast.c src/capture_bc.c src/golive_opus.c src/rp_pair.c src/prefs.c src/notify.c src/stream.c src/playing.c src/update.c src/update_verify.c src/update_zip.c src/resample.c src/overlay.c src/png_circle.c $(DS5)/pcm_stream.c
 # Go Live (console only): a loopback Remote Play session (vendored chiaki-ng,
 # third_party/README.md) and the DualSense USB runtime from tools/ds5-usb-bridge.
 CHIAKI := third_party/chiaki-ng
@@ -585,11 +585,11 @@ $(HOST_BUILD)/tests/gateway.o: src/gateway.c | build/build_config.h
 # The updater's checks, swap, watch and restore on temporary folders (tests/update.c); its
 # zips are deflated with zlib's deflate, which the core itself does not need.
 $(HOST_BUILD)/update-test: $(HOST_BUILD)/tests/update.o $(HOST_BUILD)/$(ZLIB)/deflate.o $(HOST_BUILD)/$(ZLIB)/trees.o \
-		$(filter-out $(HOST_BUILD)/src/main.o $(HOST_BUILD)/src/update.o $(HOST_BUILD)/src/update_verify.o,$(HOST_OBJ))
+		$(filter-out $(HOST_BUILD)/src/main.o $(HOST_BUILD)/src/update.o $(HOST_BUILD)/src/update_verify.o $(HOST_BUILD)/src/update_zip.o,$(HOST_OBJ))
 	@mkdir -p $(@D)
 	@echo "  LD    $@"
 	@$(HOST_CC) -o $@ $^ $(HOST_DAVE_LINK) -lm $(HOST_LDFLAGS)
-$(HOST_BUILD)/tests/update.o: src/update.c src/update_guard.h src/update_verify.c src/data_paths.h app/src/main.cpp | build/build_config.h
+$(HOST_BUILD)/tests/update.o: src/update.c src/update_guard.h src/update_verify.c src/update_zip.c src/update_zip.h src/data_paths.h app/src/main.cpp | build/build_config.h
 # The bridge's checks (tools/ds5-usb-bridge: make test there adds sanitizers).
 $(HOST_BUILD)/ds5-usb-test: $(DS5)/test_usb.c $(DS5)/pcm_stream.c $(DS5)/ds5_usb.c tests/ds5_usb_runtime.c tests/ds5_usb_stubs/dev/usb/usb.h tests/ds5_usb_stubs/dev/usb/usb_ioctl.h $(wildcard $(DS5)/*.h)
 	@mkdir -p $(@D)
