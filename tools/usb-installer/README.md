@@ -12,4 +12,29 @@ Staging uses `/data/homebrew/.PPSA99072.install`; backup uses `/data/homebrew/.P
 
 Logs: `/data/homebrew/.dcord-installer/installer.log`. Exit status: zero on success, nonzero on failure.
 
+## PS5 notifications
+
+Notifications use `Dcord installer: ` except the final success message. Technical details stay in `installer.log`; staging, swapping, registration, core upload and cleanup have no separate notifications.
+
+- `Found <zip file name> on USB`
+- `Close the Dcord app to continue` — shown once while waiting up to two minutes.
+- `Installing... 25%`, `Installing... 50%`, `Installing... 75%` — no 0% or 100% notification.
+- `Starting Dcord <version>` — after swapping files, while the new core starts.
+- `Dcord <version> installed. Open Dcord from the home screen.`
+- If backup or staging files remain, success instead says `Dcord <version> installed. Old files will be cleaned up next time.`
+
+Failures produce exactly one final notification, after any rollback finishes:
+
+- `No Dcord zip found in the root of your USB drive.`
+- `More than one Dcord zip on USB. Keep only one.`
+- `That zip isn't a Dcord package. Nothing was changed.`
+- `Dcord is still open. Close it and run the installer again.`
+- `Couldn't stop the running Dcord. Use Quit in the app, then retry.`
+- `Dcord didn't start. Your previous version was restored.`
+- `Install failed and could not be undone automatically. See /data/homebrew/.dcord-installer/installer.log`
+- Other failures before replacing app files: `Install failed: <short reason>. Nothing was changed.`
+- Other failures after replacing app files and completing rollback: `Install failed: <short reason>. Your previous version was restored.`
+
+On a fresh install, completed rollback says `Nothing was installed.` instead of `Your previous version was restored.` Package discovery still considers only matching Dcord zips; an unrelated or malformed zip that does not match is reported as no Dcord zip found.
+
 Build with `make` here; SDK defaults to `../../.deps/ps5-payload-sdk`, overridable with `PS5_PAYLOAD_SDK=/absolute/path`. Dependencies use the root project's `../../.deps/src` sources. `make test` builds and runs package checks with host `cc` (`HOST_CC` overrides it). Neither target deploys anything.

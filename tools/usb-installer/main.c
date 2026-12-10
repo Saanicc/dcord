@@ -51,7 +51,8 @@ static void message(int toast, const char *fmt, ...)
     if (!toast) return;
     struct notification { char reserved[45]; char message[3075]; } req = {0};
     extern int sceKernelSendNotificationRequest(int, struct notification *, size_t, int);
-    snprintf(req.message, sizeof req.message, "Dcord installer: %.180s", message);
+    snprintf(req.message, sizeof req.message, "%s%s",
+             toast == 2 ? "" : "Dcord installer: ", message);
     sceKernelSendNotificationRequest(0, &req, sizeof req, 0);
 #else
     (void)toast;
@@ -59,6 +60,7 @@ static void message(int toast, const char *fmt, ...)
 }
 
 #define report(...) message(1, __VA_ARGS__)
+#define success(...) message(2, __VA_ARGS__)
 #define detail(...) message(0, __VA_ARGS__)
 
 static int directory(const char *path)
@@ -138,14 +140,15 @@ static int app_running(void)
     return running;
 }
 
+static int app_stayed_open;
 static int wait_app(void)
 {
-    report("Checking whether Dcord is closed");
+    detail("Checking whether Dcord is closed");
     int64_t until = now_ms() + 120000, closed_since = 0;
     int told = 0;
     while (now_ms() < until) {
         int running = app_running();
-        if (running < 0) { report("Cannot check Dcord sandbox; installation stopped"); return -1; }
+        if (running < 0) { detail("Cannot check Dcord sandbox; installation stopped"); return -1; }
         if (!running) {
             if (!closed_since) closed_since = now_ms();
             if (now_ms() - closed_since >= 3000) return 0;
@@ -155,7 +158,8 @@ static int wait_app(void)
         }
         sleep(1);
     }
-    report("Dcord is still open after 2 minutes; installation stopped");
+    detail("Dcord is still open after 2 minutes; installation stopped");
+    app_stayed_open = 1;
     return -1;
 }
 
@@ -301,11 +305,11 @@ static int read_key(const char *path, char key[65])
 
 static int stop_core(char *reply)
 {
-    report("Stopping running core");
+    detail("Stopping running core");
     int64_t until = now_ms() + 30000;
     int fd = connect_local(9041, now_ms() + 1000);
     if (fd == -2) return 0;
-    if (fd < 0) { report("Cannot determine whether core stopped; installation stopped"); return -1; }
+    if (fd < 0) { detail("Cannot determine whether core stopped; installation stopped"); return -1; }
     close(fd);
     char custom[1024] = "";
     FILE *f = fopen("/data/dcord/app-path", "r");
@@ -330,7 +334,7 @@ static int stop_core(char *reply)
         if (status == 200) { accepted = 1; break; }
     }
     if (!accepted) {
-        report("Cannot stop core: quit keys missing or rejected; close Dcord/core and retry");
+        detail("Cannot stop core: quit keys missing or rejected; close Dcord/core and retry");
         return -1;
     }
     while (now_ms() < until) {
@@ -341,18 +345,22 @@ static int stop_core(char *reply)
         if (fd >= 0) close(fd);
         sleep(1);
     }
-    report("Core did not stop within 30 seconds; close Dcord and retry. No processes killed");
+    detail("Core did not stop within 30 seconds; close Dcord and retry. No processes killed");
     return -1;
 }
 
-static unsigned next_percent = 25;
+static unsigned next_percent = 25, next_toast_percent = 25;
 static void progress(uint64_t done, uint64_t total)
 {
     if (!total) return;
     unsigned percent = done >= total ? 100 : (unsigned)((long double)done * 100 / total);
     if (next_percent <= 100 && percent >= next_percent) {
-        report("Unpacking: %u%%", percent);
+        detail("Unpacking: %u%%", percent);
         next_percent = (percent / 25 + 1) * 25;
+    }
+    while (next_toast_percent <= 75 && percent >= next_toast_percent) {
+        report("Installing... %u%%", next_toast_percent);
+        next_toast_percent += 25;
     }
 }
 
@@ -415,7 +423,7 @@ static void refresh_registered(void)
 {
     const char *targets[] = {"/user/appmeta/" PKG_TITLE, "/user/app/" PKG_TITLE "/sce_sys"};
     DIR *d = opendir(INSTALL "/sce_sys");
-    if (!d) { report("Cannot read installed metadata"); return; }
+    if (!d) { detail("Cannot read installed metadata"); return; }
     for (struct dirent *e; (e = readdir(d));) {
         if (!strcmp(e->d_name, "param.json") || e->d_name[0] == '.') continue;
         char from[512];
@@ -429,7 +437,7 @@ static void refresh_registered(void)
             if (FS_CALL(lstat(to, &st)) != 0 || !S_ISREG(st.st_mode)) continue;
             if (copy_file(from, tmp) != 0 || FS_CALL(rename(tmp, to)) != 0 || sync_dir(targets[i]) != 0) {
                 unlink(tmp);
-                report("Metadata refresh failed: %s", to);
+                detail("Metadata refresh failed: %s", to);
             }
         }
     }
@@ -438,13 +446,13 @@ static void refresh_registered(void)
 
 static void register_app(void)
 {
-    report("Registering Dcord");
+    detail("Registering Dcord");
     struct stat st;
     if (FS_CALL(lstat("/user/appmeta/" PKG_TITLE, &st)) == 0) {
         refresh_registered();
         return;
     }
-    if (!data_path_absent_error(errno)) { report("Cannot inspect title registration"); return; }
+    if (!data_path_absent_error(errno)) { detail("Cannot inspect title registration"); return; }
 #ifdef __PROSPERO__
     void *lib = dlopen("libSceAppInstUtil.sprx", RTLD_NOW);
     int (*initialize)(void) = lib ? (int (*)(void))dlsym(lib, "sceAppInstUtilInitialize") : NULL;
@@ -459,17 +467,17 @@ static void register_app(void)
             detail("sceAppInstUtilAppInstallTitleDir rc=0x%x", (unsigned)rc);
         }
     } else {
-        report("AppInstUtil registration unavailable (library or symbols missing)");
+        detail("AppInstUtil registration unavailable (library or symbols missing)");
     }
     // Sony module may own initialized IPC state; keep it loaded for payload lifetime.
     if (!rc) return;
 #endif
-    report("Launcher/ShadowMount will pick up Dcord from /data/homebrew");
+    detail("Launcher/ShadowMount will pick up Dcord from /data/homebrew");
 }
 
 static int deploy_core(void)
 {
-    report("Sending installed core to elfldr on port 9021");
+    detail("Sending installed core to elfldr on port 9021");
     int in = open(INSTALL "/assets/dcord.elf", O_RDONLY | O_NOFOLLOW);
     struct stat st;
     if (in < 0) return -1;
@@ -493,7 +501,7 @@ static int deploy_core(void)
 
 static int wait_version(const char *version, char *reply)
 {
-    report("Waiting for Dcord %s core", version);
+    detail("Waiting for Dcord %s core", version);
     int64_t until = now_ms() + 30000;
     while (now_ms() < until) {
         int64_t request_until = now_ms() + 1500;
@@ -517,105 +525,167 @@ int main(void)
     int lock = -1, guard = -1, new_guard = -1, had_old = 0, swapped = 0, result = 1;
     char zip[1024], why[256] = "", version[64];
     char *reply = NULL;
+    enum { OTHER, NO_ZIP, MANY_ZIPS, INVALID_ZIP, APP_OPEN, CORE_STOP, CORE_START } failure = OTHER;
+    const char *reason = "could not prepare installation";
+    int rollback_failed = 0, rolled_back = 0, kept_files = 0;
     if (directory("/data/homebrew") || directory(STATE_DIR)) {
-        report("Cannot create installer log directory");
+        detail("Cannot create installer log directory");
+        report("Install failed: could not create installer log folder. Nothing was changed.");
         return 1;
     }
     log_file = fopen(LOG_PATH, "a");
-    if (!log_file) { report("Cannot open " LOG_PATH); return 1; }
+    if (!log_file) {
+        detail("Cannot open " LOG_PATH);
+        report("Install failed: could not open installer log. Nothing was changed.");
+        return 1;
+    }
     // Keep lock inode in place: unlinking it allows another process to lock a
     // different inode while an existing installer still holds the original.
     lock = open(STATE_DIR "/.lock", O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
     if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
-        report("Another installer is running, or installer lock unavailable");
+        detail("Another installer is running, or installer lock unavailable");
+        reason = "another installer is running or could not be locked";
         goto done;
     }
-    report("Finding Dcord package on USB");
-    if (pkg_find(zip, sizeof zip, why, sizeof why) != 0) { report("%s", why); goto done; }
-    if (wait_app() != 0) goto done;
+    detail("Finding Dcord package on USB");
+    if (pkg_find(zip, sizeof zip, why, sizeof why) != 0) {
+        detail("%s", why);
+        if (!strcmp(why, "No Dcord zip in the root of a USB drive")) failure = NO_ZIP;
+        else if (!strcmp(why, "Several Dcord zips on USB: keep one")) failure = MANY_ZIPS;
+        else reason = "could not find package";
+        goto done;
+    }
+    const char *name = strrchr(zip, '/');
+    report("Found %s on USB", name ? name + 1 : zip);
+    if (wait_app() != 0) {
+        if (app_stayed_open) failure = APP_OPEN;
+        else reason = "could not check whether Dcord is closed";
+        goto done;
+    }
     reply = malloc(HTTP_CAP);
-    if (!reply) { report("Out of memory"); goto done; }
-    if (stop_core(reply) != 0) goto done;
+    if (!reply) { detail("Out of memory"); reason = "out of memory"; goto done; }
+    if (stop_core(reply) != 0) { failure = CORE_STOP; goto done; }
     struct stat st;
     if (FS_CALL(lstat(OLD, &st)) == 0 || !data_path_absent_error(errno)) {
-        report("Previous backup exists or is inaccessible: " OLD "; preserve it and resolve before retrying");
+        detail("Previous backup exists or is inaccessible: " OLD "; preserve it and resolve before retrying");
+        reason = "previous backup needs attention";
         goto done;
     }
     if (FS_CALL(lstat(INSTALL, &st)) == 0) {
-        if (!S_ISDIR(st.st_mode)) { report("Install path is not a real directory"); goto done; }
-        if (lock_app(INSTALL, &guard) != 0) { report("Dcord files are busy; close Dcord and retry"); goto done; }
+        if (!S_ISDIR(st.st_mode)) { detail("Install path is not a real directory"); reason = "install folder is not usable"; goto done; }
+        if (lock_app(INSTALL, &guard) != 0) { detail("Dcord files are busy; close Dcord and retry"); reason = "Dcord files are busy"; goto done; }
         had_old = 1;
-    } else if (!data_path_absent_error(errno)) { report("Cannot inspect existing install"); goto done; }
-    report("Preparing staging directory");
-    if (remove_tree(STAGE) != 0) { report("Cannot safely remove stale staging directory"); goto done; }
-    report("Unpacking USB package");
+    } else if (!data_path_absent_error(errno)) { detail("Cannot inspect existing install"); reason = "could not check installed files"; goto done; }
+    detail("Preparing staging directory");
+    if (remove_tree(STAGE) != 0) { detail("Cannot safely remove stale staging directory"); reason = "could not clear temporary files"; goto done; }
+    detail("Unpacking USB package");
     if (pkg_unpack(zip, STAGE, version, sizeof version, progress, why, sizeof why) != 0) {
-        report("%s", why);
+        detail("%s", why);
+        if (!strcasecmp(why, "out of memory")) reason = "out of memory";
+        else if (!strcmp(why, "cannot write") || strstr(why, "staging") ||
+                 strstr(why, "Staging")) reason = "could not write temporary files";
+        else if (!strcmp(why, "Zip file missing or not a regular file")) reason = "could not read USB zip";
+        else if (!strncmp(why, "Cannot read ", 12)) reason = "could not read package files";
+        else failure = INVALID_ZIP;
         goto done;
     }
     int staged = open(STAGE "/" PKG_TITLE, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     int modes = staged >= 0 ? install_modes(staged) : -1;
     if (staged >= 0) close(staged);
-    if (modes != 0) { report("Cannot prepare staged app permissions"); goto done; }
+    if (modes != 0) { detail("Cannot prepare staged app permissions"); reason = "could not prepare app permissions"; goto done; }
     // Lock staged inode before publishing it: no unlocked new INSTALL window.
     if (lock_app(STAGE "/" PKG_TITLE, &new_guard) != 0) {
-        report("Staged app files are busy; retry installation"); goto done;
+        detail("Staged app files are busy; retry installation"); reason = "temporary app files are busy"; goto done;
     }
-    if (stop_core(reply) != 0) goto done;
-    if (app_running() != 0) { report("Dcord opened during installation; close it and retry"); goto done; }
-    report("Swapping installed app");
-    if (had_old && FS_CALL(rename(INSTALL, OLD)) != 0) { report("Cannot move existing install to backup"); goto done; }
+    if (stop_core(reply) != 0) { failure = CORE_STOP; goto done; }
+    if (app_running() != 0) { detail("Dcord opened during installation; close it and retry"); failure = APP_OPEN; goto done; }
+    detail("Swapping installed app");
+    if (had_old && FS_CALL(rename(INSTALL, OLD)) != 0) { detail("Cannot move existing install to backup"); reason = "could not back up installed files"; goto done; }
     if (FS_CALL(rename(STAGE "/" PKG_TITLE, INSTALL)) != 0) {
-        report("Cannot move staged app into place");
-        if (had_old && FS_CALL(rename(OLD, INSTALL)) != 0) report("Rollback failed; previous install preserved at " OLD);
+        detail("Cannot move staged app into place");
+        reason = "could not put app files in place";
+        if (had_old && FS_CALL(rename(OLD, INSTALL)) != 0) {
+            detail("Rollback failed; previous install preserved at " OLD);
+            rollback_failed = 1;
+        } else if (had_old) rolled_back = 1;
         if (sync_dir("/data/homebrew") != 0) detail("Cannot sync paths after failed swap");
         goto done;
     }
     swapped = 1;
-    if (sync_dir("/data/homebrew") != 0) { detail("Cannot sync installed directory"); goto rollback; }
+    if (sync_dir("/data/homebrew") != 0) { detail("Cannot sync installed directory"); reason = "could not save installed files"; goto rollback; }
     // Refusal immediately before upload plus a complete upload proves the old
     // listener cannot satisfy same-version verification. Never deploy over it.
     int probe = connect_local(9041, now_ms() + 1000);
     if (probe >= 0) close(probe);
-    if (probe != -2) { detail("Core appeared before upload"); goto rollback; }
-    if (deploy_core() != 0) { detail("Core upload failed or timed out"); goto rollback; }
+    if (probe != -2) { detail("Core appeared before upload"); reason = "Dcord started before installation finished"; goto rollback; }
+    report("Starting Dcord %s", version);
+    if (deploy_core() != 0) { detail("Core upload failed or timed out"); failure = CORE_START; goto rollback; }
     if (wait_version(version, reply) != 0) {
         detail("Core version did not match %s within 30 seconds", version);
+        failure = CORE_START;
         goto rollback;
     }
     register_app();
-    report("Cleaning completed installation");
+    detail("Cleaning completed installation");
     // Release apps blocked on the old inode before considering removal. A mounted
     // app (including a just-unblocked one) must keep its entire old tree.
     if (guard >= 0) { close(guard); guard = -1; }
     if (sync_dir("/data/homebrew") != 0 || app_running() != 0) {
-        report("Installed; backup retained until Dcord is closed and cleanup is safe");
+        detail("Installed; backup retained until Dcord is closed and cleanup is safe");
+        kept_files = 1;
     } else if (remove_tree(OLD) || remove_tree(STAGE)) {
-        report("Installed; some backup/staging files retained");
+        detail("Installed; some backup/staging files retained");
+        kept_files = 1;
     }
-    report("Dcord %s installed. Open Dcord from the home screen.", version);
+    if (kept_files) {
+        detail("Dcord %s installed. Open Dcord from the home screen.", version);
+        success("Dcord %s installed. Old files will be cleaned up next time.", version);
+    } else success("Dcord %s installed. Open Dcord from the home screen.", version);
     result = 0;
     goto done;
 rollback:
-    report("Rolling back installation");
+    detail("Rolling back installation");
+    rollback_failed = 1;
     // Do not move files under a core or app that may have started during launch.
     if (stop_core(reply) != 0 || app_running() != 0) {
-        report("Rollback blocked by running app/core; files preserved. Close Dcord before recovery");
+        detail("Rollback blocked by running app/core; files preserved. Close Dcord before recovery");
         goto done;
     }
     if (FS_CALL(rename(INSTALL, STAGE "/" PKG_TITLE)) != 0) {
-        report("Cannot move failed install; files preserved for recovery");
+        detail("Cannot move failed install; files preserved for recovery");
         goto done;
     }
     swapped = 0;
     if (had_old && FS_CALL(rename(OLD, INSTALL)) != 0) {
-        report("Rollback failed; previous install at " OLD ", failed install at " STAGE);
+        detail("Rollback failed; previous install at " OLD ", failed install at " STAGE);
         goto done;
     }
-    if (sync_dir("/data/homebrew") != 0) report("Rollback restored paths; directory sync failed");
-    report("Installation rolled back; staging preserved for inspection");
+    if (sync_dir("/data/homebrew") != 0) detail("Rollback restored paths; directory sync failed");
+    detail("Installation rolled back; staging preserved for inspection");
+    rollback_failed = 0;
+    rolled_back = 1;
 done:
     if (result && swapped) detail("Installation incomplete; install retained%s", had_old ? "; backup at " OLD : "");
+    if (result) {
+        if (rollback_failed)
+            report("Install failed and could not be undone automatically. See " LOG_PATH);
+        else if (rolled_back && failure == CORE_START)
+            report("Dcord didn't start. %s", had_old ? "Your previous version was restored." : "Nothing was installed.");
+        else if (rolled_back)
+            report("Install failed: %s. %s", reason, had_old ? "Your previous version was restored." : "Nothing was installed.");
+        else if (failure == NO_ZIP)
+            report("No Dcord zip found in the root of your USB drive.");
+        else if (failure == MANY_ZIPS)
+            report("More than one Dcord zip on USB. Keep only one.");
+        else if (failure == INVALID_ZIP)
+            report("That zip isn't a Dcord package. Nothing was changed.");
+        else if (failure == APP_OPEN)
+            report("Dcord is still open. Close it and run the installer again.");
+        else if (failure == CORE_STOP)
+            report("Couldn't stop the running Dcord. Use Quit in the app, then retry.");
+        else
+            report("Install failed: %s. Nothing was changed.", reason);
+    }
     free(reply);
     if (guard >= 0) close(guard);
     if (new_guard >= 0) close(new_guard);
