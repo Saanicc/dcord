@@ -402,6 +402,49 @@ static void test_unpack(const char *tmp)
     CHECK(pkg_unpack(zip, staging, version, sizeof version, NULL, why, sizeof why) == -1);
     CHECK(why[0] != '\0');
     CHECK(!path_exists(staging));
+
+    // 9. Escaped-NUL suffix in titleId -> -1 and staging removed; literal \\u0000 in
+    // another field still unpacks.
+    join_path(zip, sizeof zip, tmp, "nul-title.zip");
+    static const char nul_param[] = "{\"titleId\":\"" PKG_TITLE "\\u0000extra\"}";
+    const zip_entry nul_title[] = {
+        {PKG_TITLE "/eboot.bin", "boot", 4},
+        {PKG_TITLE "/sce_sys/param.json", nul_param, sizeof nul_param - 1},
+        {PKG_TITLE "/version.txt", "0.5.0\n", 6},
+        {PKG_TITLE "/assets/dcord.elf", fake_elf, sizeof fake_elf},
+    };
+    make_zip(zip, nul_title, sizeof nul_title / sizeof *nul_title);
+    join_path(staging, sizeof staging, tmp, "stage-nul-title");
+    CHECK(pkg_unpack(zip, staging, version, sizeof version, NULL, why, sizeof why) == -1);
+    CHECK(why[0] != '\0');
+    CHECK(version[0] == '\0');
+    CHECK(!path_exists(staging));
+
+    join_path(zip, sizeof zip, tmp, "escaped-bs-title.zip");
+    static const char escaped_bs_param[] =
+        "{\"note\":\"\\\\u0000\",\"titleId\":\"" PKG_TITLE "\"}";
+    const zip_entry escaped_bs_entries[] = {
+        {PKG_TITLE "/eboot.bin", "boot", 4},
+        {PKG_TITLE "/sce_sys/param.json", escaped_bs_param, sizeof escaped_bs_param - 1},
+        {PKG_TITLE "/version.txt", "0.5.0\n", 6},
+        {PKG_TITLE "/assets/dcord.elf", fake_elf, sizeof fake_elf},
+    };
+    make_zip(zip, escaped_bs_entries, sizeof escaped_bs_entries / sizeof *escaped_bs_entries);
+    join_path(staging, sizeof staging, tmp, "stage-escaped-bs");
+    CHECK(pkg_unpack(zip, staging, version, sizeof version, NULL, why, sizeof why) == 0);
+    CHECK(strcmp(version, "0.5.0") == 0);
+    rm_rf(staging);
+
+    // 10. Symlinked zip -> -1 and staging removed.
+    char valid_zip[640], link_zip[640];
+    join_path(valid_zip, sizeof valid_zip, tmp, "valid.zip");
+    join_path(link_zip, sizeof link_zip, tmp, "valid-link.zip");
+    CHECK(symlink(valid_zip, link_zip) == 0);
+    join_path(staging, sizeof staging, tmp, "stage-symlink-zip");
+    CHECK(pkg_unpack(link_zip, staging, version, sizeof version, NULL, why, sizeof why) == -1);
+    CHECK(why[0] != '\0');
+    CHECK(version[0] == '\0');
+    CHECK(!path_exists(staging));
 }
 
 int main(void)

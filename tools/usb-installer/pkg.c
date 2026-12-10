@@ -80,33 +80,52 @@ static int has_zip_ext(const char *name)
            tolower((unsigned char)s[2]) == 'i' && tolower((unsigned char)s[3]) == 'p';
 }
 
+static int join_subpath(char *out, size_t cap, const char *base, const char *rel,
+                        char *why, size_t why_cap)
+{
+    int n = snprintf(out, cap, "%s/%s", base, rel);
+    if (n <= 0 || (size_t)n >= cap)
+        return fail(why, why_cap, "Staging path too long");
+    return 0;
+}
+
+// Opens path without following symlinks, validates regular file type and zip size
+// bounds on the descriptor, and returns a FILE* bound to that descriptor.
+static FILE *open_zip_file(const char *path, uint64_t *size_out, const char **err_out)
+{
+    const char *err = "Zip file missing or not a regular file";
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+        goto fail;
+    if (st.st_size < 22 || (uint64_t)st.st_size > PKG_MAX_ZIP_BYTES) {
+        err = "Zip file size out of bounds";
+        goto fail;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) {
+        err = "Out of memory";
+        goto fail;
+    }
+    if (size_out)
+        *size_out = (uint64_t)st.st_size;
+    return f;
+fail:
+    if (fd >= 0)
+        close(fd);
+    if (err_out)
+        *err_out = err;
+    return NULL;
+}
+
 // Checks whether path is a regular, bounded .zip whose central directory contains only
 // entries under PPSA99072/ (at least one entry; directories allowed).
 static int is_dcord_zip(const char *path)
 {
-    struct stat st;
-    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
+    uint64_t file_size = 0;
+    FILE *f = open_zip_file(path, &file_size, NULL);
+    if (!f)
         return 0;
-    if (st.st_size < 22 || (uint64_t)st.st_size > PKG_MAX_ZIP_BYTES)
-        return 0;
-
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0)
-        return 0;
-
-    struct stat fst;
-    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size < 22 ||
-        (uint64_t)fst.st_size > PKG_MAX_ZIP_BYTES) {
-        close(fd);
-        return 0;
-    }
-    uint64_t file_size = (uint64_t)fst.st_size;
-
-    FILE *f = fdopen(fd, "rb");
-    if (!f) {
-        close(fd);
-        return 0;
-    }
 
     unsigned char end[22];
     if (fseeko(f, -22, SEEK_END) != 0 || fread(end, 1, sizeof end, f) != sizeof end ||
@@ -281,81 +300,127 @@ static void remove_tree(const char *path)
     (void)rmdir(path);
 }
 
-static int verify_eboot(const char *app_root, char *why, size_t why_cap)
+static ssize_t read_bounded(int fd, void *buf, size_t cap)
+{
+    unsigned char *p = buf;
+    size_t got = 0;
+    while (got < cap) {
+        ssize_t r = read(fd, p + got, cap - got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0)
+            return -1;
+        if (r == 0)
+            break;
+        got += (size_t)r;
+    }
+    return (ssize_t)got;
+}
+
+static int open_staged_file(const char *app_root, const char *rel, off_t min_bytes,
+                            uint64_t max_bytes, uint64_t *size_out, char *why, size_t why_cap)
 {
     char path[1200];
-    int n = snprintf(path, sizeof path, "%s/eboot.bin", app_root);
-    if (n <= 0 || (size_t)n >= sizeof path)
-        return fail(why, why_cap, "Staging path too long");
+    if (join_subpath(path, sizeof path, app_root, rel, why, why_cap) != 0)
+        return -1;
+
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (why && why_cap)
+            snprintf(why, why_cap, "%s " PKG_TITLE "/%s",
+                     errno == ENOENT ? "Missing" : "Invalid", rel);
+        return -1;
+    }
 
     struct stat st;
-    if (lstat(path, &st) != 0)
-        return fail(why, why_cap, "Missing " PKG_TITLE "/eboot.bin");
-    if (!S_ISREG(st.st_mode) || st.st_size <= 0)
-        return fail(why, why_cap, "Invalid " PKG_TITLE "/eboot.bin");
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < min_bytes ||
+        (max_bytes && (uint64_t)st.st_size > max_bytes)) {
+        close(fd);
+        if (why && why_cap)
+            snprintf(why, why_cap, "Invalid " PKG_TITLE "/%s", rel);
+        return -1;
+    }
+
+    if (size_out)
+        *size_out = (uint64_t)st.st_size;
+    return fd;
+}
+
+// cJSON stores decoded strings as NUL-terminated char* without a length field, so a
+// \u0000 escape truncates strcmp(). In valid JSON without raw NUL bytes, \u0000 is
+// the only escape that decodes to a NUL byte; reject it in any JSON string.
+static int json_has_escaped_nul(const char *s, size_t len)
+{
+    int in_str = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (!in_str) {
+            if (s[i] == '"')
+                in_str = 1;
+            continue;
+        }
+        if (s[i] == '"') {
+            in_str = 0;
+        } else if (s[i] == '\\') {
+            if (i + 5 < len && s[i + 1] == 'u' &&
+                s[i + 2] == '0' && s[i + 3] == '0' &&
+                s[i + 4] == '0' && s[i + 5] == '0')
+                return 1;
+            i++;
+        }
+    }
+    return 0;
+}
+
+static int verify_eboot(const char *app_root, char *why, size_t why_cap)
+{
+    int fd = open_staged_file(app_root, "eboot.bin", 1, 0, NULL, why, why_cap);
+    if (fd < 0)
+        return -1;
+    close(fd);
     return 0;
 }
 
 static int verify_param_json(const char *app_root, char *why, size_t why_cap)
 {
-    char path[1200];
-    int n = snprintf(path, sizeof path, "%s/sce_sys/param.json", app_root);
-    if (n <= 0 || (size_t)n >= sizeof path)
-        return fail(why, why_cap, "Staging path too long");
-
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    uint64_t fsize = 0;
+    int fd = open_staged_file(app_root, "sce_sys/param.json", 1, PKG_MAX_PARAM_BYTES,
+                              &fsize, why, why_cap);
     if (fd < 0)
-        return fail(why, why_cap, "Missing " PKG_TITLE "/sce_sys/param.json");
+        return -1;
 
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        (uint64_t)st.st_size > PKG_MAX_PARAM_BYTES) {
-        close(fd);
-        return fail(why, why_cap, "Invalid " PKG_TITLE "/sce_sys/param.json");
-    }
-
-    size_t limit = (size_t)st.st_size;
+    size_t limit = (size_t)fsize;
     char *buf = malloc(limit + 2);
     if (!buf) {
         close(fd);
         return fail(why, why_cap, "Out of memory");
     }
 
-    size_t got = 0;
-    int read_ok = 1;
-    while (got <= limit) {
-        ssize_t r = read(fd, buf + got, limit + 1 - got);
-        if (r < 0 && errno == EINTR)
-            continue;
-        if (r < 0) {
-            read_ok = 0;
-            break;
-        }
-        if (r == 0)
-            break;
-        got += (size_t)r;
-    }
+    ssize_t got = read_bounded(fd, buf, limit + 1);
     close(fd);
 
-    if (!read_ok || got == 0 || got > limit || memchr(buf, '\0', got) != NULL) {
+    if (got <= 0 || (size_t)got > limit || memchr(buf, '\0', (size_t)got) != NULL ||
+        json_has_escaped_nul(buf, (size_t)got)) {
         free(buf);
         return fail(why, why_cap, "Invalid " PKG_TITLE "/sce_sys/param.json");
     }
     buf[got] = '\0';
 
-    cJSON *param = cJSON_ParseWithLengthOpts(buf, got + 1, NULL, 1);
+    cJSON *param = cJSON_ParseWithLengthOpts(buf, (size_t)got + 1, NULL, 1);
     free(buf);
     if (!cJSON_IsObject(param)) {
         cJSON_Delete(param);
         return fail(why, why_cap, "Invalid " PKG_TITLE "/sce_sys/param.json");
     }
 
+    static const char expected_title[] = PKG_TITLE;
+    const size_t expected_len = sizeof expected_title - 1;
     int found_title = 0;
     int title_bad = 0;
     for (const cJSON *item = param->child; item; item = item->next) {
         if (item->string && strcmp(item->string, "titleId") == 0) {
             if (!cJSON_IsString(item) || !item->valuestring ||
-                strcmp(item->valuestring, PKG_TITLE) != 0)
+                strlen(item->valuestring) != expected_len ||
+                memcmp(item->valuestring, expected_title, expected_len) != 0)
                 title_bad = 1;
             else
                 found_title = 1;
@@ -371,40 +436,19 @@ static int verify_param_json(const char *app_root, char *why, size_t why_cap)
 static int read_version_txt(const char *app_root, char *version, size_t version_cap,
                             char *why, size_t why_cap)
 {
-    char path[1200];
-    int n = snprintf(path, sizeof path, "%s/version.txt", app_root);
-    if (n <= 0 || (size_t)n >= sizeof path)
-        return fail(why, why_cap, "Staging path too long");
-
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    int fd = open_staged_file(app_root, "version.txt", 1, PKG_MAX_VERSION_FILE_BYTES,
+                              NULL, why, why_cap);
     if (fd < 0)
-        return fail(why, why_cap, "Missing " PKG_TITLE "/version.txt");
-
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        (uint64_t)st.st_size > PKG_MAX_VERSION_FILE_BYTES) {
-        close(fd);
-        return fail(why, why_cap, "Invalid " PKG_TITLE "/version.txt");
-    }
+        return -1;
 
     unsigned char raw[PKG_MAX_VERSION_LEN + 3];
-    size_t got = 0;
-    while (got < sizeof raw) {
-        ssize_t r = read(fd, raw + got, sizeof raw - got);
-        if (r < 0 && errno == EINTR)
-            continue;
-        if (r < 0) {
-            close(fd);
-            return fail(why, why_cap, "Cannot read " PKG_TITLE "/version.txt");
-        }
-        if (r == 0)
-            break;
-        got += (size_t)r;
-    }
+    ssize_t got = read_bounded(fd, raw, sizeof raw);
     close(fd);
+    if (got < 0)
+        return fail(why, why_cap, "Cannot read " PKG_TITLE "/version.txt");
 
     size_t len = 0;
-    while (len < got && raw[len] != '\n' && raw[len] != '\r')
+    while (len < (size_t)got && raw[len] != '\n' && raw[len] != '\r')
         len++;
     if (len == 0 || len > PKG_MAX_VERSION_LEN)
         return fail(why, why_cap, "Invalid " PKG_TITLE "/version.txt");
@@ -422,34 +466,15 @@ static int read_version_txt(const char *app_root, char *version, size_t version_
 
 static int verify_dcord_elf(const char *app_root, char *why, size_t why_cap)
 {
-    char path[1200];
-    int n = snprintf(path, sizeof path, "%s/assets/dcord.elf", app_root);
-    if (n <= 0 || (size_t)n >= sizeof path)
-        return fail(why, why_cap, "Staging path too long");
-
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    int fd = open_staged_file(app_root, "assets/dcord.elf", 4, 0, NULL, why, why_cap);
     if (fd < 0)
-        return fail(why, why_cap, "Missing " PKG_TITLE "/assets/dcord.elf");
-
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4) {
-        close(fd);
-        return fail(why, why_cap, "Invalid " PKG_TITLE "/assets/dcord.elf");
-    }
+        return -1;
 
     unsigned char magic[4];
-    size_t got = 0;
-    while (got < sizeof magic) {
-        ssize_t r = read(fd, magic + got, sizeof magic - got);
-        if (r < 0 && errno == EINTR)
-            continue;
-        if (r <= 0)
-            break;
-        got += (size_t)r;
-    }
+    ssize_t got = read_bounded(fd, magic, sizeof magic);
     close(fd);
 
-    if (got != sizeof magic || magic[0] != 0x7fu || magic[1] != 'E' ||
+    if (got != (ssize_t)sizeof magic || magic[0] != 0x7fu || magic[1] != 'E' ||
         magic[2] != 'L' || magic[3] != 'F')
         return fail(why, why_cap, "Invalid " PKG_TITLE "/assets/dcord.elf");
     return 0;
@@ -481,25 +506,25 @@ int pkg_unpack(const char *zip, const char *staging, char *version, size_t versi
         return fail(why, why_cap, "Cannot create staging folder");
     }
 
-    struct stat zst;
-    if (lstat(zip, &zst) != 0 || !S_ISREG(zst.st_mode)) {
+    const char *zip_err = NULL;
+    FILE *zf = open_zip_file(zip, NULL, &zip_err);
+    if (!zf) {
         remove_tree(stage_root);
-        return fail(why, why_cap, "Zip file missing or not a regular file");
-    }
-    if (zst.st_size < 22 || (uint64_t)zst.st_size > PKG_MAX_ZIP_BYTES) {
-        remove_tree(stage_root);
-        return fail(why, why_cap, "Zip file size out of bounds");
+        return fail(why, why_cap, zip_err);
     }
 
     char app_root[1100];
-    int n = snprintf(app_root, sizeof app_root, "%s/" PKG_TITLE, stage_root);
-    if (n <= 0 || (size_t)n >= sizeof app_root || mkdir(app_root, 0777) != 0) {
+    if (join_subpath(app_root, sizeof app_root, stage_root, PKG_TITLE, why, why_cap) != 0 ||
+        mkdir(app_root, 0777) != 0) {
+        fclose(zf);
         remove_tree(stage_root);
         return fail(why, why_cap, "Cannot create staging folder");
     }
 
     char uz_why[128] = "";
-    if (update_unzip(zip, app_root, PKG_MAX_UNPACKED, progress, uz_why, sizeof uz_why) != 0) {
+    int uz_rc = update_unzip_file(zf, app_root, PKG_MAX_UNPACKED, progress, uz_why, sizeof uz_why);
+    fclose(zf);
+    if (uz_rc != 0) {
         remove_tree(stage_root);
         return fail(why, why_cap, uz_why[0] ? uz_why : "Cannot unpack zip");
     }

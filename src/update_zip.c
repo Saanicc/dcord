@@ -102,24 +102,20 @@ static int unpack(FILE *f, int out, unsigned method, uint32_t csize, uint32_t us
     return r;
 }
 
-int update_unzip(const char *zip_path, const char *dir, uint64_t max_total, void (*progress)(uint64_t done, uint64_t total),
-                 char *why, size_t cap)
+int update_unzip_file(FILE *f, const char *dir, uint64_t max_total, void (*progress)(uint64_t done, uint64_t total),
+                      char *why, size_t cap)
 {
-    FILE *f = fopen(zip_path, "rb");
     if (!f)
         return fail(why, cap, "no archive");
     // The end record sits in the last 22 bytes (the release zip has no comment).
     unsigned char end[22];
-    if (fseeko(f, -22, SEEK_END) != 0 || fread(end, 1, 22, f) != 22 || u32(end) != 0x06054b50) {
-        fclose(f);
+    if (fseeko(f, -22, SEEK_END) != 0 || fread(end, 1, 22, f) != 22 || u32(end) != 0x06054b50)
         return fail(why, cap, "not a release zip");
-    }
     unsigned count = u16(end + 10);
     uint32_t cd_size = u32(end + 12), cd_at = u32(end + 16);
     unsigned char *cd = count && count <= 4096 && cd_size <= (8u << 20) ? malloc(cd_size) : NULL;
     if (!cd || fseeko(f, cd_at, SEEK_SET) != 0 || fread(cd, 1, cd_size, f) != cd_size) {
         free(cd);
-        fclose(f);
         return fail(why, cap, "bad zip directory");
     }
     uint64_t all = 0, unpacked = 0; // for progress: the sizes the directory states
@@ -201,6 +197,16 @@ int update_unzip(const char *zip_path, const char *dir, uint64_t max_total, void
     free(seen);
     free(buf);
     free(cd);
+    return r;
+}
+
+int update_unzip(const char *zip_path, const char *dir, uint64_t max_total, void (*progress)(uint64_t done, uint64_t total),
+                 char *why, size_t cap)
+{
+    FILE *f = fopen(zip_path, "rb");
+    if (!f)
+        return fail(why, cap, "no archive");
+    int r = update_unzip_file(f, dir, max_total, progress, why, cap);
     fclose(f);
     return r;
 }
