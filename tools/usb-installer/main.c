@@ -6,6 +6,8 @@
 #include "../../src/data_path_errors.h"
 
 #include <arpa/inet.h>
+#include <pthread.h>
+#include <unistd.h>
 #include <netinet/in.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -699,9 +701,28 @@ static int wait_version(const char *version, char *reply)
     return -1;
 }
 
+// A normal install takes about a minute and every wait above is bounded; this only ends a
+// run stuck somewhere unbounded (a USB read that never returns), so the payload always exits.
+#define WATCHDOG_SECONDS (20 * 60)
+static void *watchdog(void *arg)
+{
+    (void)arg;
+    sleep(WATCHDOG_SECONDS);
+    static const char line[] = "Dcord installer: watchdog: no finish after 20 minutes, giving up\n";
+    if (log_file) { fputs(line, log_file); fflush(log_file); }
+#ifdef __PROSPERO__
+    klog_printf("%s", line);
+#endif
+    _exit(2);
+    return NULL;
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
+    pthread_t watchdog_thread;
+    if (pthread_create(&watchdog_thread, NULL, watchdog, NULL) == 0)
+        pthread_detach(watchdog_thread);
     int guard = -1, new_guard = -1, had_old = 0, swapped = 0, result = 1;
     char zip[1024], why[256] = "", version[64];
     char *reply = NULL;
