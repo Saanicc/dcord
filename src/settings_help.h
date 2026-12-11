@@ -69,6 +69,10 @@ static const struct SettingHelp kSettingHelp[] = {
      "other firmware uses H.264. Viewers need the Discord desktop app, or a "
      "phone or browser that plays H.265; others see a stream that never loads. Applies from your "
      "next stream."},
+    {"golive_rp_hevc", "H.265",
+     "Much sharper than H.264 at Discord's bitrates; also used if Go Live falls back to the hardware "
+     "encoder on firmware 13.00. Viewers need the Discord desktop app, or a phone or browser that "
+     "plays H.265; others see a stream that never loads. Turn it off if they can't watch."},
     {"golive_pairing", "Pairing",
      "Pairs the console's Remote Play service for Go Live. Offline-activate dcord-live-dummy, reboot "
      "the PS5, then pair it here to enable Remote Play fallback."},

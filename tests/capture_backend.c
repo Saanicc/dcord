@@ -34,7 +34,7 @@ static _Atomic int32_t fake_dummy_uid = -1, fake_fg_raw = 5, fake_eff_uid = 5, r
 static _Atomic unsigned fallback_logs, rp_used_calls;
 static int usb_probes;
 static int usb_probe(void) { usb_probes++; return usb_on; }
-static int pref_quality, pref_method, pref_bitrate, pref_h265;
+static int pref_quality, pref_method, pref_bitrate, pref_h265, pref_rp_hevc = -1;
 static int premium_type = -1;
 int chat_premium_type(void) { return premium_type; }
 static _Atomic unsigned stops_of_stream, alerts;
@@ -65,6 +65,7 @@ int prefs_get(const char *key)
     return !strcmp(key, "golive_quality")   ? pref_quality
            : !strcmp(key, "golive_method")  ? pref_method
            : !strcmp(key, "golive_h265")    ? pref_h265
+           : !strcmp(key, "golive_rp_hevc") ? (pref_rp_hevc < 0 ? pref_h265 : pref_rp_hevc) // -1: follow pref_h265
            : !strcmp(key, "golive_bitrate") ? pref_bitrate
                                             : 0;
 }
@@ -819,6 +820,22 @@ static void firmware_cases(void)
         assert(!bc_video_h265());
         fake_dummy_uid = rp_paired = -1;
     }
+    // Remote Play has its own switch; the one shown for the chosen method decides, fallback too.
+    core_kernel = 0x13000009u; core_sdk = 0;
+    pref_method = 1; fake_dummy_uid = rp_paired = 0x200;
+    pref_h265 = 1; pref_rp_hevc = 0;
+    assert(bc_needs_pairing() && !bc_video_h265());
+    pref_h265 = 0; pref_rp_hevc = 1;
+    assert(bc_video_h265());
+    fake_dummy_uid = rp_paired = -1; // no paired dummy: falls back to the encoder
+    assert(!bc_needs_pairing() && bc_video_h265());
+    pref_h265 = 1; pref_rp_hevc = 0;
+    assert(!bc_video_h265());
+    pref_method = 0;
+    assert(bc_video_h265());
+    pref_h265 = 0; pref_rp_hevc = 1;
+    assert(!bc_video_h265());
+    pref_rp_hevc = -1;
     core_kernel = 0; core_sdk = 0x13000009u;
     pref_method = 0; pref_h265 = 1;
     assert(capture_firmware() == core_sdk && bc_video_h265());

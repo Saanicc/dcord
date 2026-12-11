@@ -104,15 +104,19 @@ int main(void)
     assert(prefs_get("golive_h265") == 0);
     assert(prefs_set("golive_h265", -1) == -1 && prefs_set("golive_h265", 2) == -1);
     assert(prefs_set("golive_h265", 1) == 0);
+    assert(prefs_get("golive_rp_hevc") == 1); // Remote Play H.265 defaults on
+    assert(prefs_set("golive_rp_hevc", -1) == -1 && prefs_set("golive_rp_hevc", 2) == -1);
+    assert(prefs_set("golive_rp_hevc", 0) == 0);
     assert(prefs_set("golive_method", 1) == 0 && prefs_get("golive_method") == 1);
     assert(prefs_set("speaker", 2) == 0 && prefs_set("microphone", 2) == 0);
     prefs_load(directory, 1); // Go Live prefs persist; legacy route choice 2 stays normalized.
-    assert(prefs_get("golive_h265") == 1);
+    assert(prefs_get("golive_h265") == 1 && prefs_get("golive_rp_hevc") == 0);
     assert(prefs_get("golive_method") == 1);
     assert(prefs_get("speaker") == 1 && prefs_get("microphone") == 1);
     cJSON *effective = prefs_json();
     assert(cJSON_GetNumberValue(cJSON_GetObjectItem(effective, "golive_method")) == 1);
     assert(cJSON_GetNumberValue(cJSON_GetObjectItem(effective, "golive_h265")) == 1);
+    assert(cJSON_GetNumberValue(cJSON_GetObjectItem(effective, "golive_rp_hevc")) == 0);
     assert(cJSON_GetNumberValue(cJSON_GetObjectItem(effective, "speaker")) == 1);
     assert(cJSON_GetNumberValue(cJSON_GetObjectItem(effective, "microphone")) == 1);
     cJSON_Delete(effective);
@@ -144,7 +148,7 @@ int main(void)
     assert(prefs_set("controller_audio", 2) == -1);
     assert(prefs_set("controller_audio", -1) == -1);
     prefs_load(directory, 2);
-    assert(prefs_get("golive_h265") == 0);
+    assert(prefs_get("golive_h265") == 0 && prefs_get("golive_rp_hevc") == 1);
     assert(prefs_get("overlay_open") == 0 && prefs_get("overlay_combo") == 0);
     assert(prefs_get("speaker") == 0 && prefs_get("microphone") == 0);
     assert(prefs_get("headset_volume") == 10);

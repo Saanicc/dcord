@@ -188,49 +188,58 @@ const char *bc_notice(void)
     return dummy_session ? DUMMY_HINT : "";
 }
 
+// The H.265 switch Settings shows for the chosen method decides, also when Remote Play falls back
+// to the encoder; the encoder makes H.265 only on firmware 13.00.
+static int codec_h265(int b, int method)
+{
+    if (!prefs_get(method == 1 ? "golive_rp_hevc" : "golive_h265"))
+        return 0;
+    return b == REMOTE_PLAY || cap_hardware_h265(capture_firmware());
+}
+
 // Phase-1 backend choice: allow Remote Play only when a paired managed dummy user is selected;
-// otherwise fall back to the hardware encoder. Snapshots the approved target uid in one read.
-static int choose_backend(int log_fallback, int32_t *target_uid, int *target_dummy)
+// otherwise fall back to the hardware encoder. Snapshots the approved target uid in one read,
+// and the codec from the same read of the method, so backend and codec always agree.
+static int choose_backend(int log_fallback, int32_t *target_uid, int *target_dummy, int *h265)
 {
     if (target_uid)
         *target_uid = -1;
     if (target_dummy)
         *target_dummy = 0;
-    if (prefs_get("golive_method") != 1)
-        return WIRELESS;
-    const int32_t user = rp_used();
+    const int method = prefs_get("golive_method");
+    int b = WIRELESS;
+    const int32_t user = method == 1 ? rp_used() : -1;
     if (user >= 0 && console_is_dummy(user)) {
         if (target_uid)
             *target_uid = user;
         if (target_dummy)
             *target_dummy = 1;
-        return REMOTE_PLAY;
-    }
-    if (log_fallback)
+        b = REMOTE_PLAY;
+    } else if (method == 1 && log_fallback)
         LOG("broadcast: Remote Play requested, but no paired dummy user (%s) is selected; "
             "falling back to hardware encoder",
             CONSOLE_DUMMY_NAME);
-    return WIRELESS;
+    if (h265)
+        *h265 = codec_h265(b, method);
+    return b;
 }
 
 int bc_needs_pairing(void)
 {
-    return running_now ? backend == REMOTE_PLAY : choose_backend(0, NULL, NULL) == REMOTE_PLAY;
+    return running_now ? backend == REMOTE_PLAY : choose_backend(0, NULL, NULL, NULL) == REMOTE_PLAY;
 }
 
 // What start/stop/worker share; each backend's run() below uses them.
 static _Atomic int want, running, holding;
 static _Atomic int video_h265; // snapshotted with the actual backend, never changed during run()
 
-static int codec_h265(int b)
-{
-    return prefs_get("golive_h265") && (b == REMOTE_PLAY || cap_hardware_h265(capture_firmware()));
-}
-
 int bc_video_h265(void)
 {
-    return running_now ? video_h265 :
-        codec_h265(choose_backend(0, NULL, NULL));
+    int h265 = 0;
+    if (running_now)
+        return video_h265;
+    choose_backend(0, NULL, NULL, &h265);
+    return h265;
 }
 // bc_start's test-and-set of running, and the worker's way out: two presses on two request
 // threads must not both start a session on the one struct of the Remote Play backend.
@@ -546,7 +555,7 @@ static const char *run_once(int32_t target_uid, int is_dummy, int *retry)
     info.host = "127.0.0.1";
     memcpy(info.regist_key, host.rp_regist_key, sizeof info.regist_key);
     memcpy(info.morning, host.rp_key, sizeof info.morning);
-    // Remote Play presets stop at 1080p; HEVC is SDR and experimental.
+    // Remote Play presets stop at 1080p; HEVC is SDR.
     chiaki_connect_video_profile_preset(&info.video_profile,
                                         profiles[profile].h == 1080 ? CHIAKI_VIDEO_RESOLUTION_PRESET_1080p
                                                                     : CHIAKI_VIDEO_RESOLUTION_PRESET_720p,
@@ -744,8 +753,9 @@ static void *worker(void *arg)
             int32_t next_uid = -1;
             int next_dummy = 0;
             profile = prefs_get("golive_quality");
-            backend = choose_backend(1, &next_uid, &next_dummy);
-            video_h265 = codec_h265(backend);
+            int next_h265 = 0;
+            backend = choose_backend(1, &next_uid, &next_dummy, &next_h265);
+            video_h265 = next_h265;
             rp_target_uid = next_uid;
             rp_target_dummy = next_dummy;
         }
@@ -782,7 +792,8 @@ int bc_start(void)
     pthread_mutex_lock(&run_lock);
     int32_t rp_user_id = rp_target_uid;
     int dummy = rp_target_dummy;
-    const int b = running ? (int)backend : choose_backend(1, &rp_user_id, &dummy);
+    int h265 = 0;
+    const int b = running ? (int)backend : choose_backend(1, &rp_user_id, &dummy, &h265);
 #ifdef __PROSPERO__
     if (!running && b == REMOTE_PLAY && !dummy && vau_remote_play_reserved()) {
         pthread_mutex_unlock(&run_lock);
@@ -817,7 +828,7 @@ int bc_start(void)
     running = 1;
     user_changed = 0;
     backend = b;
-    video_h265 = codec_h265(b);
+    video_h265 = h265;
     running_now = 1;
     rp_target_uid = rp_user_id;
     rp_target_dummy = dummy;
@@ -894,7 +905,7 @@ const char *bc_controller(void)
             return "ok";
     } else {
         int dummy = 0;
-        if (choose_backend(0, NULL, &dummy) == WIRELESS || dummy)
+        if (choose_backend(0, NULL, &dummy, NULL) == WIRELESS || dummy)
             return "ok";
     }
     return rp_controller();

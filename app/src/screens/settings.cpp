@@ -222,7 +222,11 @@ std::vector<Row> build_rows(int section, const discord::Snapshot &s, const hui::
             bitrate_row(s.prefs.golive_quality, s.prefs.golive_bitrate),
             choice_row("Capture method", "", "golive_method", kMethods, s.prefs.golive_method),
         };
-        rows.push_back(toggle_row("H.265 (experimental)", "", "golive_h265", s.prefs.golive_h265));
+        // One H.265 row, for the selected capture method: Remote Play defaults on, the encoder off.
+        if (s.prefs.golive_method == 1)
+            rows.push_back(toggle_row("H.265", "", "golive_rp_hevc", s.prefs.golive_rp_hevc));
+        else
+            rows.push_back(toggle_row("H.265 (experimental)", "", "golive_h265", s.prefs.golive_h265));
         if (s.prefs.golive_method == 1)
         {
             const discord::RemotePlayDummy &d = v.rp_dummy;
