@@ -118,6 +118,32 @@ int sceSystemServiceGetAppIdOfRunningBigApp(void);
 int sceSystemServiceGetAppTitleId(int app_id, char *title_id);
 #endif
 
+static int homebrew_details(const char *title, char *out, size_t cap)
+{
+    size_t len;
+    char *buf = slurp(HOMEBREW_DB, &len);
+    if (!buf)
+        return -1;
+
+    cJSON *j = cJSON_Parse(buf);
+    free(buf);
+
+    cJSON *entry = cJSON_GetObjectItem(j, title);
+    const char *value = cJSON_GetStringValue(
+        cJSON_GetObjectItem(entry, "customDetails")
+    );
+
+    int ok = value && value[0] &&
+             (size_t)snprintf(out, cap, "%s", value) < cap;
+
+    cJSON_Delete(j);
+
+    if (ok)
+        utf8_cut(out);
+
+    return ok ? 0 : -1;
+}
+
 static int homebrew_icon(const char *title, char *out, size_t cap)
 {
     size_t len;
@@ -293,6 +319,9 @@ void playing_now(char title[16], char *name, size_t cap)
 
     char homebrew[400];
     if (homebrew_icon(title, homebrew, sizeof homebrew) == 0)
+        custom_activity = 1;
+
+    if (homebrew_details(title, detail, sizeof detail) == 0)
         custom_activity = 1;
 
     if (strcmp(title, PS5SX2_TITLE) == 0) {
