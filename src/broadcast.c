@@ -117,6 +117,7 @@ static _Atomic int running_now; // a Go Live is running: bc_profile reads the en
 static _Atomic int32_t rp_target_uid = -1; // approved Remote Play target uid for the active run
 static _Atomic int rp_target_dummy; // 1 when the active run was approved for dummy transport
 static _Atomic int dummy_session; // 1 while a dummy Remote Play session is connected/live
+#define DUMMY_HINT "If your controller stops responding, press the PS button and choose your account."
 
 void bc_profile(int *w, int *h, int *fps)
 {
@@ -175,7 +176,9 @@ int bc_dummy_active(void)
 
 const char *bc_notice(void)
 {
-    return ""; // ponytail: the dummy session needs no user action; keep the field for a future notice
+    // Usually not needed (console tests 2026-12-11), but sometimes the controller stays with the
+    // dummy's session until the user picks their account once.
+    return dummy_session ? DUMMY_HINT : "";
 }
 
 // Phase-1 backend choice: allow Remote Play only when a paired managed dummy user is selected;
@@ -586,7 +589,8 @@ static const char *run_once(int32_t target_uid, int is_dummy, int *retry)
         } else if (is_dummy) {
             LOG("broadcast: Remote Play connected as dummy user (%s); the controller stays yours",
                 CONSOLE_DUMMY_NAME);
-            dummy_session = 1; // no prompt: the user keeps the screen and controller (console test 2026-12-10)
+            dummy_session = 1;
+            app_alert("Go Live", DUMMY_HINT, NULL, 0);
         } else // another console user's session: the controller stays the user's own
             LOG("broadcast: Remote Play connected as another console user; the controller stays yours");
         pthread_mutex_lock(&live_lock);
