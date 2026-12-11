@@ -78,7 +78,7 @@ struct Row
 };
 
 constexpr const char *kOverlayOpen[] = {"Hold Options", "Custom buttons"};
-// Prefs::golive_quality. Remote Play streams 1080p at most; Discord wants H.264.
+// Prefs::golive_quality. Remote Play streams 1080p at most.
 constexpr const char *kQualities[] = {"720p · 30 fps", "720p · 60 fps", "1080p · 30 fps", "1080p · 60 fps"};
 constexpr const char *kMethods[] = {"Hardware encoder", "Remote Play"};
 // Prefs::golive_bitrate: 0 follows the quality (the core's broadcast.c recommended_mbps), level n
@@ -227,6 +227,7 @@ std::vector<Row> build_rows(int section, const discord::Snapshot &s, const hui::
         };
         if (s.prefs.golive_method == 1)
         {
+            rows.push_back(toggle_row("H.265 (experimental)", "", "golive_h265", s.prefs.golive_h265));
             const discord::RemotePlayDummy &d = v.rp_dummy;
             const std::string val = d.paired && d.in_use     ? "Paired (dummy)"
                                     : d.paired               ? "Dummy paired"
