@@ -48,10 +48,13 @@ build/fuzz/voice_proto: fuzz/voice_proto.c src/voice_proto.c src/voice_proto.h b
 
 build/fuzz/update_manifest: fuzz/update_manifest.c
 build/fuzz/update_signature: fuzz/update_signature.c src/update_keys.h
-build/fuzz/update_zip: fuzz/update_zip.c
-build/fuzz/update_manifest build/fuzz/update_signature build/fuzz/update_zip: src/update_verify.c src/update.h build/fuzz/libmbed.a build/fuzz/libz.a
+build/fuzz/update_manifest build/fuzz/update_signature: src/update_verify.c src/update.h src/update_zip.h build/fuzz/libmbed.a
 	@mkdir -p $(@D)
-	$(FUZZ_CC) $(FUZZ_CFLAGS) fuzz/$(@F).c build/fuzz/libmbed.a build/fuzz/libz.a -o $@ $(FUZZ_LINK)
+	$(FUZZ_CC) $(FUZZ_CFLAGS) fuzz/$(@F).c build/fuzz/libmbed.a -o $@ $(FUZZ_LINK)
+
+build/fuzz/update_zip: fuzz/update_zip.c src/update_zip.c src/update_zip.h build/fuzz/libz.a
+	@mkdir -p $(@D)
+	$(FUZZ_CC) $(FUZZ_CFLAGS) $< build/fuzz/libz.a -o $@ $(FUZZ_LINK)
 
 build/fuzz/png_decode: fuzz/png_decode.c src/png_circle.c src/png_circle.h build/fuzz/libz.a
 	@mkdir -p $(@D)
