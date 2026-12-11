@@ -27,6 +27,8 @@
 #include <sys/wait.h>
 #include <stdarg.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <string.h>
 
 struct start_req;
 struct recovery_window;
@@ -75,9 +77,21 @@ static int test_clock_gettime(clockid_t clk, struct timespec *t)
     return r;
 }
 
+static unsigned cache_accesses;
+static int test_open(const char *path, int flags, ...)
+{
+    if (!strcmp(path, CAP_DIR "/capture-layout") || !strcmp(path, CAP_DIR "/capture-layout.tmp"))
+        cache_accesses++;
+    if (!(flags & O_CREAT)) return open(path, flags);
+    va_list ap; va_start(ap, flags);
+    mode_t mode = (mode_t)va_arg(ap, int); va_end(ap);
+    return open(path, flags, mode);
+}
+#define open test_open
 #define clock_gettime test_clock_gettime
 #define ioctl test_ioctl
 #include "../src/helper.c"
+#undef open
 #undef clock_gettime
 #undef flock
 #undef ioctl
@@ -273,6 +287,11 @@ static int fake_open(intptr_t *handle, const void *config, uint8_t flags)
     assert(cap_get32(record + 0x18) == profile.selector);
     assert(cap_get32(record + 0x1c) == profile.fps_flag);
     assert(cap_get32(record + 0x28) == RESOURCE);
+    if (profile.h265 && cap_hardware_h265(firmware_sdk)) {
+        uint64_t memory_size; memcpy(&memory_size, record + 0x198, 8);
+        assert(!shift && memory_size == 0x50 && cap_get32(record + 0x1a0) == 1);
+        assert(record[0x1a8] == 0x12 && record[0x1c8] == 0x34);
+    }
     if (shift >= 0) {
         assert(cap_get32(record + 0xc8) == profile.bitrate && cap_get32(record + 0xcc) == profile.bitrate);
         assert(cap_get32(record + 0xd0) == (uint32_t)((uint64_t)profile.bitrate * 1001 / (profile.fps * 1000u)));
@@ -328,6 +347,13 @@ static int fake_headers(intptr_t handle, void *block)
     if (scenario == STOP_HEADERS) { send_simple(fake_core_fd, CAP_STOP); return 0; }
     put64(p, 0x10, (scenario == BAD_HEADERS || (layout_test == 3 && attempted_shifts[attempted_count - 1] == 8)) ? 129 : sizeof real_sps); put64(p, 0x98, 2);
     memcpy(p + 0x18, real_sps, sizeof real_sps); p[0xa0] = 0x68; p[0xa1] = 0xee;
+    if (profile.h265 && cap_hardware_h265(firmware_sdk)) {
+        for (unsigned i = 0; i < 3; i++) {
+            size_t off = (size_t[]){0x120, 0x10, 0x98}[i];
+            put64(p, off, scenario == BAD_HEADERS ? 129 : 2);
+            p[off + 8] = (uint8_t)((32 + i) << 1); p[off + 9] = 1;
+        }
+    }
     return 0;
 }
 static int fake_keyframe(intptr_t handle)
@@ -383,6 +409,35 @@ static int fake_read(intptr_t handle, void *buffer, size_t capacity, void *desc,
         if (big_idr && video_mem[4] == 0x65) { memset(video_mem + 6, 0x55, 3994); return 4000; }
         return 6;
 }
+static int reserve_result;
+static int fake_reserve(const void *request, void *a, void *b)
+{
+    hit(RESERVE_MEMORY);
+    const uint8_t *r = request;
+    uint64_t size; memcpy(&size, r, 8);
+    assert(size == 0x90 && cap_get32(r + 0x24) == 1 && cap_get32(r + 0x20) == 0);
+    memset(a, 0x12, 0x20); memset(b, 0x34, 0x20);
+    return reserve_result;
+}
+static int fake_free(void *a, void *b)
+{
+    assert(((uint8_t *)a)[0] == 0x12 && ((uint8_t *)b)[0] == 0x34);
+    return hit(FREE_MEMORY);
+}
+static int fake_read2(intptr_t handle, void *buffer, size_t cap, void *desc, uint32_t flags)
+{
+    hit(READ_VIDEO2);
+    uint64_t size; memcpy(&size, desc, 8);
+    assert(handle == video_handle && cap == FRAME_CAP && size == 0x88 && flags == 1);
+    assert(!calls[READ_VIDEO]);
+    if (scenario == VIDEO_OVERSIZE) return FRAME_CAP + 1;
+    usleep(1000);
+    uint8_t *p = buffer;
+    memcpy(p, "\0\0\0\1", 4);
+    p[4] = (uint8_t)((19 + reads_in_session++ % 3) << 1); p[5] = 1;
+    if (big_idr) { memset(p + 6, 0x55, 3994); return 4000; }
+    return 6;
+}
 // ---- the fake core -------------------------------------------------------------------------
 
 static const uint8_t token[CAP_TOKEN_BYTES] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0xfe};
@@ -414,7 +469,7 @@ static int read_exact(int fd, void *p, size_t n, int timeout_ms)
 static void send_start(int fd, const struct start_req *r)
 {
     uint8_t m[CAP_HEADER_BYTES + 24];
-    cap_pack_header(m, CAP_START, 0, 24);
+    cap_pack_header(m, CAP_START, r->h265 ? CAP_START_H265 : 0, 24);
     cap_put32(m + 8, r->selector); cap_put32(m + 12, r->fps_flag); cap_put32(m + 16, r->bitrate);
     cap_put32(m + 20, r->width); cap_put32(m + 24, r->height); cap_put32(m + 28, r->fps);
     assert(send(fd, m, sizeof m, 0) == (ssize_t)sizeof m);
@@ -546,12 +601,13 @@ static void reset_fake(void)
     arbitrator_starts = arbitrator_stops = 0;
     firmware_sdk = 0x13000000u; api_state = 1;
     avcap = (struct avcap_api){fake_reg, fake_unreg, fake_request, fake_list, fake_init, fake_terminate,
-                             fake_mode, fake_open, fake_start, fake_stop, fake_close, fake_headers, fake_keyframe, fake_read};
+                             fake_mode, fake_open, fake_start, fake_stop, fake_close, fake_headers, fake_keyframe, fake_read, fake_read2, fake_reserve, fake_free};
+    reserve_result = 0;
 }
 
 static const struct start_req profiles[] = {
-    {3, 0, 10000000, 1280, 720, 30}, {3, 1, 10000000, 1280, 720, 60},
-    {4, 0, 15000000, 1920, 1080, 30}, {4, 1, 15000000, 1920, 1080, 60},
+    {3, 0, 10000000, 1280, 720, 30, 0}, {3, 1, 10000000, 1280, 720, 60, 0},
+    {4, 0, 15000000, 1920, 1080, 30, 0}, {4, 1, 15000000, 1920, 1080, 60, 0},
 };
 
 static void test_watchdog_exit(int status)
@@ -654,6 +710,16 @@ static void log_cases(void)
 
 static void command_cases(void)
 {
+    for (int hevc = 0; hevc < 2; hevc++) {
+        int pair[2]; assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+        net_fd = pair[0]; net_dead = stop_requested = key_requested = 0; inbox_len = 0;
+        struct start_req request = profiles[0], parsed = {0}; int got = 0;
+        request.h265 = hevc;
+        send_start(pair[1], &request);
+        net_poll(&parsed, &got, 100);
+        assert(got && !net_dead && !memcmp(&request, &parsed, sizeof request));
+        close(pair[0]); close(pair[1]); net_fd = -1;
+    }
     const uint8_t types[] = {CAP_START, CAP_STOP, CAP_KEYFRAME};
     for (unsigned i = 0; i < sizeof types; i++) {
         for (int flags = 0; flags < 2; flags++) {
@@ -661,7 +727,7 @@ static void command_cases(void)
             net_fd = pair[0]; net_dead = stop_requested = key_requested = 0; inbox_len = 0;
             uint8_t message[CAP_HEADER_BYTES + 24] = {0};
             uint32_t len = flags ? (i ? 0 : 24) : 1;
-            cap_pack_header(message, types[i], flags ? CAP_KEY : 0, len);
+            cap_pack_header(message, types[i], flags ? (i ? CAP_KEY : 2) : 0, len);
             assert(send(pair[1], message, CAP_HEADER_BYTES + len, 0) == (ssize_t)(CAP_HEADER_BYTES + len));
             struct start_req request; int got = 0;
             net_poll(&request, &got, 100);
@@ -761,10 +827,10 @@ static void direct_cases(void)
     put64(nal, 0, sizeof nal); put64(nal, 0x10, sizeof real_sps); memcpy(nal + 0x18, real_sps, sizeof real_sps);
     put64(nal, 0x98, 2); memcpy(nal + 0xa0, "\x68\xee", 2);
     put64(nal, 0x120, 2); memcpy(nal + 0x128, "\x06\x80", 2);
-    assert(!headers_annexb(nal, sizeof nal, annexb, sizeof annexb, &length));
+    assert(!headers_annexb(nal, sizeof nal, annexb, sizeof annexb, &length, 0));
     assert(length == sizeof real_sps + 16 && !memcmp(annexb + length - 6, "\0\0\0\1\x06\x80", 6));
     put64(nal, 0x10, 0x100000005ull);
-    assert(headers_annexb(nal, sizeof nal, annexb, sizeof annexb, &length));
+    assert(headers_annexb(nal, sizeof nal, annexb, sizeof annexb, &length, 0));
 
     cache_save(-8); have_winner = 0; cache_load(); assert(have_winner && winner.shift == -8);
     firmware_sdk++; cache_load(); assert(!have_winner); firmware_sdk--;
@@ -1079,12 +1145,143 @@ static void pause_ownership_cases(void)
     scenario = OK; reset_fake();
 }
 
+static void hevc_cases(void)
+{
+    uint8_t cfg[RECORD_CAPACITY], avc[RECORD_CAPACITY], blob[0x1a8] = {0}, out[512];
+    size_t n = 0;
+    scenario = OK; reset_fake();
+    for (unsigned k = 0; k < 4; k++) {
+        profile = profiles[k];
+        build_config(avc, 0, 0x30, &profile);
+        profile.h265 = 1;
+        build_config(cfg, 0, 0x30, &profile);
+        assert(cap_get32(cfg + 0x24) == 1 && !cap_get32(cfg + 0x20));
+        assert(cap_get32(cfg + 0x10c) == (k < 2 ? 0x40000u : 0x60000u));
+        assert(cap_get32(cfg + 0x44) == 1 && cap_get32(cfg + 0x48) == 1);
+        assert(cfg[0x58] == 1 && cap_get32(cfg + 0x5c) == 9 && get64(cfg + 0x60) == 0x18);
+        assert(cfg[0x68] == 1 && cap_get32(cfg + 0x98) == 1);
+        assert(cap_get32(cfg + 0xd4) == 35 && cap_get32(cfg + 0xd8) == 0x33);
+        assert(cfg[0x108] == 1 && cfg[0x128] == 1 && cap_get32(cfg + 0x12c) == 0x19);
+        assert(get64(cfg + 0x188) == 0x10 && cfg[0x190] == 1 && cap_get32(cfg + 0x194) == 1);
+        for (unsigned j = 0x220; j < 0x2a0; j++) assert(cfg[j] == 0xff);
+        assert(get64(cfg + 0x2b8) == 0x10 && cap_get32(cfg + 0x2c0) == 1 && cap_get32(cfg + 0x2c4) == 0x6e);
+        const uint32_t fw[] = {0, 0x10200000, 0x12900000, 0x13400000, 0x13600000, 0x14000000};
+        for (unsigned j = 0; j < sizeof fw / sizeof *fw; j++) {
+            firmware_sdk = fw[j];
+            assert(!cap_hardware_h265(firmware_sdk));
+            int shift = record_shift(firmware_sdk);
+            profile.h265 = 0; build_config(avc, shift, 0x30, &profile);
+            profile.h265 = 1; build_config(cfg, shift, 0x30, &profile);
+            assert(!memcmp(cfg, avc, sizeof cfg));
+        }
+        firmware_sdk = 0x13000009;
+        assert(cap_hardware_h265(firmware_sdk));
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        size_t off = (size_t[]){0x120, 0x10, 0x98}[i];
+        put64(blob, off, 2); blob[off + 8] = (uint8_t)((32 + i) << 1); blob[off + 9] = 1;
+    }
+    assert(!headers_annexb(blob, sizeof blob, out, sizeof out, &n, 1) && n == 18);
+    for (unsigned i = 0; i < 3; i++) {
+        assert(!memcmp(out + i * 6, "\0\0\0\1", 4));
+        assert(out[i * 6 + 4] == (32 + i) * 2 && out[i * 6 + 5] == 1);
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        size_t off = (size_t[]){0x120, 0x10, 0x98}[i];
+        const uint64_t bad[] = {0, 1, 129, 0x100000002ull};
+        for (unsigned j = 0; j < sizeof bad / sizeof *bad; j++) {
+            put64(blob, off, bad[j]); assert(headers_annexb(blob, sizeof blob, out, sizeof out, &n, 1));
+        }
+        put64(blob, off, 2);
+        blob[off + 8] ^= 2; assert(headers_annexb(blob, sizeof blob, out, sizeof out, &n, 1)); blob[off + 8] ^= 2;
+        blob[off + 8] |= 0x80; assert(headers_annexb(blob, sizeof blob, out, sizeof out, &n, 1)); blob[off + 8] &= 0x7f;
+        blob[off + 8] |= 1; assert(headers_annexb(blob, sizeof blob, out, sizeof out, &n, 1)); blob[off + 8] &= 0xfe;
+        for (unsigned bit = 3; bit < 8; bit++) {
+            blob[off + 9] = (uint8_t)(1 | (1u << bit));
+            assert(headers_annexb(blob, sizeof blob, out, sizeof out, &n, 1));
+        }
+        blob[off + 9] = 0; assert(headers_annexb(blob, sizeof blob, out, sizeof out, &n, 1)); blob[off + 9] = 1;
+    }
+    assert(headers_annexb(blob, sizeof blob - 1, out, sizeof out, &n, 1));
+    assert(headers_annexb(blob, sizeof blob, out, 17, &n, 1));
+    for (unsigned t = 0; t < 64; t++) {
+        uint8_t au[] = {0, 0, 0, 1, (uint8_t)(t << 1), 1};
+        assert(cap_video_key(au, sizeof au, 1) == (t >= 19 && t <= 21));
+        assert(!cap_video_key(au, sizeof au - 1, 1));
+        assert(cap_video_key(au + 1, sizeof au - 1, 1) == (t >= 19 && t <= 21));
+        au[5] = 0;
+        assert(!cap_video_key(au, sizeof au, 1)); // 26 00: invalid temporal ID
+        au[5] = 1; au[4] |= 0x80;
+        assert(!cap_video_key(au, sizeof au, 1)); // A6 01: forbidden bit
+        au[4] &= 0x7f; au[4] |= 1;
+        assert(!cap_video_key(au, sizeof au, 1)); // high layer-ID bit
+        au[4] &= 0xfe;
+        for (unsigned bit = 3; bit < 8; bit++) {
+            au[5] = (uint8_t)(1 | (1u << bit));
+            assert(!cap_video_key(au, sizeof au, 1)); // remaining layer-ID bits
+        }
+    }
+    // Full helper lifecycle, including each exit after a successful reserve. Cached AVC
+    // layout deliberately differs: HEVC must open shift 0 and preserve its bytes.
+    const enum scenario modes[] = {OK, VIDEO_OPEN_FAIL, VIDEO_START_FAIL, BAD_HEADERS, CLOSE_FAIL,
+                                   STOP_SETUP, EOF_SETUP, STOP_HEADERS, VIDEO_OVERSIZE};
+    for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) {
+        reset_fake(); scenario = modes[i]; profile = profiles[0]; profile.h265 = 1; big_idr = 1;
+        cache_save(-8); struct layout_cache saved = winner;
+        cache_accesses = 0;
+        struct seen seen; int rc;
+        run_helper(&profile, &seen, &rc, 1, 1);
+        assert(!cache_accesses);
+        assert(calls[RESERVE_MEMORY] == 1 && calls[FREE_MEMORY] == 1 && !calls[READ_VIDEO]);
+        assert(attempted_count == 1 && attempted_shifts[0] == 0);
+        if (!i) assert(!rc && seen.keys == seen.videos && seen.videos >= 8 && seen.headers_len == 18);
+        else if (i < 4) assert(rc && !strcmp(seen.error, CAP_HEVC_ERROR));
+        else if (i >= 5 && i <= 7) assert(!rc);
+        else assert(rc);
+        FILE *f = fopen(LAYOUT_CACHE_PATH, "rb"); struct layout_cache disk;
+        assert(f && fread(&disk, sizeof disk, 1, f) == 1 && !fclose(f) && !memcmp(&saved, &disk, sizeof disk));
+        unsigned close_at = 0, free_at = 0, term_at = 0;
+        for (unsigned j = 0; j < trace_count; j++) {
+            if (trace[j] == CLOSE) close_at = j;
+            if (trace[j] == FREE_MEMORY) free_at = j;
+            if (trace[j] == TERMINATE) term_at = j;
+        }
+        assert(free_at < term_at && (i == 1 || close_at < free_at));
+    }
+    // Missing exports, reservation failure, and free failure cannot discover/fallback.
+    for (int failure = 0; failure < 5; failure++) {
+        reset_fake(); scenario = OK; profile = profiles[0]; profile.h265 = 1;
+        if (failure == 0) avcap.read2 = NULL;
+        if (failure == 1) avcap.free_memory = NULL;
+        if (failure == 2) avcap.reserve_memory = NULL;
+        if (failure == 3) reserve_result = -1;
+        if (failure == 4) { cleanup_function = FREE_MEMORY; cleanup_error = -1; }
+        struct seen seen; int rc; run_helper(&profile, &seen, &rc, 1, 1);
+        assert(rc && seen.states[CAP_ERROR] && !calls[READ_VIDEO]);
+        assert(calls[FREE_MEMORY] == (unsigned)(failure == 4));
+        if (failure < 4) assert(!calls[OPEN_VIDEO] && !strcmp(seen.error, CAP_HEVC_ERROR));
+        else assert(calls[TERMINATE] == 1);
+    }
+    const uint32_t unsupported[] = {0, 0x10200009u, 0x13600000u, 0x14000000u};
+    for (unsigned i = 0; i < sizeof unsupported / sizeof *unsupported; i++) {
+        reset_fake(); scenario = OK; profile = profiles[0]; profile.h265 = 1;
+        firmware_sdk = unsupported[i];
+        cache_accesses = 0;
+        struct seen seen; int rc; run_helper(&profile, &seen, &rc, 1, 1);
+        assert(rc && seen.states[CAP_ERROR] == 1 && !strcmp(seen.error, CAP_HEVC_ERROR));
+        assert(!seen.videos && !sessions && !cache_accesses);
+        for (unsigned j = 0; j < FUNCTION_COUNT; j++) assert(!calls[j]);
+    }
+    reset_fake(); profile = profiles[0];
+}
+
 int main(void)
 {
     char dir[] = "/tmp/capture-helper-XXXXXX";
     assert(mkdtemp(dir) && !chdir(dir));
     FILE *initial_log = fopen(LOG_PATH, "w"); assert(initial_log && !fclose(initial_log));
     direct_cases();
+    hevc_cases();
     busy_cases();
     startup_error_cases();
     pause_ownership_cases();
@@ -1286,8 +1483,11 @@ int main(void)
         run_helper(&profile, &s, &rc, 0, 1);
         assert(rc == 1 && sessions == 0 && !s.hello);
         reset_fake();
+        uint64_t before = now_ms();
         run_helper(&profile, &s, &rc, 1, 0);
         assert(rc == 1 && sessions == 0 && s.hello);
+        assert(now_ms() - before >= START_WAIT_MS && now_ms() - before < START_WAIT_MS + 1000);
+        for (unsigned i = 0; i < FUNCTION_COUNT; i++) assert(!calls[i]);
         cases += 2;
     }
     const enum scenario resources[] = {RA_TIMEOUT, RA_REFUSED, RA_REVOKED, RA_RUNNING_FAIL, RA_LIST_FAIL, INIT_FAIL, REVOKE_STREAM, REVOKE_MODE, REVOKE_KEY};

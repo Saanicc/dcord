@@ -392,7 +392,7 @@ struct Prefs
 {
     int golive_quality = 0; // 0 720p30, 1 720p60, 2 1080p30, 3 1080p60
     int golive_method = 0; // 0 hardware encoder (default), 1 Remote Play (dummy fallback)
-    int golive_h265 = 0; // experimental SDR HEVC, Remote Play only
+    int golive_h265 = 0; // experimental SDR HEVC, hardware encoder on FW13 or Remote Play
     int golive_bitrate = 0; // 0 recommended for the quality, n: n + 1 Mbit/s
     int mic_gain = 5;       // 0..10, 5 = as captured
     int mic_sensitivity = 5; // 0..10, higher picks up quieter speech
