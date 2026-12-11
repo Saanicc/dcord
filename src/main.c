@@ -486,8 +486,12 @@ int main(void)
 #endif
     BOOT_STEP("console user known");
     pthread_t watcher;
-    if (pthread_create(&watcher, NULL, watch_user, NULL) == 0)
-        pthread_detach(watcher);
+    if (pthread_create(&watcher, NULL, watch_user, NULL) != 0) {
+        LOG("console user: could not start watcher thread");
+        log_flush(500);
+        _exit(1);
+    }
+    pthread_detach(watcher);
     for (;;) {
         int32_t user = console_effective_user();
 #ifdef __PROSPERO__

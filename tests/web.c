@@ -638,6 +638,11 @@ static void remoteplay_dummy_api(void)
     assert(stat(bin_owner, &st) == 0 && rp_is_paired(0x100) && rp_used() == 0x200);
     assert(rp_use(0x100) == 0 && rp_used() == 0x100);
     assert(rp_use(0x200) == 0 && rp_used() == 0x200);
+    // Selection failure is reported, but pairing keys remain available for retry.
+    assert(remove(use_file) == 0 && mkdir(use_file, 0700) == 0);
+    assert(rp_save_pairing(0x200, dummy_keys, sizeof dummy_keys, "PS5-Test", CONSOLE_DUMMY_NAME) == -1);
+    assert(rp_is_paired(0x200));
+    assert(rmdir(use_file) == 0 && rp_use(0x200) == 0);
     // Zero-account error text distinguishes dummy (offline activation + reboot) from normal user.
     assert(console_dummy_user() == 0x200);
     assert(console_is_dummy(0x200) && !console_is_dummy(0x100));

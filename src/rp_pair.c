@@ -181,8 +181,8 @@ int rp_save_pairing(int32_t user, const void *host, size_t size, const char *con
         fclose(t);
     }
     // First pairing, or explicit dummy pairing, becomes the stored Go Live capture choice.
-    if (read_use() < 0 || console_is_dummy(user))
-        write_use(user);
+    if ((read_use() < 0 || console_is_dummy(user)) && write_use(user) != 0)
+        return -1;
     return 0;
 }
 

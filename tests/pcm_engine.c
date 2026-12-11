@@ -1457,6 +1457,17 @@ static void console_identity_handoff(void)
     }
     console_user_test_foreground(0); console_user_poll();
     console_mic_select();
+    input_owner = ROUTE_APP;
+    req_head = req_count = 0;
+    vad_on = audio_ok = 0;
+    req_push(0); // A stop queued just before foreground identity becomes unknown.
+    console_user_test_foreground(-1); console_user_poll();
+    console_mic_select();
+    assert(req_count == 1 && !reqs[req_head].speaking);
+    console_user_test_foreground(0); console_user_poll();
+    console_mic_select();
+    assert(req_count == 1 && !reqs[req_head].speaking);
+    mic_state_reset();
 }
 
 static unsigned pressure_controls, pressure_audio;

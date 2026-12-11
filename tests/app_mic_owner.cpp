@@ -190,8 +190,8 @@ static void bounded_core_link()
     stop.store(false);
     assert(hui::ps5::connect_core_with_key(port, "", &stop, 1000) == -1);
 
-    // Old cores close a v3 hello without admission. Latch refusal rather than
-    // repeatedly replacing sockets during an older core's active call.
+    // Admission EOF is retryable: a same-version core may still own the old socket.
+    // Keep sending v3; never fall back to controls without user identity.
     std::thread old_core([&] {
         const int c = accept(srv, nullptr, nullptr);
         assert(c >= 0);
@@ -203,7 +203,7 @@ static void bounded_core_link()
     bool refused = false;
     assert(hui::ps5::connect_core_with_key(port, key, &stop, 1000, &refused) == -1);
     old_core.join();
-    assert(refused);
+    assert(!refused);
 
     close(srv);
     // 3. Refused port returns -1 cleanly.

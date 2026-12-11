@@ -486,7 +486,7 @@ int main()
         const int previous_pad_user = pad.user();
         pad.update_user(client.console_user(), now); // tours display a synthetic snapshot
         if (pad.user() != previous_pad_user)
-            ime.close();
+            ime.cancel();
         const std::size_t count = pad.read(samples);
         InputFrame input = tracker.update(std::span<const PadSample>(samples, count),
                                           static_cast<std::uint64_t>(now));

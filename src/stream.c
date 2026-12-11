@@ -68,7 +68,7 @@ typedef struct {
     int64_t last_encrypt_error_ms;
     int media_ok, need_idr; // need_idr: viewers start from a keyframe, so P-frames wait
     uint16_t seq_a, seq_v, seq_rtx;
-    uint32_t ts_a, counter;
+    uint32_t ts_a, ts_v, counter;
     _Atomic int spent; // the 32-bit GCM nonce is nearly used up: the stream must end
     int64_t t0;
     unsigned sent_frames, sent_packets, sent_audio, dropped;
@@ -528,7 +528,6 @@ static void process_video(const uint8_t *au, size_t n, int h265, int64_t arrived
         pthread_mutex_unlock(&mlock);
         return;
     }
-    c->need_idr = 0;
     // Late viewers need VPS/SPS/PPS (H.265) or SPS/PPS (H.264) before keys.
     size_t extra = has_idr && !has_ps ? sps_pps_len : 0;
     size_t extra_nals = 2; // preserve H.264's original DAVE headroom
@@ -592,16 +591,22 @@ static void process_video(const uint8_t *au, size_t n, int h265, int64_t arrived
         // cadence), and viewers play by RTP time: keep frames that arrive on time or catch up on
         // the frame period; a late frame (over half a period) or a run-away lead resyncs to arrival.
         int64_t rtp_us = arrived_us;
+        uint32_t rtp_ts = (uint32_t)(rtp_us * 90 / 1000 - c->t0 * 90);
         if (c->last_ts_us) {
             const int64_t expect = c->last_ts_us + period;
-            if (arrived_us < expect + period / 2 && expect < arrived_us + 2 * period)
+            if (arrived_us < expect + period / 2 && expect < arrived_us + 2 * period) {
                 rtp_us = expect;
-            else if (arrived_us <= c->last_ts_us)
+                rtp_ts = c->ts_v + (fps > 0 ? 90000 / fps : 3000);
+            } else if (arrived_us <= c->last_ts_us) {
                 rtp_us = c->last_ts_us + 1000;
+                rtp_ts = c->ts_v + 90;
+            }
             c->ts_gaps[cap_gap_bucket(rtp_us - c->last_ts_us, period)]++;
         }
         c->last_ts_us = rtp_us;
-        if (send_frame_rtp(c, send_buf, out_len, (uint32_t)((rtp_us / 1000 - c->t0) * 90))) {
+        c->ts_v = rtp_ts;
+        if (send_frame_rtp(c, send_buf, out_len, rtp_ts)) {
+            c->need_idr = 0;
             c->sent_frames++;
             c->video_bytes += n;
             if (mono_us() - stamp_us > c->longest_send_us)
@@ -1003,9 +1008,10 @@ static int check_video_codec(conn *c, cJSON *d, int opcode)
 {
     const char *video = str(d, "video_codec");
     const char *audio = str(d, "audio_codec");
-    LOG("stream: op %d video_codec=%s audio_codec=%s keyframe_interval=%lld",
+    const cJSON *interval = cJSON_GetObjectItem(d, "keyframe_interval");
+    LOG("stream: op %d video_codec=%s audio_codec=%s keyframe_interval=%g",
         opcode, video ? video : "(missing)", audio ? audio : "(missing)",
-        (long long)num(d, "keyframe_interval"));
+        cJSON_IsNumber(interval) ? interval->valuedouble : 0.0);
     if ((!video && opcode == 4) || (video && strcmp(video, c->video_h265 ? "H265" : "H264"))) {
         pthread_mutex_lock(&mlock);
         c->media_ok = 0; // no media after a mid-session codec change
@@ -1024,6 +1030,13 @@ static int on_session(conn *c, cJSON *d)
     if (cJSON_GetArraySize(k) != 32)
         return fatal(c, "Discord's stream server sent a bad key.");
     pthread_mutex_lock(&mlock);
+    const uint64_t id = ++next_media_id;
+    pthread_mutex_unlock(&mlock);
+    // Publish the queue tag before media becomes ready; never nest video_lock and mlock.
+    pthread_mutex_lock(&video_lock);
+    video_id = id;
+    pthread_mutex_unlock(&video_lock);
+    pthread_mutex_lock(&mlock);
     for (int i = 0; i < 32; i++)
         c->key[i] = (uint8_t)json_item_int(cJSON_GetArrayItem(k, i), 0);
     dave_start(c, (int)num(d, "dave_protocol_version"));
@@ -1037,12 +1050,8 @@ static int on_session(conn *c, cJSON *d)
     c->healthy = 1;
     update_media(c);
     media = c;
-    media_id = ++next_media_id;
-    const uint64_t id = media_id;
+    media_id = id;
     pthread_mutex_unlock(&mlock);
-    pthread_mutex_lock(&video_lock);
-    video_id = id;
-    pthread_mutex_unlock(&video_lock);
     LOG("stream: session up, video %s, DAVE version %d", c->video_h265 ? "H265" : "H264", c->dave_version);
     // Soundshare speaking, then the video on, before any media.
     if (send_plain(c, voice_json_speaking(2, c->audio_ssrc)) != 0 || video_attributes(c, 1) != 0)

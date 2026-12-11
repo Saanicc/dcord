@@ -173,7 +173,7 @@ struct RelayWorker {
             if(!flush())return false;
             auto n=fn<Recv>(RelayRecv)(fd,ack+have,2-have,MSG_DONTWAIT);
             if(n>0)have+=unsigned(n);
-            else if(!n){protocol_refused=true;return false;}
+            else if(!n)return false;
             else if(error()!=EAGAIN&&error()!=EWOULDBLOCK&&error()!=EINTR)return false;
             if(have<2){pollfd p{fd,short(POLLIN|(tx_len?POLLOUT:0)),0};fn<Poll>(RelayPoll)(&p,1,20);}
         }

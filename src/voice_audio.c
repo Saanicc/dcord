@@ -710,7 +710,11 @@ static void console_mic_select(void)
         // Same producer, new user: its queued old M frames must precede a close ACK.
         // While waiting, neither those frames nor new capture can enter the encoder.
         mic_owner_select(&console_mic, MIC_NONE);
-        if (input_owner == ROUTE_APP) mic_state_reset();
+        if (input_owner == ROUTE_APP) {
+            const int stop = vad_on || audio_ok || start_ticket || req_count;
+            mic_state_reset();
+            if (stop) req_push(0);
+        }
     }
     console_mic_identity_known = 1;
     console_mic_user = user;

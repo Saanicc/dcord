@@ -229,7 +229,6 @@ int connect_core_with_key(std::uint16_t port, const std::string &key,
         const ssize_t n = recv(fd, ack + have, sizeof ack - have, MSG_DONTWAIT);
         if (n > 0) { have += static_cast<std::size_t>(n); continue; }
         if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-        if (refused) *refused = true;
         close(fd); return -1;
     }
     if (ack[0] != 'O' || ack[1] != 'K') {

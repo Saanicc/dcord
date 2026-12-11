@@ -158,6 +158,12 @@ static void revalidation(void)
     assert(expect(DUMMY, DUMMY) == gen + 1);
     assert(!console_is_dummy(DUMMY));
     assert(console_dummy_user() == -1);
+    expect(A, A);
+    console_user_test_name(DUMMY, CONSOLE_DUMMY_NAME, 1);
+    assert(!console_is_dummy(DUMMY)); // Readers do not refresh names.
+    console_user_test_advance(5);
+    expect(A, A);
+    assert(console_is_dummy(DUMMY) && console_dummy_user() == DUMMY);
 
     setup();
     console_user_test_name(DUMMY, CONSOLE_DUMMY_NAME "-extra", 1);

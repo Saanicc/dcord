@@ -181,10 +181,11 @@ static void protocol_skew(){
     for(unsigned scenario=0;scenario<2;++scenario){
         RelayWorker worker;handshake_close=scenario==0;
         const auto before=control_key_reads;
-        assert(!worker.connect_core()&&worker.protocol_refused);
+        assert(!worker.connect_core()&&worker.protocol_refused==!handshake_close);
         assert(control_key_reads==before+1&&worker.in<0&&worker.out<0&&!worker.wanted);
         worker.fd=-1; // Synthetic socket, never owned by the host OS.
-        worker.reset_link();assert(worker.protocol_refused); // Link reset must preserve latch.
+        worker.reset_link();assert(worker.protocol_refused==!handshake_close);
+        if(handshake_close)continue; // EOF stays retryable; explicit NO remains terminal.
         std::thread runner([&]{worker.run();});
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         worker.stop=true;runner.join();

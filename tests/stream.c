@@ -3,6 +3,7 @@
 // with fake websocket, broadcast and DAVE seams (src/stream.c).
 #include <assert.h>
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -38,6 +39,7 @@ static int test_usleep(useconds_t usec)
 }
 
 static int expect_start_rollback;
+static int expect_media_publication;
 static int test_mutex_unlock(pthread_mutex_t *mu);
 
 #define pthread_mutex_unlock test_mutex_unlock
@@ -54,6 +56,8 @@ static int test_mutex_unlock(pthread_mutex_t *mu)
     // neither the gateway nor a concurrent start may observe want == 1.
     if (mu == &lock && expect_start_rollback)
         assert(!want);
+    if (mu == &mlock && expect_media_publication && media)
+        assert(video_id == media_id); // Queue generation must already match at publication.
     return pthread_mutex_unlock(mu);
 }
 
@@ -81,7 +85,7 @@ static int codec_logs, encrypt_logs;
 static size_t logged_nals;
 void log_printf(const char *fmt, ...)
 {
-    if (!strcmp(fmt, "stream: op %d video_codec=%s audio_codec=%s keyframe_interval=%lld"))
+    if (!strcmp(fmt, "stream: op %d video_codec=%s audio_codec=%s keyframe_interval=%g"))
         codec_logs++;
     if (!strcmp(fmt, "stream: DAVE %s encrypt failed, %zu NALs (%zu cached parameters), %zu bytes")) {
         va_list ap;
@@ -138,7 +142,8 @@ static void *fail_capture(void *arg)
 
 void bc_set_sink(const bc_sink *s) { (void)s; }
 void bc_forget_error(void) {}
-void bc_profile(int *w, int *h, int *fps) { *w = 1280; *h = 720; *fps = 30; }
+static int fake_fps = 30;
+void bc_profile(int *w, int *h, int *fps) { *w = 1280; *h = 720; *fps = fake_fps; }
 int bc_paced(void) { return fake_bc_paced; }
 void bc_request_keyframe(void) { fake_keyframes++; }
 const char *bc_error(void) { return fake_bc_err; }
@@ -1086,8 +1091,15 @@ static void test_video_codecs(void)
         for (int i = 0; i < 32; i++)
             cJSON_AddItemToArray(k, cJSON_CreateNumber(i));
         codec_logs = 0;
+        expect_media_publication = 1;
         assert(on_session(c, d) == 0);
+        expect_media_publication = 0;
         assert(codec_logs == 1 && c->media_ok && c->need_idr);
+        assert(video_id == media_id);
+        cJSON_SetNumberValue(cJSON_GetObjectItem(d, "keyframe_interval"), 1e300);
+        assert(check_video_codec(c, d, 4) == 0);
+        cJSON_SetNumberValue(cJSON_GetObjectItem(d, "keyframe_interval"), HUGE_VAL);
+        assert(check_video_codec(c, d, 4) == 0);
         assert(c->enc->video_codec == (h265 ? DAVE_CODEC_H265 : DAVE_CODEC_H264));
         cJSON_Delete(d);
         // Exercise DAVE with a passthrough test encryptor, including exact NAL headroom.
@@ -1204,6 +1216,37 @@ static void test_video_codecs(void)
         process_video(frame, sizeof frame, h265, 102066666, media_id, 0, 0, 0);
         assert(encrypt_logs == 2 * h265);
         freeze_media_clock = fake_encrypt_fail = 0;
+
+        // A DAVE-dropped recovery key must keep dependent frames suppressed.
+        c->need_idr = 1;
+        fake_encrypt_fail = 1;
+        process_video(frame, sizeof frame, h265, 104000000, media_id, 101, 100, 0);
+        assert(c->need_idr && c->sent_frames == before);
+        fake_encrypt_fail = 0;
+        uint8_t dependent[] = {0,0,1,0,1,0x55};
+        dependent[3] = h265 ? 1 << 1 : 1;
+        process_video(dependent, sizeof dependent, h265, 104033333, media_id, 102, 100, 0);
+        assert(c->need_idr && c->sent_frames == before);
+        process_video(frame, sizeof frame, h265, 104066666, media_id, 103, 100, 0);
+        assert(!c->need_idr && c->sent_frames == before + 1);
+        for (size_t j = 0; j <= parameters; j++)
+            recv_video(sv[1], c, plain, c->video_pt);
+
+        // On-time frames retain exact 90 kHz cadence at both supported rates.
+        for (int rate = 30; rate <= 60; rate += 30) {
+            fake_fps = rate;
+            c->last_ts_us = 0;
+            uint32_t previous_ts = 0;
+            for (int i = 0; i < 5; i++) {
+                process_video(dependent, sizeof dependent, h265, 105000123 + i * (1000000 / rate),
+                              media_id, 104 + i, 100, 0);
+                recv_video(sv[1], c, plain, c->video_pt);
+                if (i) assert(c->ts_v - previous_ts == (uint32_t)(90000 / rate));
+                else assert(c->ts_v == (uint32_t)(105000123LL * 90 / 1000 - c->t0 * 90));
+                previous_ts = c->ts_v;
+            }
+        }
+        fake_fps = 30;
 
         // Missing codec in op14 is allowed; same codec stays live; changes stop media.
         assert(on_text(c, "{\"op\":14,\"d\":{\"keyframe_interval\":2000}}") == 0 && c->media_ok);

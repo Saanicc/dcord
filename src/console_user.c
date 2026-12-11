@@ -180,7 +180,7 @@ static int classify(int32_t uid, int retry)
         if (classifications[i].known && classifications[i].uid == uid) {
             slot = i;
             cached = classifications[i].dummy;
-            if (retry != 1) return cached;
+            if (!retry) return cached;
             break;
         }
         if (!classifications[i].known && slot < 0) slot = i;
