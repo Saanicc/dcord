@@ -364,7 +364,7 @@ static int send_game(gateway *g)
     int64_t now = now_ms();
     if (now < g->game_check)
         return 0;
-    g->game_check = now + 15000;
+    g->game_check = now + 5000;
     char title[16], name[128] = "", cover[512] = "";
     if (prefs_get("share_game"))
         playing_now(title, name, sizeof name);
@@ -400,6 +400,7 @@ static int send_game(gateway *g)
             detail = "Playing on jailbroken PS5";
 
         cJSON_AddStringToObject(a, "details", detail);
+
         cJSON_AddItemToArray(acts, a);
     }
     cJSON_AddFalseToObject(d, "afk");
