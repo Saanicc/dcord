@@ -398,7 +398,7 @@ static int poll_msg(int fd, int wait_ms, int *eof, uint8_t *body, size_t *len)
     }
     if (hh.type == CAP_START) {
         assert(!(hh.flags & ~CAP_START_H265));
-        hs.start[6] = !!(hh.flags & CAP_START_H265);
+        __atomic_store_n(&hs.start[6], !!(hh.flags & CAP_START_H265), __ATOMIC_RELEASE);
     }
     *len = hh.len;
     return hh.type;
@@ -723,7 +723,7 @@ static void normal_run(int quality, unsigned selector, unsigned flag, unsigned b
     WAIT(!strcmp(bc_state(), "live"), 5000);
     assert(launches == 1 && hs.conn_mode_ok && hs.started);
     expect_start(selector, flag, bitrate, w, h, fps);
-    assert(!hs.start[6]); // AVC keeps original 24-byte START with zero flags.
+    assert(!__atomic_load_n(&hs.start[6], __ATOMIC_ACQUIRE)); // AVC keeps original 24-byte START with zero flags.
     int pw, ph, pfps;
     bc_profile(&pw, &ph, &pfps);
     assert((unsigned)pw == w && (unsigned)ph == h && (unsigned)pfps == fps);
@@ -1263,7 +1263,7 @@ int main(void)
     assert(!bc_start());
     WAIT(!strcmp(bc_state(), "live"), 5000);
     WAIT(count_videos() >= 4, 3000);
-    assert(hs.start[6] == 1 && bc_video_h265());
+    assert(__atomic_load_n(&hs.start[6], __ATOMIC_ACQUIRE) == 1 && bc_video_h265());
     pthread_mutex_lock(&seen_mu);
     for (unsigned i = 1; i < n_videos; i++) {
         assert(videos[i].key && videos[i].len == 6);
