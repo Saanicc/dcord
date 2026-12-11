@@ -2,7 +2,7 @@
 // socket to the core that carries mic PCM out and playback PCM back.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// Two threads, neither ever waits on the other or on the game thread:
+// Two threads share only a short control/sample-publish lock:
 //   mic thread:  opens sceAudioIn while wanted and granted, reads grains, keeps
 //                the level meter, pushes mono S16 into a ring. Opens and
 //                closes the port itself (nothing else touches the handle).
@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <pthread.h>
+#include <mutex>
 
 namespace hui::ps5
 {
@@ -34,8 +35,8 @@ class VoiceAudio
     VoiceAudio &operator=(const VoiceAudio &) = delete;
     ~VoiceAudio();
 
-    // Startup user is the fallback when foreground-user service cannot be resolved.
-    void start(int user);
+    // Capture waits for the core-published effective user and exclusive grant.
+    void start();
     void stop();
 
     // Called once a frame. link: the core says connected. mic: call intent,
@@ -101,7 +102,10 @@ class VoiceAudio
     int link_frame(std::uint8_t type, std::uint8_t flags, const std::uint8_t *data,
                    unsigned n, std::size_t &played);
 
-    int user_ = -1;
+    // One lock publishes uid, identity generation and grant as one command.
+    std::mutex mic_control_lock_;
+    std::int32_t mic_user_ = -1;
+    std::uint32_t mic_identity_generation_ = 0;
     bool started_ = false;
     std::atomic<bool> stop_{false};
     std::atomic<bool> want_link_{false};

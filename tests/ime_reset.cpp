@@ -89,6 +89,8 @@ int main()
     using hui::ps5::Ime;
     Ime ime;
     assert(ime.close()); // idle close is harmless
+    ime.cancel();
+    assert(ime.poll() == Ime::State::idle); // No stale cancel for the next keyboard.
     assert(!ime.open(1, "Old account", "secret")); // no abort export: do not open
     missing_abort = false;
     assert(ime.open(1, "Old account", "secret"));
@@ -139,6 +141,23 @@ int main()
     dialog_status = 2; // finished but not yet polled at the account switch
     assert(ime.close());
     assert(aborts == 2 && terms == 4 && ime.text().empty());
+
+    // A pad identity change must report cancellation once, including async abort.
+    assert(ime.open(2, "Pad change", "discard"));
+    delay_abort = true;
+    ime.cancel();
+    assert(ime.poll() == Ime::State::open);
+    dialog_status = 2;
+    fail_term = true;
+    assert(ime.poll() == Ime::State::open);
+    fail_term = false;
+    assert(ime.poll() == Ime::State::cancelled);
+    assert(ime.poll() == Ime::State::idle && ime.text().empty());
+    assert(ime.open(2, "Immediate pad change", "discard"));
+    delay_abort = false;
+    ime.cancel();
+    assert(ime.poll() == Ime::State::cancelled);
+    assert(ime.poll() == Ime::State::idle);
 
     art.keyboard_close = [] { assert(false && "App keyboard needs no native close"); return false; };
     chat.mode_ = screens::Chat::Mode::keys;

@@ -98,6 +98,8 @@ class Client
     void submit(const Request &request);
     // Copies the latest snapshot into out when it changed since the last call.
     bool take(Snapshot &out);
+    // Effective console owner for initial user-bound resources, independent of UI snapshots.
+    std::int32_t console_user();
     // Queues a CDN image (avatar, icon) for download; take_images hands back the results.
     void want_image(const std::string &url);
     std::vector<Image> take_images();
@@ -162,7 +164,8 @@ class Client
     std::int64_t (*steady_clock_)() = nullptr; // test hook; null uses steady_ms()
     std::string bundled_version_override_;     // test hook; empty uses bundled_version()
     std::atomic<bool> quit_{false}; // a quit request went through: the app closes
-    std::string browser_error_; // client thread only; retained across state polls
+    std::string browser_error_;
+    std::string key_error_; // client thread only; retained across state polls
     CoreConnection core_connection_; // startup handoff and established-core failures (client thread)
     bool been_ready_ = false;  // signed in and connected once this launch (same account)
     bool signing_out_ = false; // signed out: "Signing out..." until the next core is at the QR

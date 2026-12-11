@@ -121,6 +121,31 @@ static void test_zstream(void)
     deflateEnd(&d);
 }
 
+static void test_chat_premium(void)
+{
+    chat_reset();
+    assert(chat_premium_type() == -1);
+    const char *values[] = {"0", "1", "2", "3", "99", "null", "\"2\"", "1.5", "1e30"};
+    const int expected[] = {0, 1, 2, 3, 99, -1, -1, -1, -1};
+    for (unsigned i = 0; i < sizeof values / sizeof *values; i++) {
+        cJSON *ready = cJSON_Parse("{\"user\":{\"id\":\"1\"}}");
+        cJSON *user = cJSON_GetObjectItem(ready, "user");
+        cJSON_AddItemToObject(user, "premium_type", cJSON_Parse(values[i]));
+        chat_dispatch("READY", ready);
+        assert(chat_premium_type() == expected[i]);
+        // A new READY without premium_type must not retain the old subscription.
+        cJSON_DeleteItemFromObject(user, "premium_type");
+        chat_dispatch("READY", ready);
+        assert(chat_premium_type() == -1);
+        cJSON_AddNumberToObject(user, "premium_type", 2);
+        chat_dispatch("READY", ready);
+        assert(chat_premium_type() == 2);
+        chat_reset();
+        assert(chat_premium_type() == -1);
+        cJSON_Delete(ready);
+    }
+}
+
 static void test_chat(void)
 {
     cJSON *ready = cJSON_Parse(
@@ -487,7 +512,7 @@ static void test_rtx(void)
     assert(p && p->len == sizeof payload && p->last_rtx_ms == -1 && p->payload[0] == 0x7c);
     const uint8_t want[] = {0x80, 0xe6, 0x12, 0x34, 0x11, 0x22, 0x33, 0x44,
                             0x55, 0x66, 0x77, 0x88, 0xff, 0xff, 0x7c, 0x85, 0xaa, 0xbb};
-    uint8_t out[14 + VOICE_VIDEO_MTU + 2];
+    uint8_t out[14 + VOICE_VIDEO_MTU + 3];
     assert(voice_rtx_build(p, 102, 0x55667788, 0x1234, out, sizeof out) == sizeof want);
     assert(!memcmp(out, want, sizeof want));
     out[0] = 0x5a;
@@ -496,7 +521,7 @@ static void test_rtx(void)
     assert(voice_rtx_build(p, 102, 0x55667788, 0, out, sizeof out) == sizeof want);
     assert(out[1] == 102 && out[2] == 0 && out[3] == 0 && out[12] == 0xff && out[13] == 0xff);
 
-    uint8_t full[VOICE_VIDEO_MTU + 2];
+    uint8_t full[VOICE_VIDEO_MTU + 3];
     for (size_t i = 0; i < sizeof full; i++)
         full[i] = (uint8_t)i;
     assert(voice_rtx_store(cache, 0, 99, 0, full, sizeof full) == 1);
@@ -971,6 +996,82 @@ static void test_h264_packetize(void)
     struct rtp_seen none = {0};
     h264_packetize((const uint8_t *)"\1\2\3", 3, 100, seen_payload, &none); // no start code: nothing
     assert(none.count == 0);
+}
+
+struct h265_seen {
+    uint8_t payload[16][1503];
+    size_t len[16], count;
+    int marker[16];
+};
+
+static void seen_h265(void *user, const uint8_t *p, size_t len, int marker)
+{
+    struct h265_seen *s = user;
+    assert(s->count < 16 && len >= 2 && len <= sizeof s->payload[0]);
+    memcpy(s->payload[s->count], p, len);
+    s->len[s->count] = len;
+    s->marker[s->count++] = marker;
+}
+
+static void test_h265_packetize(void)
+{
+    // One single NAL followed by a fragmented key; mixed Annex-B start code sizes.
+    uint8_t au[4 + 3 + 3 + 252];
+    memcpy(au, "\0\0\0\1\x40\x01\x55\0\0\1", 10);
+    uint8_t *nal = au + 10;
+    nal[0] = (20 << 1) | 0x81; // exercise F and LayerId MSB preservation
+    nal[1] = 0xad; // remaining LayerId and TID
+    memset(nal + 2, 0x77, 250);
+    struct h265_seen s = {0};
+    h265_packetize(au, sizeof au, 100, seen_h265, &s);
+    assert(s.count == 4 && s.len[0] == 3 && !s.marker[0]);
+    assert(!memcmp(s.payload[0], au + 4, 3));
+    size_t off = 2;
+    for (size_t i = 1; i < s.count; i++) {
+        assert(s.payload[i][0] == (0x81 | (49 << 1)) && s.payload[i][1] == 0xad);
+        assert((s.payload[i][2] & 0x3f) == 20);
+        assert(!!(s.payload[i][2] & 0x80) == (i == 1));
+        assert(!!(s.payload[i][2] & 0x40) == (i == 3));
+        assert(s.marker[i] == (i == 3));
+        assert(s.len[i] == (i == 3 ? 53u : 103u));
+        assert(!memcmp(s.payload[i] + 3, nal + off, s.len[i] - 3));
+        off += s.len[i] - 3;
+    }
+    assert(off == 252);
+    // Tiny/invalid inputs: no reads past a header, no zero-chunk loops.
+    const uint8_t short_nal[] = {0, 0, 1, 0x40};
+    const uint8_t empty[] = {0, 0, 1};
+    const uint8_t header[] = {0, 0, 1, 0x28, 1};
+    s.count = 0;
+    h265_packetize(short_nal, sizeof short_nal, 100, seen_h265, &s);
+    h265_packetize(empty, sizeof empty, 100, seen_h265, &s);
+    h265_packetize(header, sizeof header, 0, seen_h265, &s);
+    h265_packetize(header, sizeof header, 1, seen_h265, &s);
+    h265_packetize(NULL, 0, 100, seen_h265, &s);
+    h265_packetize((const uint8_t *)"abc", 3, 100, seen_h265, &s);
+    assert(!s.count);
+    h265_packetize(header, sizeof header, 2, seen_h265, &s);
+    assert(!s.count);
+    h265_packetize(header, sizeof header, 3, seen_h265, &s);
+    assert(s.count == 1 && s.len[0] == 2 && s.marker[0]);
+    const uint8_t trailing_bad[] = {0, 0, 1, 0x28, 1, 0, 0, 1, 0x40, 0, 0, 1};
+    s.count = 0;
+    h265_packetize(trailing_bad, sizeof trailing_bad, 3, seen_h265, &s);
+    assert(s.count == 1 && s.marker[0]);
+    // A NAL just above mtu still needs two FUs (S and E must never coexist).
+    const uint8_t borderline[] = {0,0,1,0x28,1,0x77,0x88};
+    s.count = 0;
+    h265_packetize(borderline, sizeof borderline, 3, seen_h265, &s);
+    assert(s.count == 2 && s.payload[0][2] == (0x80 | 20) && s.payload[1][2] == (0x40 | 20));
+    assert(!s.marker[0] && s.marker[1]);
+    // Oversized requested MTU is bounded by the packetizer's stack buffer.
+    uint8_t big[4 + 3202];
+    memcpy(big, "\0\0\0\1\x28\x01", 6);
+    memset(big + 6, 0x77, sizeof big - 6);
+    s.count = 0;
+    h265_packetize(big, sizeof big, (size_t)-1, seen_h265, &s);
+    assert(s.count == 3 && s.len[0] == 1503 && s.len[1] == 1503 && s.len[2] == 203);
+    assert(!s.marker[0] && !s.marker[1] && s.marker[2]);
 }
 
 // The headset's rate conversion: a 1 kHz tone keeps its level from 64 to 48 kHz and from
@@ -1846,6 +1947,7 @@ int main(void)
     test_gateway_rules();
     test_http_parse();
     test_h264_packetize();
+    test_h265_packetize();
     test_chat();
     test_notify();
     test_ratelimit();
@@ -1864,6 +1966,7 @@ int main(void)
     test_overlay_sink();
     test_account_cleanup_order();
     test_account_reset();
+    test_chat_premium();
     puts("selftest ok");
     return 0;
 }

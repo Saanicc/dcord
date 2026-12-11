@@ -29,7 +29,8 @@ static int usb_call_connect(void)
     char key[64] = {0};
     int fd = -1, ok = 0;
     const char *stage = "read core key";
-    FILE *file = fopen("/data/homebrew/PPSA99072/control.key", "rb");
+    FILE *file = fopen("/data/dcord/overlay/control.key", "rb");
+    if (!file) file = fopen("/data/homebrew/PPSA99072/control.key", "rb");
     if (!file)
         goto done;
     size_t n = fread(key, 1, sizeof key, file);

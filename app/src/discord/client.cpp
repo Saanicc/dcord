@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "discord/client.hpp"
+#include "discord/login_error.hpp"
 #include "discord/emoji.hpp"
 #include "discord/stickers.hpp"
 #include "third_party/stb/stb_image.h"
@@ -1365,6 +1366,12 @@ bool Client::take(Snapshot &out)
     return true;
 }
 
+std::int32_t Client::console_user()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return snapshot_.console_user;
+}
+
 void Client::publish()
 {
     snapshot_.account = account_;
@@ -1756,6 +1763,15 @@ void Client::poll_state()
         // Requests queued under the previous account must not run as the next one.
         std::erase_if(queue_, [](const Request &r) { return account_owned(r.kind); });
     }
+    // After account resets: user-bound resources must wait for the core's real owner.
+    const double console_user = num(state, "console_user", -1.0);
+    const double console_generation = num(state, "console_generation", 0.0);
+    snapshot_.console_user = console_user >= 0 && console_user <= std::numeric_limits<std::int32_t>::max() &&
+                                     std::floor(console_user) == console_user
+                                 ? static_cast<std::int32_t>(console_user) : -1;
+    snapshot_.console_generation = console_generation >= 0 && console_generation <= std::numeric_limits<std::uint32_t>::max() &&
+                                           std::floor(console_generation) == console_generation
+                                       ? static_cast<std::uint32_t>(console_generation) : 0;
     snapshot_.reinstall_needed = flag(state, "reinstall_needed", false);
     if (s == "stopped") // Discord ended the session for good: say why, not a spinner
     {
@@ -1793,7 +1809,21 @@ void Client::poll_state()
     snapshot_.login_browser = s == "browser";
     if (s == "browser" || s == "ready") browser_error_.clear();
     snapshot_.login_qr = text(state, "qr");
-    snapshot_.login_note = browser_error_.empty() ? text(state, "note") : browser_error_;
+    key_error_ = text(state, "key_error");
+    const bool has_key = !hui::ps5::core_key().empty();
+    snapshot_.login_key_problem = s == "login" && snapshot_.login_qr.empty() &&
+                                  (!has_key || !key_error_.empty());
+    // A key error is stale once the key works (a QR arrived); other login errors stay.
+    if (!snapshot_.login_qr.empty() && has_key && key_error_.empty() &&
+        (browser_error_.rfind("No core key", 0) == 0 || browser_error_.find("core rejected app key") != std::string::npos))
+        browser_error_.clear();
+    std::string login_note = browser_error_.empty() ? text(state, "note") : browser_error_;
+    if (snapshot_.login_key_problem)
+        login_note = !has_key ? login_failure(false, key_error_, 200, "")
+                              : "Core key: " + short_key_error(key_error_);
+    if (login_note != snapshot_.login_note && (snapshot_.login_key_problem || !browser_error_.empty()))
+        hui::sys::log("[CLIENT] login: %s", login_note.c_str());
+    snapshot_.login_note = std::move(login_note);
     snapshot_.login_qr_size = clamp_num(num(state, "qr_size", 0.0), 0);
     snapshot_.status_message.clear();
     snapshot_.reconnect_attempt = clamp_num(num(state, "attempt", 0.0), 0);
@@ -1840,6 +1870,8 @@ void Client::poll_chat()
             Snapshot fresh;
             fresh.connection = snapshot_.connection;
             fresh.reinstall_needed = snapshot_.reinstall_needed;
+            fresh.console_user = snapshot_.console_user;
+            fresh.console_generation = snapshot_.console_generation;
             snapshot_ = std::move(fresh);
             prefetched_ = false;
             events_next_ = -1;
@@ -1946,13 +1978,25 @@ void Client::poll_voice()
             voice.pair_user = text(v["broadcast"], "pair_user");
             voice.pair_since = clamp_num<std::int64_t>(num(v["broadcast"], "pair_since", 0.0), 0);
             voice.rp_use = text(v["broadcast"], "use");
+            voice.broadcast_notice = text(v["broadcast"], "notice");
+            if (v["broadcast"].contains("dummy") && v["broadcast"]["dummy"].is_object())
+            {
+                const json &d = v["broadcast"]["dummy"];
+                voice.rp_dummy.exists = flag(d, "exists", false);
+                voice.rp_dummy.activated = flag(d, "activated", false);
+                voice.rp_dummy.paired = flag(d, "paired", false);
+                voice.rp_dummy.in_use = flag(d, "in_use", false);
+                voice.rp_dummy.active = flag(d, "active", false);
+                voice.rp_dummy.id = text(d, "id");
+            }
             if (v["broadcast"].contains("users") && v["broadcast"]["users"].is_array())
                 for (const json &u : v["broadcast"]["users"])
                     if (u.is_object())
                         voice.rp_users.push_back({text(u, "id"), text(u, "name"), flag(u, "account", false),
                                                   flag(u, "paired", false), flag(u, "on_screen", false),
                                                   text(u, "console"),
-                                                  clamp_num<std::int64_t>(num(u, "since", 0.0), 0)});
+                                                  clamp_num<std::int64_t>(num(u, "since", 0.0), 0),
+                                                  flag(u, "dummy", false)});
         }
         if (v.contains("prefs") && v["prefs"].is_object())
         {
@@ -1960,6 +2004,8 @@ void Client::poll_voice()
             Prefs &prefs = snapshot_.prefs;
             prefs.golive_quality = clamp_num(num(p, "golive_quality", 0.0), 0, 0, 3);
             prefs.golive_method = clamp_num(num(p, "golive_method", 0.0), 0, 0, 1);
+            prefs.golive_h265 = clamp_num(num(p, "golive_h265", 0.0), 0, 0, 1);
+            prefs.golive_rp_hevc = clamp_num(num(p, "golive_rp_hevc", 1.0), 1, 0, 1);
             prefs.golive_bitrate = clamp_num(num(p, "golive_bitrate", 0.0), 0, 0, 19);
             prefs.mic_gain = clamp_num(num(p, "mic_gain", 5.0), 5, 0, 10);
             prefs.mic_sensitivity = clamp_num(num(p, "mic_sensitivity", 5.0), 5, 0, 10);
@@ -2292,12 +2338,11 @@ void Client::handle(const Request &request)
         const bool restart = request.kind == Request::Kind::qr_restart;
         const Reply reply = http(port_, "POST", restart ? "/api/qr-restart" :
                                  cancel ? "/api/browser-cancel" : "/api/browser-login", "{}");
-        if (reply.status == 409)
-            browser_error_ = "Browser login is not available right now. Try again in a moment.";
-        else if (reply.status != 200 && reply.status != 202)
-            browser_error_ = restart ? "Could not restart QR login. Try again."
-                            : cancel ? "Could not cancel browser login. Try again."
-                                    : "Could not start browser login. Check elfldr, then try again.";
+        if (reply.status != 200 && reply.status != 202)
+        {
+            browser_error_ = login_failure(!hui::ps5::core_key().empty(), key_error_, reply.status, reply.body);
+            hui::sys::log("[CLIENT] login: %s", browser_error_.c_str());
+        }
         poll_state();
         break;
     }

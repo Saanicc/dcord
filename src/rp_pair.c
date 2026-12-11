@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Remote Play pairings (rp_pair.h). Per console user, in DATA_DIR:
-//   remoteplay-<user>.bin  the ChiakiRegisteredHost (keys; 0600, never logged)
+//   remoteplay-<user>.bin  the ChiakiRegisteredHost (keys; 0600, never logged), always under
+//                          the paired user's own uid (including the managed dummy; never remapped)
 //   remoteplay-<user>.txt  the console's name, the user's name, when (unix seconds)
-//   remoteplay-use         the user Go Live runs as, in hex
-// The first pairing (remoteplay.bin/.txt, one per console) moves to its user on first use.
+//   remoteplay-use         the capture uid Go Live runs as, in hex (distinct from the Discord
+//                          account owner; may hold the managed dummy uid explicitly)
+// The first pairing (remoteplay.bin/.txt, one per console) moves to its real owner on first use.
 #include "rp_pair.h"
+#include "console_user.h"
 
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
+#include "console_user.h"
 #include "log.h"
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -46,7 +51,7 @@ static void path(char *out, size_t cap, int32_t user, const char *ext)
     snprintf(out, cap, "%s/remoteplay-%08x.%s", dir, (unsigned)user, ext);
 }
 
-__attribute__((unused)) static int exists(const char *p) // the console's half only
+static int exists(const char *p) // works on both host and console
 {
     FILE *f = fopen(p, "rb"); // access() refuses payloads on the console
     if (f)
@@ -74,6 +79,8 @@ __attribute__((unused)) static void read_info(const char *p, char console[64], c
 
 static int32_t read_use(void)
 {
+    if (!dir[0])
+        return -1;
     char p[256];
     snprintf(p, sizeof p, "%s/remoteplay-use", dir);
     FILE *f = fopen(p, "r");
@@ -86,6 +93,8 @@ static int32_t read_use(void)
 
 static int write_use(int32_t user)
 {
+    if (!dir[0])
+        return -1;
     char p[256];
     snprintf(p, sizeof p, "%s/remoteplay-use", dir);
     if (user < 0)
@@ -97,8 +106,90 @@ static int write_use(int32_t user)
     return fclose(f);
 }
 
+int rp_is_paired(int32_t user)
+{
+    if (!dir[0] || user < 0)
+        return 0;
+    char p[256];
+    path(p, sizeof p, user, "bin");
+    return exists(p);
+}
+
+int rp_use(int32_t user)
+{
+    if (!rp_is_paired(user))
+        return -1;
+    LOG("remote play: Go Live runs as user %#x%s", (unsigned)user, console_is_dummy(user) ? " (dummy)" : "");
+    return write_use(user);
+}
+
+int32_t rp_used(void)
+{
+    if (!dir[0])
+        return -1;
+    int32_t use = read_use();
+    if (rp_is_paired(use))
+        return use;
+    // Nobody explicitly chosen: effective real user if paired, else any paired non-dummy.
+    // The managed dummy is only selected explicitly via remoteplay-use.
+    rp_user users[RP_MAX_USERS];
+    int n = rp_users(users, RP_MAX_USERS);
+    int32_t fg = console_effective_user(), any = -1;
+    for (int i = 0; i < n; i++) {
+        if (!users[i].paired || console_is_dummy(users[i].id))
+            continue;
+        if (users[i].id == fg)
+            return fg;
+        if (any < 0)
+            any = users[i].id;
+    }
+    return any;
+}
+
+const char *rp_zero_account_error(int32_t user)
+{
+    if (console_is_dummy(user))
+        return "The dummy user (" CONSOLE_DUMMY_NAME
+               ") must be activated (offline activation) and the console rebooted.";
+    return "This console user has no PSN account id: sign in to PSN once on it.";
+}
+
+int rp_save_pairing(int32_t user, const void *host, size_t size, const char *console_name, const char *user_name)
+{
+    if (!dir[0] || user < 0 || !host || size == 0)
+        return -1;
+    char bin[256], tmp[300], txt[256];
+    path(bin, sizeof bin, user, "bin");
+    path(txt, sizeof txt, user, "txt");
+    snprintf(tmp, sizeof tmp, "%s.new", bin);
+    FILE *f = fopen(tmp, "wb");
+    int ok = f && fwrite(host, size, 1, f) == 1;
+    if (f)
+        ok &= fclose(f) == 0;
+    if (ok) {
+        chmod(tmp, 0600);
+        ok = rename(tmp, bin) == 0;
+    }
+    if (!ok) {
+        remove(tmp);
+        return -1;
+    }
+    FILE *t = fopen(txt, "w");
+    if (t) {
+        fprintf(t, "%.63s\n%.63s\n%lld\n", console_name ? console_name : "", user_name ? user_name : "",
+                (long long)time(NULL));
+        fclose(t);
+    }
+    // First pairing, or explicit dummy pairing, becomes the stored Go Live capture choice.
+    if ((read_use() < 0 || console_is_dummy(user)) && write_use(user) != 0)
+        return -1;
+    return 0;
+}
+
 int rp_unpair(int32_t user)
 {
+    if (!dir[0] || user < 0)
+        return -1;
     char p[256];
     path(p, sizeof p, user, "bin");
     int r = remove(p);
@@ -121,7 +212,7 @@ int rp_users(rp_user *out, int max)
 
 int32_t rp_foreground(void)
 {
-    return -1;
+    return console_foreground_raw();
 }
 
 int rp_pair(int32_t user, const char *pin)
@@ -132,24 +223,19 @@ int rp_pair(int32_t user, const char *pin)
     return -1;
 }
 
-int rp_use(int32_t user)
+int rp_load_user(int32_t user, void *host, size_t size, uint64_t *account, int *foreground)
 {
     (void)user;
-    return -1;
-}
-
-int32_t rp_used(void)
-{
-    return -1;
-}
-
-int rp_load(void *host, size_t size, uint64_t *account, int *foreground)
-{
     (void)host;
     (void)size;
     (void)account;
     (void)foreground;
     return -1;
+}
+
+int rp_load(void *host, size_t size, uint64_t *account, int *foreground)
+{
+    return rp_load_user(rp_used(), host, size, account, foreground);
 }
 
 int rp_chiaki_ready(void)
@@ -159,13 +245,11 @@ int rp_chiaki_ready(void)
 #else
 
 #include <dlfcn.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <chiaki/regist.h>
 
 int sceUserServiceInitialize(void *);
-int sceUserServiceGetForegroundUser(int32_t *);
 int sceUserServiceGetUserName(int32_t, char *, size_t);
 
 int rp_chiaki_ready(void)
@@ -202,9 +286,7 @@ static void *user_lib(void)
 
 int32_t rp_foreground(void)
 {
-    user_lib();
-    int32_t user = -1;
-    return sceUserServiceGetForegroundUser(&user) == 0 ? user : -1;
+    return console_foreground_raw();
 }
 
 static uint64_t account_of(int32_t user)
@@ -230,14 +312,16 @@ static void migrate(const int32_t *ids, int n)
     char console[64], user[64];
     long long since;
     read_info(old_txt, console, user, &since);
-    int32_t owner = rp_foreground();
+    int32_t owner = console_effective_user();
     for (int i = 0; i < n; i++) {
+        if (console_is_dummy(ids[i]))
+            continue;
         char name[64] = "";
         sceUserServiceGetUserName(ids[i], name, sizeof name);
         if (user[0] && strcmp(name, user) == 0)
             owner = ids[i];
     }
-    if (owner < 0)
+    if (owner < 0 || console_is_dummy(owner))
         return;
     char bin[256], txt[256];
     path(bin, sizeof bin, owner, "bin");
@@ -281,39 +365,8 @@ int rp_users(rp_user *out, int max)
     return k;
 }
 
-int32_t rp_used(void)
+int rp_load_user(int32_t user, void *host, size_t size, uint64_t *account, int *foreground)
 {
-    char p[256];
-    int32_t use = read_use();
-    path(p, sizeof p, use, "bin");
-    if (use >= 0 && exists(p))
-        return use;
-    rp_user users[RP_MAX_USERS]; // nobody chosen: the user on screen if paired, else any paired
-    int n = rp_users(users, RP_MAX_USERS);
-    int32_t fg = rp_foreground(), any = -1;
-    for (int i = 0; i < n; i++)
-        if (users[i].paired) {
-            if (users[i].id == fg)
-                return fg;
-            if (any < 0)
-                any = users[i].id;
-        }
-    return any;
-}
-
-int rp_use(int32_t user)
-{
-    char p[256];
-    path(p, sizeof p, user, "bin");
-    if (!exists(p))
-        return -1;
-    LOG("remote play: Go Live runs as user %#x", (unsigned)user);
-    return write_use(user);
-}
-
-int rp_load(void *host, size_t size, uint64_t *account, int *foreground)
-{
-    int32_t user = rp_used();
     if (user < 0)
         return -1;
     char p[256];
@@ -325,8 +378,13 @@ int rp_load(void *host, size_t size, uint64_t *account, int *foreground)
     if (got != 1)
         return -1;
     *account = account_of(user);
-    *foreground = user == rp_foreground();
+    *foreground = !console_is_dummy(user) && user == rp_foreground();
     return 0;
+}
+
+int rp_load(void *host, size_t size, uint64_t *account, int *foreground)
+{
+    return rp_load_user(rp_used(), host, size, account, foreground);
 }
 
 // ---- pairing ------------------------------------------------------------------------
@@ -374,6 +432,14 @@ static void *pair_main(void *arg)
     pair_job job = *(pair_job *)arg;
     free(arg);
     const char *why = NULL;
+    uint64_t id = account_of(job.user);
+    LOG("remote play: pairing user %#x, account id %s", (unsigned)job.user, id ? "present" : "missing");
+    if (!id) {
+        why = rp_zero_account_error(job.user);
+        LOG("remote play: pairing failed: %s", why);
+        set_pair("error", why);
+        return NULL;
+    }
     int made_pin = job.pin == 0;
     if (made_pin && !(job.pin = system_pin())) {
         set_pair("need_pin", "Open Settings > System > Remote Play > Link Device on the PS5 and enter its PIN.");
@@ -381,8 +447,6 @@ static void *pair_main(void *arg)
     }
     char name[64] = "";
     sceUserServiceGetUserName(job.user, name, sizeof name);
-    uint64_t id = account_of(job.user);
-    LOG("remote play: pairing user %#x, account id %s", (unsigned)job.user, id ? "present" : "missing");
     static ChiakiLog log;
     chiaki_log_init(&log, CHIAKI_LOG_ERROR | CHIAKI_LOG_WARNING, chiaki_log_cb, NULL);
     ChiakiRegistInfo info;
@@ -394,9 +458,7 @@ static void *pair_main(void *arg)
         info.psn_account_id[i] = (uint8_t)(id >> (8 * i));
     ChiakiRegist regist;
     regist_done = 0;
-    if (!id)
-        why = "This console user has no PSN account id: sign in to PSN once on it.";
-    else if (chiaki_regist_start(&regist, &log, &info, regist_cb, NULL) != CHIAKI_ERR_SUCCESS)
+    if (chiaki_regist_start(&regist, &log, &info, regist_cb, NULL) != CHIAKI_ERR_SUCCESS)
         why = "Pairing could not start.";
     else {
         for (int i = 0; i < 300 && !regist_done; i++) // 30 s
@@ -410,27 +472,8 @@ static void *pair_main(void *arg)
     }
     if (made_pin && notify_pin_error)
         notify_pin_error(1); // close the console's pairing window again
-    if (!why) { // write it whole, then move it into place
-        char bin[256], tmp[300], txt[256];
-        path(bin, sizeof bin, job.user, "bin");
-        path(txt, sizeof txt, job.user, "txt");
-        snprintf(tmp, sizeof tmp, "%s.new", bin);
-        FILE *f = fopen(tmp, "wb");
-        int ok = f && fwrite(&regist_host, sizeof regist_host, 1, f) == 1;
-        if (f)
-            ok &= fclose(f) == 0;
-        if (ok) {
-            chmod(tmp, 0600);
-            ok = rename(tmp, bin) == 0;
-        }
-        FILE *t = ok ? fopen(txt, "w") : NULL;
-        if (t) {
-            fprintf(t, "%.63s\n%.63s\n%lld\n", regist_host.server_nickname, name, (long long)time(NULL));
-            fclose(t);
-        }
-        if (ok && read_use() < 0)
-            write_use(job.user); // the first pairing is the one Go Live uses
-        if (!ok)
+    if (!why) { // write it whole under the target's own uid, then move it into place
+        if (rp_save_pairing(job.user, &regist_host, sizeof regist_host, regist_host.server_nickname, name) != 0)
             why = "Could not save the pairing.";
         memset(&regist_host, 0, sizeof regist_host); // the keys stay only in the file
     }

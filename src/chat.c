@@ -70,6 +70,15 @@ void chat_token(char *out, size_t cap)
     pthread_mutex_unlock(&lock);
 }
 
+int chat_premium_type(void)
+{
+    pthread_mutex_lock(&lock);
+    const cJSON *v = cJSON_GetObjectItem(cJSON_GetObjectItem(tree, "me"), "premium_type");
+    const int premium = cJSON_IsNumber(v) && v->valuedouble == v->valueint ? v->valueint : -1;
+    pthread_mutex_unlock(&lock);
+    return premium;
+}
+
 static void copy(cJSON *dst, cJSON *src, const char *key)
 {
     cJSON *v = cJSON_GetObjectItem(src, key);

@@ -25,6 +25,7 @@
 #include "pcm_clients.h"
 #include "voice_relay.h"
 #include "mic_owner.h"
+#include "console_user.h"
 #include "overlay.h"
 #include "controller_voice.h"
 #include "notify.h"
@@ -38,8 +39,6 @@
 #ifdef __PROSPERO__
 int32_t sceShellCoreUtilGetUmmStatus(int32_t user, void *out8);
 int32_t sceShellCoreUtilSwitchMicMute(int32_t userId, int32_t mode);
-int sceUserServiceInitialize(void *params);
-int sceUserServiceGetForegroundUser(int32_t *user);
 #endif
 
 #define RMS_THRESHOLD 150 // speech frame RMS (DualSense mic: ~20-50 in quiet, hundreds+ in speech)
@@ -284,13 +283,18 @@ static int64_t relay_call_deadline, relay_next_check;
 static voice_relay_parser relay_parser, relay_sent_parser;
 static unsigned relay_status_flags;
 static mic_owner console_mic;
+static int console_mic_identity_known;
+static int32_t console_mic_user = -1;
+static uint32_t console_mic_identity_generation;
 static int app_control = -1;
-static uint32_t relay_generation;
+static uint32_t relay_generation, relay_identity_generation;
+static int32_t relay_identity_user = -1;
 static int app_framed;
 static voice_relay_parser app_parser, app_sent_parser;
 static uint8_t app_tx[32768];
 static size_t app_tx_len;
-static uint32_t app_generation;
+static uint32_t app_generation, app_identity_generation;
+static int32_t app_identity_user = -1;
 static int64_t app_level_next_ms;
 static int relay_control = -1, relay_discarding;
 static uint8_t relay_tx[32768];
@@ -698,10 +702,37 @@ static void relay_output_reset(void)
 
 static void console_mic_select(void)
 {
+    int32_t user;
+    uint32_t identity;
+    console_effective_snapshot(&user, &identity);
+    if (console_mic_identity_known &&
+        (user != console_mic_user || identity != console_mic_identity_generation)) {
+        // Same producer, new user: its queued old M frames must precede a close ACK.
+        // While waiting, neither those frames nor new capture can enter the encoder.
+        mic_owner_select(&console_mic, MIC_NONE);
+        if (input_owner == ROUTE_APP) {
+            const int stop = vad_on || audio_ok || start_ticket || req_count;
+            mic_state_reset();
+            if (stop) req_push(0);
+        }
+    }
+    console_mic_identity_known = 1;
+    console_mic_user = user;
+    console_mic_identity_generation = identity;
     unsigned target = mic_owner_pick(mic_wanted && input_owner == ROUTE_APP,
                                     audio_clients.app.fd >= 0 && app_framed,
                                     relay_client.fd >= 0 && !(relay_status_flags & 4));
     mic_owner_select(&console_mic, target);
+}
+
+// Pack the exact identity whose close/grant barrier console_mic_select established.
+static void console_identity_control(uint8_t control[12], int32_t *user, uint32_t *generation)
+{
+    *user = console_mic_user;
+    *generation = console_mic_identity_generation;
+    mic_owner_pack(control, console_mic.generation);
+    mic_owner_pack(control + 4, (uint32_t)*user);
+    mic_owner_pack(control + 8, *generation);
 }
 
 static void relay_controls(void)
@@ -710,10 +741,14 @@ static void relay_controls(void)
     if (relay_client.fd < 0) return;
     int flags = (attached && !deaf && output_owner == ROUTE_APP && output_fd == relay_client.fd ? 1 : 0)
               | (attached && !mute && !system_mute && !deaf && input_owner == ROUTE_APP && input_fd == relay_client.fd && mic_owner_granted(&console_mic, MIC_RELAY) ? 2 : 0);
-    uint8_t generation[4]; mic_owner_pack(generation, console_mic.generation);
-    if ((relay_control != flags || relay_generation != console_mic.generation) &&
-        relay_queue('C', (uint8_t)flags, generation, sizeof generation)) {
+    uint8_t control[12]; int32_t user; uint32_t identity;
+    console_identity_control(control, &user, &identity);
+    if ((relay_control != flags || relay_generation != console_mic.generation ||
+         relay_identity_user != user || relay_identity_generation != identity) &&
+        relay_queue('C', (uint8_t)flags, control, sizeof control)) {
         relay_generation = console_mic.generation;
+        relay_identity_user = user;
+        relay_identity_generation = identity;
         relay_control = flags;
     }
 }
@@ -734,6 +769,7 @@ static int relay_frame(void *context, uint8_t type, uint8_t flags, const uint8_t
         LOG("voice relay: S out=%d in=%d mic_unavailable=%d", flags & 1, !!(flags & 2), !!(flags & 4));
     } else if (type == 'M') {
         if (n & 1) return 0;
+        console_mic_select();
         relay_mic_bytes += n;
         if (!relay_discarding && mic_owner_granted(&console_mic, MIC_RELAY) && input_owner == ROUTE_APP && input_fd == relay_client.fd) {
             mic_push(data, n);
@@ -964,6 +1000,10 @@ static void check_pending_one(audio_pending *p)
         (console_mic.owner == MIC_APP || console_mic.waiting == MIC_APP)) {
         pending_drop(p); return;
     }
+    // Version admission precedes socket replacement and every route/mic change.
+    if (framed && send(p->fd, "OK", 2, RELAY_SEND_FLAGS) != 2) {
+        pending_drop(p); return;
+    }
     int one = 1;
     setsockopt(p->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (pcm_clients_take(&audio_clients, p->fd, p->role) < 0) {
@@ -1024,6 +1064,7 @@ static int app_frame(void *context, uint8_t type, uint8_t flags, const uint8_t *
         mic_owner_closed(&console_mic, MIC_APP, mic_owner_unpack(data));
     } else if (type == 'M') {
         if (n & 1) return 0;
+        console_mic_select();
         if (mic_owner_granted(&console_mic, MIC_APP) && input_owner == ROUTE_APP &&
             input_fd == audio_clients.app.fd) {
             mic_push(data, n);
@@ -1073,11 +1114,15 @@ static void app_controls(void)
     if (!app_framed) return;
     int flags = (attached && !deaf && output_owner == ROUTE_APP && output_fd == audio_clients.app.fd ? 1 : 0)
               | (mic_owner_granted(&console_mic, MIC_APP) ? 2 : 0);
-    uint8_t generation[4]; mic_owner_pack(generation, console_mic.generation);
-    if ((app_control != flags || app_generation != console_mic.generation) &&
-        app_queue('C', (uint8_t)flags, generation, sizeof generation)) {
+    uint8_t control[12]; int32_t user; uint32_t identity;
+    console_identity_control(control, &user, &identity);
+    if ((app_control != flags || app_generation != console_mic.generation ||
+         app_identity_user != user || app_identity_generation != identity) &&
+        app_queue('C', (uint8_t)flags, control, sizeof control)) {
         app_control = flags;
         app_generation = console_mic.generation;
+        app_identity_user = user;
+        app_identity_generation = identity;
     }
     app_flush();
 }
@@ -1652,13 +1697,11 @@ void vau_system_mute_end(void)
 
 int vau_system_mute_user(int32_t *user)
 {
-#ifdef __PROSPERO__
-    sceUserServiceInitialize(NULL);
-    return sceUserServiceGetForegroundUser(user);
-#else
-    *user = 0;
-    return system_mute_fg_hook ? system_mute_fg_hook(user) : 0;
+#ifndef __PROSPERO__
+    if (system_mute_fg_hook) return system_mute_fg_hook(user);
 #endif
+    *user = console_effective_user();
+    return *user >= 0 ? 0 : -1;
 }
 
 static int system_mute_get(int32_t user, int *muted)

@@ -17,7 +17,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "app_path.h"
 #include "chat.h"
+#include "console_user.h"
 #include "gateway.h"
 #include "log.h"
 #include "data_paths.h"
@@ -46,12 +48,10 @@
 
 #ifdef __PROSPERO__
 #define DATA_DIR "/data/dcord"
-#define APP_DIR "/data/homebrew/PPSA99072" // the app's /app0: where it reads the core key
 int sceKernelSetProcessName(const char *name);
 #include <ps5/klog.h>
 #else
 #define DATA_DIR "."
-#define APP_DIR "."
 #endif
 // The session is kept encrypted to this console (browser_storage.c session_save).
 // One per console user (token-<user>): each signs in to their own Discord account, and the
@@ -245,7 +245,8 @@ static void *watch_user(void *arg)
     (void)arg;
     for (;;) {
         sleep(2);
-        check_user(rp_foreground());
+        console_user_poll();
+        check_user(console_effective_user());
         web_app_close_tick();
     }
     return NULL;
@@ -383,13 +384,14 @@ static int init_core_subsystems(void)
         return -1;
     }
     BOOT_STEP("random ok");
-    if (core_key_make(APP_DIR, raw) != 0)
-        LOG("control: cannot write %s/control.key (errno %d): the app cannot reach the core", APP_DIR, errno);
+    app_path_refresh();
+    if (core_key_make(app_dir(), raw) != 0)
+        LOG("control: cannot write %s/control.key (errno %d): the app cannot reach the core", app_dir(), errno);
     BOOT_STEP("key written");
     voice_init(DATA_DIR);
     cv_init();
     rp_init(DATA_DIR);
-    hs_init(DATA_DIR, APP_DIR "/firmware"); // the adapter firmware ships in the app
+    hs_init(DATA_DIR, app_file("firmware")); // the adapter firmware ships in the app
     usb_headset_init();
     ga_tv_start(DATA_DIR); // marker recovery waits until app startup is past
     overlay_init(); // the in-game overlay's feed (overlay/)
@@ -430,7 +432,8 @@ int main(void)
     // freeze comes from stale registered metadata; the check below requests reinstall.
     if (log_init(DATA_DIR "/logs", NULL) != 0)
         LOG("logs: file sink or app log copying unavailable");
-    status_reinstall_init("/user/appmeta/PPSA99072/param.json", APP_DIR "/sce_sys/param.json", migrated & DATA_MIGRATED);
+    app_path_refresh();
+    status_reinstall_init("/user/appmeta/PPSA99072/param.json", app_file("sce_sys/param.json"), migrated & DATA_MIGRATED);
     if (migrated & DATA_MIGRATED)
         LOG("data: moved /data/ps5-discord to %s", DATA_DIR);
     if ((migrated & DATA_BOTH_EXIST) && !(migrated & DATA_COPY_FAILED))
@@ -439,7 +442,8 @@ int main(void)
         LOG("data: rollback snapshot copy incomplete; continuing with %s; will retry (rollback disabled)", DATA_DIR);
     if (migrated & DATA_COPIED)
         LOG("data: real /data/ps5-discord rollback snapshot ready");
-    (void)data_cleanup(DATA_DIR, "/data/ps5-discord-probe", "/data/discord-overlay-poc", APP_DIR "/assets");
+    if (app_path_resolved())
+        (void)data_cleanup(DATA_DIR, "/data/ps5-discord-probe", "/data/discord-overlay-poc", app_file("assets"));
 #else
     if (log_init(DATA_DIR "/logs", NULL) != 0)
         LOG("logs: file sink unavailable");
@@ -452,7 +456,9 @@ int main(void)
 #ifdef __PROSPERO__
     // Before the app is served: a swap a power cut ended is finished first.
     update_set_rollback_ready(data_rollback_ready(migrated));
-    update_init(APP_DIR, "/data/homebrew/.PPSA99072.update", DATA_DIR "/update-bad");
+    // ponytail: the updater still swaps only /data/homebrew installs; other folders refuse in
+    // web.c until it can bind its install/staging pair safely (follow-up).
+    update_init("/data/homebrew/PPSA99072", "/data/homebrew/.PPSA99072.update", DATA_DIR "/update-bad");
     BOOT_STEP("updater ready");
 #endif
     // Requests only once TLS, voice and Go Live are set up (the port is ours already).
@@ -467,18 +473,43 @@ int main(void)
     // Started before anyone signed in to the console (elfldr at boot): wait for them, or
     // their sign-in would be read from token-ffffffff. A minute, in case nobody ever shows.
 #ifdef __PROSPERO__
-    for (int i = 0; i < 60 && rp_foreground() < 0; i++)
+    int wait_for_real = 0;
+    console_user_poll();
+    for (int i = 0; i < 60 && console_effective_user() < 0; i++) {
+        if (console_is_dummy(console_foreground_raw())) {
+            wait_for_real = 1;
+            status_note("Switch back to your console user to start Dcord.");
+        }
         sleep(1);
+        console_user_poll();
+    }
 #endif
     BOOT_STEP("console user known");
     pthread_t watcher;
-    if (pthread_create(&watcher, NULL, watch_user, NULL) == 0)
-        pthread_detach(watcher);
+    if (pthread_create(&watcher, NULL, watch_user, NULL) != 0) {
+        LOG("console user: could not start watcher thread");
+        log_flush(500);
+        _exit(1);
+    }
+    pthread_detach(watcher);
     for (;;) {
+        int32_t user = console_effective_user();
+#ifdef __PROSPERO__
+        // A dummy-first boot has no Discord owner. Keep serving the app while
+        // waiting, without migrating a token or preferences into the dummy.
+        while (user < 0 && (wait_for_real || console_is_dummy(console_foreground_raw()))) {
+            wait_for_real = 1;
+            status_note("Switch back to your console user to start Dcord.");
+            sleep(1);
+            user = console_effective_user();
+        }
+        if (wait_for_real) status_note(NULL);
+        wait_for_real = 0;
+#endif
         // Every account switch and fresh sign-in, including a rejected token's retry.
         // Gateway reconnects stay inside gateway_run and keep this generation.
         status_session_begin();
-        use_user(rp_foreground());
+        use_user(user);
         gateway_switch(0);
         int code = GATEWAY_SWITCH;
         if (read_token(token, sizeof token) == 0 || login(token, sizeof token) == 0) {

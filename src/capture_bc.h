@@ -8,6 +8,7 @@
 
 typedef struct {
     int width, height, fps, bitrate;  // what to ask the encoder for
+    int h265;                        // actual codec selected before Discord negotiation
     int (*keep_going)(void);          // 0: end Go Live (checked every 100 ms)
     void (*video)(const uint8_t *annexb, size_t n, int keyframe); // the sink's, copy and return
     void (*audio)(const uint8_t *opus, size_t n);
@@ -30,3 +31,11 @@ void capture_set_timeouts(int connect_ms, int stop_ms);
 
 // Independent first-picture, streaming-progress and recovery budgets (milliseconds).
 void capture_set_media_timeouts(int first_ms, int progress_ms, int recover_ms);
+
+// Direct core firmware detection; zero when unavailable. Never launches a helper.
+uint32_t capture_firmware(void);
+#ifndef __PROSPERO__
+// Host-only overrides for kernel/sysctl detection paths.
+uint32_t capture_kernel_firmware(void);
+int capture_sdk_firmware(uint32_t *sdk, size_t *size);
+#endif

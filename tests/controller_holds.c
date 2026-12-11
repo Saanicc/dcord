@@ -38,6 +38,13 @@ static int test_socket(int, int, int);
 static int test_clock_gettime(clockid_t, struct timespec *);
 static int test_usleep(useconds_t);
 static int test_join(pthread_t, void **);
+// The install folder resolver is tested in tests/app_path.c; here only the asset name matters.
+static const char *app_asset(const char *name)
+{
+    static char path[256];
+    snprintf(path, sizeof path, "/app/assets/%s", name);
+    return path;
+}
 #define __PROSPERO__ 1
 #define sockaddr_in test_sockaddr_in
 #define open test_open
@@ -60,7 +67,7 @@ static char worker_path[512];
 static int test_open(const char *path, int flags, ...)
 {
     if (!strcmp(path, WORKER_LOCK)) { errno = ENOENT; return -1; }
-    assert(!strcmp(path, WORKER));
+    assert(!strcmp(path, "/app/assets/controller-audio.elf"));
     assert((flags & (O_NONBLOCK | O_NOFOLLOW)) == (O_NONBLOCK | O_NOFOLLOW));
     ++worker_opens;
     if (cancel_launch) {

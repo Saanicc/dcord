@@ -44,7 +44,7 @@ int rtcp_parse_nacks(const uint8_t *p, size_t len, uint32_t ssrc, rtcp_stats *st
 #define VOICE_VIDEO_MTU 1200
 #define VOICE_RTX_PACKETS 1024
 typedef struct {
-    uint8_t payload[VOICE_VIDEO_MTU + 2]; // FU-A adds two bytes to the fragment's data
+    uint8_t payload[VOICE_VIDEO_MTU + 3]; // H.265 FU adds three bytes to the fragment data
     uint16_t len, seq;
     uint32_t ts;
     int marker;
@@ -98,4 +98,9 @@ const uint8_t *h264_next_nal(const uint8_t *b, size_t n, size_t *pos, size_t *le
 // fragments (mtu + 2 bytes each). emit gets each payload and whether it ends the unit
 // (the RTP marker); the buffer is valid during the call only.
 void h264_packetize(const uint8_t *au, size_t n, size_t mtu,
+                    void (*emit)(void *user, const uint8_t *payload, size_t len, int marker), void *user);
+
+// RFC 7798: single NAL or FU type 49 (two-byte payload header + FU header).
+// mtu bounds fragment data, excluding the three-byte FU header (as for H.264 above).
+void h265_packetize(const uint8_t *au, size_t n, size_t mtu,
                     void (*emit)(void *user, const uint8_t *payload, size_t len, int marker), void *user);

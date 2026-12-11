@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // dcord-capture.elf: the wireless Go Live backend's helper. It borrows the console's own
-// hardware H.264 encoder (Avcap2) through calls made inside SceRemotePlay, with the sequence
-// the PoC (ps5-encoder-poc, tools/encoder-probe/capture_record.c) proved on the console, and
+// hardware H.264 encoder (Avcap2) directly from this process. Sequence, record layouts and
+// ResourceArbitrator NIDs from ProsperoSunshine (github.com/Darkatek7/ProsperoSunshine),
+// GPL-3.0-only, commit c324e5d. It
 // sends the video over a loopback socket to the core (src/capture_bc.c, protocol in
 // src/capture_proto.h). It starts no Remote Play client session, takes no controller and
 // changes no display setting. Video only: the core captures the game's sound itself.
 //
-// Process model (as the PoC): the main process is a small supervisor; the work runs in a forked
-// child on a 2 MiB thread stack. The supervisor's watchdog asks the child to clean up after 15 s
-// without progress and kills only the child after 25 s. There is no total duration: Go Live is
-// open-ended, the core ends it by a CAP_STOP or by closing the socket.
+// Keep SDK calls in the loader's original process: fork invalidates its kernel helpers.
+// Capture runs on a 2 MiB thread stack; a second thread requests cleanup after 15 s idle
+// and exits the process after 25 s. Go Live has no total duration; CAP_STOP or EOF ends it.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -23,19 +23,15 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
-#include <sys/wait.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "capture_proto.h"
-#include "inject.h"
-#include "inject_broker.h"
 #include "h264_timing.h"
 #ifdef SL_PS5
 #include <sys/sysctl.h>
@@ -61,9 +57,6 @@ int sceKernelSetProcessName(const char *name); // the SDK's kernel header does n
 #define ALLOW_MODE_40 0
 #endif
 #define FRAME_CAP 0x100000u
-#define READ_META_OFF 0x300u
-#define READ_META_LEN 0x300u // up to base + 0x600 (arbitrator state string)
-#define FEATURE 12u
 #ifndef START_WAIT_MS
 #define START_WAIT_MS CAP_STARTUP_MS
 #endif
@@ -89,24 +82,20 @@ int sceKernelSetProcessName(const char *name); // the SDK's kernel header does n
 #endif
 
 enum function {
-    INITIALIZE, TERMINATE, MODE, ENABLE_SCAN, OPEN_VIDEO, START, STOP, CLOSE, BITRATE_SET, HEADERS,
-    KEYFRAME, READ_VIDEO, SET_CALLBACK, CHANGE_STATE, CLEAR_CALLBACK, REMOTE_GETPID, REMOTE_MALLOC,
-    REMOTE_FREE, AVCAP2_STATUS, AVCAP2_QUERY, AVCAP2_STREAM_BUFFER, REMOTE_MEMSET, FUNCTION_COUNT
+    INITIALIZE, TERMINATE, MODE, OPEN_VIDEO, START, STOP, CLOSE, HEADERS, KEYFRAME, READ_VIDEO,
+    RA_REGISTER, RA_UNREGISTER, RA_REQUEST, RA_LIST, READ_VIDEO2, RESERVE_MEMORY, FREE_MEMORY, FUNCTION_COUNT
 };
 static const char *const symbols[FUNCTION_COUNT] = {
-    "sceAvcap2Initialize", "sceAvcap2Terminate", "sceAvcap2GetVideoOutMode",
-    "sceAvcap2EnableScanInEncode", "sceAvcap2OpenVideo", "sceAvcap2Start", "sceAvcap2Stop",
-    "sceAvcap2Close", "sceAvcap2SetVideoBitrate", "sceAvcap2GetNonVclNalUnitStream",
-    "sceAvcap2RequestKeyFrame", "sceAvcap2ReadVideo", "sceResourceArbitratorSetCallback",
-    "sceResourceArbitratorChangeState", "sceResourceArbitratorClearCallback", "getpid", "malloc", "free",
-    "avcap2 status", "avcap2 query", "avcap2 stream buffer", "memset"
+    "Initialize", "Terminate", "GetVideoOutMode", "OpenVideo", "Start", "Stop", "Close",
+    "GetNonVclNalUnitStream", "RequestKeyFrame", "ReadVideo", "RA register", "RA unregister", "RA request", "RA list", "ReadVideo2", "reserve encoder memory", "free encoder memory"
 };
 
-struct progress { _Atomic int function, target; _Atomic uint64_t heartbeat_ms; };
-static struct progress *progress;
+struct progress { _Atomic int function; _Atomic uint64_t heartbeat_ms; };
+static struct progress progress;
 static _Atomic int quit;
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal cancellation must be lock-free");
-static FILE *log_file;
+static pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int watchdog_stop;
 
 static uint64_t now_ms(void)
 {
@@ -117,7 +106,7 @@ static uint64_t now_ms(void)
 
 static void beat(void)
 {
-    if (progress) atomic_store(&progress->heartbeat_ms, now_ms());
+    atomic_store(&progress.heartbeat_ms, now_ms());
 }
 
 #define LOG_LIMIT (1024u * 1024u)
@@ -127,50 +116,69 @@ static void beat(void)
 
 static FILE *log_open(void)
 {
-    int fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    int fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (fd < 0) return NULL;
     FILE *file = fdopen(fd, "a");
     if (!file) close(fd);
     return file;
 }
 
-static void log_write(const char *line)
+// The mutex covers the local file's lifetime; flock also serializes other processes.
+static void log_write_locked(const char *line, int best_effort)
 {
-    // Independent open descriptions are required: flock on a fork-inherited fd does not serialize.
-    int lock_fd = open(LOG_PATH ".lock", O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+    int lock_fd = open(LOG_PATH ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (lock_fd < 0) return;
-    if (flock(lock_fd, LOCK_EX)) { close(lock_fd); return; }
-    if (log_file) fclose(log_file);
-    log_file = log_open();
-    if (log_file) {
+    int rc;
+    do { rc = flock(lock_fd, LOCK_EX | (best_effort ? LOCK_NB : 0)); }
+    while (rc && errno == EINTR && !best_effort);
+    if (rc) { close(lock_fd); return; }
+    FILE *file = log_open();
+    if (file) {
         struct stat st;
-        if (!fstat(fileno(log_file), &st) && st.st_size + (off_t)strlen(line) > LOG_LIMIT) {
-            if (!rename(LOG_PATH, LOG_PREV_PATH)) {
-                fclose(log_file);
-                log_file = log_open();
-            } else {
-                fclose(log_file);
-                log_file = NULL;
-            }
+        if (!fstat(fileno(file), &st) && st.st_size + (off_t)strlen(line) > LOG_LIMIT) {
+            int rotated = !rename(LOG_PATH, LOG_PREV_PATH);
+            fclose(file);
+            file = rotated ? log_open() : NULL;
         }
-        if (log_file) { fputs(line, log_file); fflush(log_file); }
+        if (file) { fputs(line, file); fclose(file); }
     }
     close(lock_fd);
 }
 
-static void log_line(const char *fmt, ...)
+static void log_write(const char *line)
 {
-    char line[512];
-    va_list ap;
-    va_start(ap, fmt);
+    if (pthread_mutex_lock(&log_mutex)) return;
+    log_write_locked(line, 0);
+    pthread_mutex_unlock(&log_mutex);
+}
+
+static void log_vline(int best_effort, const char *fmt, va_list ap)
+{
+    char line[512], entry[600];
     vsnprintf(line, sizeof line, fmt, ap);
-    va_end(ap);
-    char entry[600];
     snprintf(entry, sizeof entry, "[capture pid=%d ms=%llu] %s\n", getpid(), (unsigned long long)now_ms(), line);
+    if (best_effort) {
+        if (pthread_mutex_trylock(&log_mutex)) return;
+        log_write_locked(entry, 1);
+        pthread_mutex_unlock(&log_mutex);
+        return;
+    }
 #ifndef CAPTURE_QUIET
     fputs(entry, stderr);
 #endif
     log_write(entry);
+}
+
+static void log_line(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt); log_vline(0, fmt, ap); va_end(ap);
+}
+
+static void log_best_effort(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt); log_vline(1, fmt, ap); va_end(ap);
 }
 
 // ---- the socket to the core ---------------------------------------------------------------
@@ -199,15 +207,19 @@ static void net_close(void)
 }
 
 // Everything is sent whole or the connection counts as dead. Never blocks for ever: the
-// supervisor's watchdog would kill the worker mid-session otherwise.
+// watchdog would exit the process mid-session otherwise. After quit only the final error
+// gets a short send (a stream message would eat cleanup's grace window).
+#define FINAL_SEND_MS 200u
+static int final_send;
 static int net_send_raw(const uint8_t *p, size_t n)
 {
     uint64_t begin = now_ms();
     while (n && !net_dead) {
+        if (quit && !final_send) { net_dead = 1; break; }
         ssize_t w = send(net_fd, p, n, MSG_DONTWAIT | MSG_NOSIGNAL);
         if (w > 0) { p += w; n -= (size_t)w; beat(); continue; }
         if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { net_dead = 1; break; }
-        if (now_ms() - begin > SEND_STALL_MS) { log_line("socket send stalled"); net_dead = 1; break; }
+        if (now_ms() - begin > (quit ? FINAL_SEND_MS : SEND_STALL_MS)) { log_line("socket send stalled"); net_dead = 1; break; }
         struct pollfd pf = {.fd = net_fd, .events = POLLOUT};
         poll(&pf, 1, 50);
         beat();
@@ -244,10 +256,14 @@ static int net_state_flags(enum cap_state s, uint8_t flags, const char *text)
 
 static int net_state(enum cap_state s, const char *text)
 {
-    return net_state_flags(s, 0, text);
+    // The core must learn why capture ended (e.g. a failed cleanup) even after a quit.
+    final_send = s == CAP_ERROR;
+    int rc = net_state_flags(s, 0, text);
+    final_send = 0;
+    return rc;
 }
 
-struct start_req { uint32_t selector, fps_flag, bitrate, width, height, fps; };
+struct start_req { uint32_t selector, fps_flag, bitrate, width, height, fps, h265; };
 
 // What the core sent, if anything, without waiting. Returns when the socket has nothing more.
 // Only three messages exist and all are tiny; anything else ends the connection.
@@ -265,7 +281,8 @@ static void net_poll(struct start_req *start, int *got_start, int wait_ms)
         for (;;) {
             cap_header h;
             if (inbox_len < CAP_HEADER_BYTES) break;
-            if (cap_parse_header(inbox, &h) || h.flags || h.len > sizeof inbox - CAP_HEADER_BYTES) { net_dead = 1; return; }
+            if (cap_parse_header(inbox, &h) ||
+                (h.flags & ~(h.type == CAP_START ? CAP_START_H265 : 0)) || h.len > sizeof inbox - CAP_HEADER_BYTES) { net_dead = 1; return; }
             if (inbox_len < CAP_HEADER_BYTES + h.len) break;
             const uint8_t *p = inbox + CAP_HEADER_BYTES;
             if (h.type == CAP_STOP && !h.len) stop_requested = 1;
@@ -274,6 +291,7 @@ static void net_poll(struct start_req *start, int *got_start, int wait_ms)
                 start->selector = cap_get32(p), start->fps_flag = cap_get32(p + 4);
                 start->bitrate = cap_get32(p + 8), start->width = cap_get32(p + 12);
                 start->height = cap_get32(p + 16), start->fps = cap_get32(p + 20);
+                start->h265 = !!(h.flags & CAP_START_H265);
                 *got_start = 1;
             } else { net_dead = 1; return; }
             memmove(inbox, inbox + CAP_HEADER_BYTES + h.len, inbox_len - CAP_HEADER_BYTES - h.len);
@@ -368,12 +386,11 @@ static int net_connect(void)
     // (Nagle holding each frame's tail until the previous one was acknowledged). Send at once.
     int one = 1;
     (void)setsockopt(net_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    return net_send(CAP_HELLO, 0, hello, sizeof hello);
+    if (net_send(CAP_HELLO, 0, hello, sizeof hello)) { net_close(); return -1; }
+    return 0;
 }
 
 // ---- Annex-B checks (derived from the PoC's record_file.c) ---------------------------------
-
-static uint32_t le32(const uint8_t *p) { return cap_get32(p); }
 
 static int has_nal(const uint8_t *p, size_t n, unsigned type)
 {
@@ -387,190 +404,302 @@ static int annexb_ok(const uint8_t *p, size_t n)
     return n >= 4 && p[0] == 0 && p[1] == 0 && (p[2] == 1 || (n > 4 && p[2] == 0 && p[3] == 1));
 }
 
-// The real SPS/PPS from the encoder's header blob (SPS length at 0x10, bytes at 0x18; PPS
-// length at 0x98, bytes at 0xa0) as Annex-B, or -1. Nothing is guessed or hardcoded.
-static int headers_annexb(const uint8_t *h, size_t n, uint8_t *out, size_t cap, size_t *len)
+// The block carries 64-bit sizes; reject malformed lengths before copying any NAL.
+static int headers_annexb(const uint8_t *h, size_t n, uint8_t *out, size_t cap, size_t *len, int h265)
 {
-    if (n < 0xa4) return -1;
-    uint32_t sps = le32(h + 0x10), pps = le32(h + 0x98);
-    if (sps < 5 || sps > 128 || pps < 2 || pps > 128 || 0x18u + sps > n || 0xa0u + pps > n ||
-        (h[0x18] & 31) != 7 || (h[0xa0] & 31) != 8 || cap < 8u + sps + pps) return -1;
-    static const uint8_t prefix[] = {0, 0, 0, 1};
-    size_t m = 0;
-    memcpy(out + m, prefix, 4); m += 4;
-    memcpy(out + m, h + 0x18, sps); m += sps;
-    memcpy(out + m, prefix, 4); m += 4;
-    memcpy(out + m, h + 0xa0, pps); m += pps;
-    *len = m;
+    static const size_t orders[][3] = {{0x10, 0x98, 0x120}, {0x120, 0x10, 0x98}};
+    const size_t *order = orders[!!h265];
+    size_t used = 0;
+    if (n < 0x1a8) return -1;
+    for (unsigned i = 0; i < 3; i++) {
+        uint64_t count;
+        memcpy(&count, h + order[i], sizeof count);
+        if (count > 0x80 || (!h265 && i < 2 && count < (i ? 2u : 5u)) ||
+            (count && (cap < used || count + 4 > cap - used))) return -1;
+        if (h265 && count < 2) return -1;
+        if (!count) continue;
+        const uint8_t *nal = h + order[i] + 8;
+        if (h265 && ((nal[0] & 0x81) || (nal[1] & 0xf8) || !(nal[1] & 7) || (((unsigned)nal[0] >> 1) & 63u) != 32u + i)) return -1;
+        if (!h265 && i < 2 && (nal[0] & 31) != (i ? 8 : 7)) return -1;
+        memcpy(out + used, "\0\0\0\1", 4);
+        memcpy(out + used + 4, nal, (size_t)count);
+        used += (size_t)count + 4;
+    }
+    *len = used;
     return 0;
 }
 
-// ---- the capture session in SceRemotePlay --------------------------------------------------
+// ---- local encoder and arbitrator --------------------------------------------------------
 
-enum avcap_abi { ABI_NONE, ABI_V1, ABI_V2_BUFS, ABI_V2_PLAIN };
-struct buffers { uint8_t out1[0x20], out2[0x20]; };
-struct avcap_cache { uint32_t sdk, abi, bitrate_call; };
-static struct avcap_cache winner;
+#define RESOURCE 180
+#define RECORD_CAPACITY 0x300
+#define OPEN_BUSY 0x81950008u
+#define CAPTURE_STUCK 0xffffffffu
+#define START_LAYOUT_ERROR 0x80c78000u
+#define LAYOUT_CACHE_PATH CAP_DIR "/capture-layout"
+#ifndef RA_GRANT_MS
+#define RA_GRANT_MS 6000u
+#endif
+#ifndef OPEN_BUSY_MS
+#define OPEN_BUSY_MS 4000u
+#endif
+#ifndef OPEN_RETRY_US
+#define OPEN_RETRY_US 40000u
+#endif
+
+struct avcap_api {
+    int (*reg)(int, void *, void *);
+    int (*unreg)(int);
+    int (*request)(int, const char *, void *, int);
+    int (*list)(int32_t *);
+    int (*init)(void);
+    int (*terminate)(void);
+    int (*mode)(int *);
+    int (*open_video)(intptr_t *, const void *, uint8_t);
+    int (*start)(intptr_t);
+    int (*stop)(intptr_t);
+    int (*close)(intptr_t);
+    int (*headers)(intptr_t, void *);
+    int (*keyframe)(intptr_t);
+    int (*read)(intptr_t, void *, size_t, void *, uint32_t);
+    int (*read2)(intptr_t, void *, size_t, void *, uint32_t);
+    int (*reserve_memory)(const void *, void *, void *);
+    int (*free_memory)(void *, void *);
+};
+static struct avcap_api avcap;
 static uint32_t firmware_sdk;
-#define ABI_CACHE_PATH CAP_DIR "/capture-abi"
+static int api_state;
+static atomic_int granted, refused, revoked, refused_value;
+static const int layout_shifts[] = {0, 8, -0x18, -0x20, 0x10, -8, -0x10, 0x18, 0x20, -0x28, -0x30, -0x38, -0x40};
+struct layout_cache { uint32_t firmware; int32_t shift; };
+static struct layout_cache winner;
+static int have_winner;
+// Candidate budget belongs to Go Live, not each recovery. Busy repeats use the same candidate.
+static unsigned layout_attempts;
+// The layout that opened this session; saved only once a real picture (first IDR) came from it.
+static int opened_shift, opened_by_discovery;
 
 struct capture {
-    enum avcap_abi abi;
-    struct buffers bufs;
-    sl_inject ctx;
-    intptr_t fn[FUNCTION_COUNT];
-    uint64_t video, remote_frame, startup_deadline;
-    int startup_done, pausing, video_unknown;
-    int initialized, callback, arbitrator_running, video_open, video_start_attempted, cleanup, failed, cleanup_failed;
-    uint32_t output_mode, final_mode;
+    intptr_t video;
+    uint64_t startup_deadline;
+    int cleaning, had_grant, mode_valid;
+    int initialized, registered, requested, opened, started, cleanup_failed;
+    int has_memory;
+    uint8_t memory[0x40];
+    uint32_t output_mode, final_mode, last_mode;
 };
-
-// One result per session; the supervisor never conflates capture and cleanup.
 struct session_result {
     uint64_t begin_ms, last_video_ms;
     unsigned frames;
     uint32_t api_error, initial_mode, final_mode, stable_mode;
-    int cleanup_ok, transport_failed, paused_display;
+    int cleanup_ok, paused_display;
     char why[100];
 };
 static struct session_result segment;
 
-static int64_t remote(struct capture *c, enum function id, const uint64_t args[6])
-{
-    if (!c->cleanup) {
-        net_poll(NULL, &(int){1}, 0);
-        if (quit || net_dead || stop_requested || (!c->startup_done && now_ms() >= c->startup_deadline))
-            return SL_CALL_ERROR;
-    }
-    if (c->ctx.quarantined && !(c->cleanup && c->ctx.aborted_restored)) { c->failed = 1; return SL_CALL_ERROR; }
-    if (progress) progress->function = id + 1;
-    if (id != READ_VIDEO && (id != MODE || (!c->startup_done && !c->pausing))) log_line("calling %s", symbols[id]);
-    // Preserve the pinned borrowed LWP's general and extended CPU state across media calls.
-    int64_t rc = c->cleanup ? sl_inject_cleanup_call(&c->ctx, c->fn[id], args) :
-                            inj_call_fast(&c->ctx, c->fn[id], args, 1);
-    if (progress) progress->function = 0;
-    beat();
-    if (c->ctx.slow_call) log_line("%s took over 1 s; waited for its return (rc 0x%llx)", symbols[id], (unsigned long long)rc);
-    if (id != READ_VIDEO && (id != MODE || (!c->startup_done && !c->pausing))) log_line("%s returned 0x%llx", symbols[id], (unsigned long long)rc);
-    if (rc == SL_CALL_ERROR) {
-        log_line("transport failure in %s; stage=%s quarantined=%d", symbols[id],
-                 c->ctx.stage ? c->ctx.stage : "unknown", c->ctx.quarantined);
-        c->failed = 1;
-    }
-    return rc;
-}
-#define REMOTE(c, id, ...) remote(c, id, (const uint64_t[6]){__VA_ARGS__})
-static int good(int64_t rc) { return rc != SL_CALL_ERROR && (int32_t)rc >= 0; }
 static void put32(uint8_t *p, size_t at, uint32_t n) { memcpy(p + at, &n, 4); }
 static void put64(uint8_t *p, size_t at, uint64_t n) { memcpy(p + at, &n, 8); }
-
-// Offsets in Glint's scratch block include its leading output-session qword. Selector 3 is
-// 720p and 4 is 1080p (native firmware construction at 0x6f8fe/0x6f964); the fps flag is 0 for
-// 30 and 1 for 60. Width, height, rate budget and the actual output mode are written
-// independently: changing the dimensions alone does not suffice.
-static void video_params(uint8_t p[0x2e8], uint32_t mode, const struct start_req *r)
+static int owned(void) { return atomic_load(&granted) && !atomic_load(&revoked); }
+static int cancelled(void)
 {
-    memset(p, 0, 0x2e8);
-    put32(p, 8, 0x2e0); put32(p, 0x10, 0x28);
-    put32(p, 0x1c, 2);
-    put32(p, 0x20, r->selector);
-    put32(p, 0x24, r->fps_flag);
-    put32(p, 0x2c, 0); // H.264
-    put32(p, 0x30, FEATURE);
-    put64(p, 0xc0, 0xe0); put64(p, 0xc8, 0x20);
-    put32(p, 0xd0, r->bitrate); put32(p, 0xd4, r->bitrate);
-    put32(p, 0xd8, (uint32_t)((r->bitrate * 1001ull + r->fps * 1000u - 1) / (r->fps * 1000u)));
-    put32(p, 0xdc, 18); put32(p, 0xe0, 0x33);
-    put64(p, 0x1f0, 0xf8); put64(p, 0x1f8, 0x28);
-    put32(p, 0x210, r->width); put32(p, 0x214, r->height);
-    put64(p, 0x220, 0x88); memset(p + 0x228, 0xff, 0x80);
-    put32(p, 0x2a8, mode); put32(p, 0x2ac, 2);
-    put64(p, 0x2b0, 0x10); put32(p, 0x2b4, 1); p[0x2bc] = 1;
+    net_poll(NULL, &(int){1}, 0);
+    return quit || net_dead || stop_requested;
 }
+static int call_done(int rc) { progress.function = 0; beat(); return rc; }
+#define AVCALL(id, field, ...) ((void)(progress.function = (id) + 1), call_done(avcap.field(__VA_ARGS__)))
 
-static float bits_float(uint32_t b) { float f; memcpy(&f, &b, sizeof f); return f; }
-static double bits_double(uint64_t b) { double d; memcpy(&d, &b, sizeof d); return d; }
-
-#define NATIVE_CAP_BUDGET 0xffffu
-#define NATIVE_CAP_BUFFER 8192u
-// FW 13.60 block from Booskazed (github.com/Booskazed/ps5-discord, community branch), ported via PR #21
-static void video_params_v2(uint8_t p[0x2f0], uint32_t mode, const struct start_req *r, uint32_t feature,
-                            uint32_t variant, const struct buffers *bufs)
+static int resource_event(int id, int event, const uint8_t *data)
 {
-    const uint32_t kbps = r->bitrate / 1000u, bps = kbps * 1000u;
-    const uint32_t per_frame = (uint32_t)((uint64_t)bps * 1001u / (r->fps * 1000u)); // floor(kbps * 1001 / fps)
-    uint32_t budget = (uint32_t)(((uint64_t)(0x3c000u / r->fps) * 0x4444445u) >> 32); // 136 at 30 fps, 68 at 60
-    if (budget > NATIVE_CAP_BUDGET) budget = NATIVE_CAP_BUDGET;
-    const float divided = (float)bps / bits_float(0x3f8f5c29u); // the rate over 1.12, as a single
-    uint32_t first = (uint32_t)(int64_t)(kbps * bits_double(0x3fd0c49ba5e353f8ull) + bits_double(0x4091a7999999999aull));
-    uint32_t second = (uint32_t)(int64_t)(kbps * bits_double(0x3fcaeb1c432ca57aull) + bits_double(0x408157d70a3d70a4ull));
-    if (first > NATIVE_CAP_BUFFER) first = NATIVE_CAP_BUFFER;
-    if (second > NATIVE_CAP_BUFFER) second = NATIVE_CAP_BUFFER;
-    memset(p, 0, 0x2f0);
-    put64(p, 0x08, 0x2e8); put64(p, 0x10, 0x28);
-    put32(p, 0x1c, variant);
-    put32(p, 0x20, r->selector); put32(p, 0x24, r->fps_flag);
-    put32(p, 0x30, feature);
-    put64(p, 0x38, 0x58); put64(p, 0x40, 0x18);
-    p[0x48] = 1; put32(p, 0x4c, budget); put32(p, 0x50, 1); put32(p, 0x54, NATIVE_CAP_BUFFER);
-    put64(p, 0x58, 0x10); p[0x60] = 1; put32(p, 0x64, 9);
-    put64(p, 0x68, 0x18); p[0x70] = 1;
-    put64(p, 0x90, 0x30);
-    put64(p, 0xc0, 0xe8); put64(p, 0xc8, 0x20);
-    put32(p, 0xd0, (uint32_t)(int64_t)divided); put32(p, 0xd4, bps); put32(p, 0xd8, per_frame);
-    // Live SceRemotePlay value, not the builder's default.
-    put32(p, 0xdc, 0x23); put32(p, 0xe0, 0x33); put64(p, 0xe8, 0x20);
-    p[0xf0] = 1;
-    put32(p, 0xf4, first); put32(p, 0xf8, second); put32(p, 0xfc, budget); put32(p, 0x100, 1);
-    put32(p, 0x104, NATIVE_CAP_BUFFER);
-    put64(p, 0x108, 0x20); p[0x110] = 1; put32(p, 0x114, per_frame >> 3);
-    put64(p, 0x128, 0x18); p[0x130] = 1; put32(p, 0x134, 0x19); put32(p, 0x138, r->fps);
-    put64(p, 0x190, 0x10);
-    if (bufs) {
-        put64(p, 0x1a8, 0x50); put32(p, 0x1b0, 1);
-        memcpy(p + 0x1b8, bufs->out1, sizeof bufs->out1);
-        memcpy(p + 0x1d8, bufs->out2, sizeof bufs->out2);
+    if (id != RESOURCE) return 0;
+    if (event == 1 && data) {
+        atomic_store(&granted, data[0] == 1);
+        if (data[0] != 1) { atomic_store(&refused_value, data[0]); atomic_store(&refused, 1); }
     }
-    put64(p, 0x1f8, 0xf8); put64(p, 0x200, 0x28);
-    put32(p, 0x214, 384); put32(p, 0x218, 352); put32(p, 0x21c, 512); put64(p, 0x220, 278528);
-    put64(p, 0x228, 0x88); // Zero entries; 1.0f at 0x238/0x23c produced flat pictures.
-    put32(p, 0x2b0, mode); put32(p, 0x2b4, variant == 6 ? 1 : 2); // the code that fills it differs for variant 6
-    put64(p, 0x2b8, 0x10); put32(p, 0x2c0, 1); p[0x2c4] = 1;
-    put64(p, 0x2c8, 0x10); p[0x2d0] = 1; put32(p, 0x2d4, r->fps == 30 ? 0x37u : 0x6eu);
-}
-
-static int bind_functions(struct capture *c)
-{
-    for (unsigned i = 0; i < AVCAP2_STATUS; i++) {
-        const char *module = i >= REMOTE_MALLOC ? "libSceLibcInternal.sprx" :
-                             i == REMOTE_GETPID ? "libkernel_sys.sprx" :
-                             i >= SET_CALLBACK ? "libSceResourceArbitrator.sprx" : "libSceAvcap2.sprx";
-        c->fn[i] = sl_resolve_in(c->ctx.target_pid, module, symbols[i]);
-        if (c->fn[i] <= 0) { log_line("missing %s in %s", symbols[i], module); return -1; }
-    }
-    static const char *const nids[] = {"RW88AiwmL+Y", "yN0w4tWivqs", "j7ClJpPRVQI"};
-    for (unsigned i = 0; i < 3; i++) {
-        intptr_t at = sl_resolve_nid_in(c->ctx.target_pid, "libSceAvcap2.sprx", nids[i]);
-        c->fn[AVCAP2_STATUS + i] = at > 0 ? at : 0;
-    }
-    intptr_t at = sl_resolve_in(c->ctx.target_pid, "libSceLibcInternal.sprx", "memset");
-    c->fn[REMOTE_MEMSET] = at > 0 ? at : 0;
-    log_line("avcap2: status=%s query=%s streambuf=%s memset=%s",
-             c->fn[AVCAP2_STATUS] ? "found" : "absent", c->fn[AVCAP2_QUERY] ? "found" : "absent",
-             c->fn[AVCAP2_STREAM_BUFFER] ? "found" : "absent", c->fn[REMOTE_MEMSET] ? "found" : "absent");
+    if (event == 2) { atomic_store(&revoked, 1); atomic_store(&granted, 0); }
     return 0;
 }
 
-static int read_mode(struct capture *c, uint32_t *mode)
+static uint32_t firmware_select(uint32_t kernel_fw, uint32_t sdk, size_t sdk_len, int sdk_rc)
 {
-    intptr_t at = c->ctx.scratch + 0x700;
-    *mode = 0;
-    if (sl_inject_write_at(&c->ctx, at, mode, sizeof *mode) || !good(REMOTE(c, MODE, at)) ||
-        sl_inject_read_at(&c->ctx, at, mode, sizeof *mode)) return -1;
+    return kernel_fw ? kernel_fw : !sdk_rc && sdk_len == sizeof sdk ? sdk : 0;
+}
+
+#ifdef SL_PS5
+typedef int (*load_fn)(const char *, size_t, const void *, uint32_t, void *, int *);
+static uint32_t module(load_fn load, const char *name)
+{
+    uint32_t h = 0;
+    if (!kernel_dynlib_handle(-1, name, &h) && h) return h;
+    char path[128];
+    int result = -1;
+    snprintf(path, sizeof path, "/system/common/lib/%s", name);
+    int rc = load(path, 0, NULL, 0, NULL, &result);
+    log_line("load %s rc=%#x result=%#x", name, rc, result);
+    int lookup = kernel_dynlib_handle(-1, name, &h);
+    if (lookup || !h) {
+        log_line("module %s failed: handle lookup after load rc=%#x handle=%#x load_rc=%#x result=%#x", name, lookup, h, rc, result);
+        return 0;
+    }
+    return h;
+}
+#endif
+
+static int resolve_api(void)
+{
+    if (api_state) {
+        if (api_state < 0) log_line("Avcap2 resolver: previous resolution failed; refusing cached failure");
+        return api_state > 0 ? 0 : -1;
+    }
+    api_state = -1;
+#ifdef SL_PS5
+    load_fn load = NULL;
+    const char *kernels[] = {"libkernel_web.sprx", "libkernel_sys.sprx", "libkernel.sprx"};
+    for (unsigned i = 0; i < 3 && !load; i++) {
+        uint32_t h = 0;
+        if (!kernel_dynlib_handle(-1, kernels[i], &h) && h)
+            load = (load_fn)kernel_dynlib_dlsym(-1, h, "sceKernelLoadStartModule");
+    }
+    if (!load) { log_line("Avcap2 resolver: no sceKernelLoadStartModule in libkernel_web, libkernel_sys or libkernel"); return -1; }
+    if (!module(load, "libSceIpmi.sprx")) return -1;
+    uint32_t av = module(load, "libSceAvcap2.sprx"), ra = module(load, "libSceResourceArbitrator.sprx");
+    if (!av || !ra) return -1;
+    static const char *const nids[] = {"kJvjeet+f9I", "LqmYZGB-UEQ", "CYjfezkWcaE", "fBX+DBOwNis"};
+    static const struct { uint32_t fw, offsets[4]; } known[] = {
+        {0x13000000u, {0xdb0, 0xee0, 0x10b0, 0x11f0}},
+        {0x10200000u, {0xde0, 0xfe0, 0x1220, 0x1360}},
+    };
+    intptr_t base = kernel_dynlib_mapbase_addr(-1, ra);
+    if (!base) { log_line("Avcap2 resolver: no map base for libSceResourceArbitrator handle=%#x", ra); return -1; }
+    const uint32_t *table = NULL;
+    for (unsigned i = 0; i < 2; i++) if (known[i].fw == (firmware_sdk & 0xffff0000u)) table = known[i].offsets;
+    void *fn[4];
+    for (unsigned i = 0; i < 4; i++) {
+        intptr_t at = kernel_dynlib_resolve(-1, ra, nids[i]), rel = at - base;
+        uint32_t nid = at && rel > 0 && rel < 0x100000 ? (uint32_t)rel : 0;
+        uint32_t fallback = table ? table[i] : 0;
+        log_line("ra %s nid=%s offset=%#x table=%#x", symbols[RA_REGISTER + i], nids[i], nid, fallback);
+        if (nid && fallback && nid != fallback) {
+            log_line("ra %s NID %s offset=%#x table=%#x disagree; refusing", symbols[RA_REGISTER + i], nids[i], nid, fallback);
+            return -1;
+        }
+        if (!nid && !fallback) {
+            log_line("ra %s NID %s missing: offset=%#x table=%#x; refusing", symbols[RA_REGISTER + i], nids[i], nid, fallback);
+            return -1;
+        }
+        fn[i] = (void *)(base + (nid ? nid : fallback));
+    }
+    avcap.reg = fn[0]; avcap.unreg = fn[1]; avcap.request = fn[2]; avcap.list = fn[3];
+#define SYM(field, name) do { avcap.field = (void *)kernel_dynlib_dlsym(-1, av, name); \
+    if (!avcap.field) { log_line("missing %s", name); return -1; } } while (0)
+    SYM(init, "sceAvcap2Initialize"); SYM(terminate, "sceAvcap2Terminate");
+    SYM(mode, "sceAvcap2GetVideoOutMode"); SYM(open_video, "sceAvcap2OpenVideo");
+    SYM(start, "sceAvcap2Start"); SYM(stop, "sceAvcap2Stop"); SYM(close, "sceAvcap2Close");
+    SYM(headers, "sceAvcap2GetNonVclNalUnitStream"); SYM(keyframe, "sceAvcap2RequestKeyFrame");
+    SYM(read, "sceAvcap2ReadVideo");
+    // Optional for AVC: missing HEVC exports fail only an HEVC session.
+    avcap.read2 = (void *)kernel_dynlib_dlsym(-1, av, "sceAvcap2ReadVideo2");
+    avcap.reserve_memory = (void *)kernel_dynlib_resolve(-1, av, "yN0w4tWivqs");
+    avcap.free_memory = (void *)kernel_dynlib_resolve(-1, av, "96UQhNnBlxc");
+#undef SYM
+    api_state = 1;
+#else
+    log_line("Avcap2 resolver unavailable in host build");
+#endif
+    return api_state > 0 ? 0 : -1;
+}
+
+static int record_shift(uint32_t fw)
+{
+    if (fw < 0x10000000u) return -0x20;
+    if (fw < 0x11000000u) return -0x18;
+    return fw >= 0x13400000u && fw < 0x14000000u ? 8 : 0;
+}
+static int valid_shift(int shift)
+{
+    for (unsigned i = 0; i < sizeof layout_shifts / sizeof *layout_shifts; i++)
+        if (layout_shifts[i] == shift) return 1;
     return 0;
+}
+static size_t build_config(uint8_t *p, int shift, uint32_t mode, const struct start_req *r)
+{
+    static const struct { size_t at; uint64_t size; } headers[] = {
+        {0, 0x2e0}, {8, 0x28}, {0x30, 0x58}, {0x38, 0x18}, {0x50, 0x10}, {0x88, 0x30},
+        {0xb8, 0xe0}, {0xc0, 0x20}, {0xe0, 0x20}, {0x100, 0x20}, {0x120, 0x18},
+        {0x1e8, 0xf8}, {0x1f0, 0x28}, {0x218, 0x88}, {0x2a8, 0x10}
+    };
+    memset(p, 0, RECORD_CAPACITY);
+    for (unsigned i = 0; i < sizeof headers / sizeof *headers; i++) {
+        size_t at = headers[i].at;
+        if (shift < 0 && at > 0xb8 && at < 0x198) continue;
+        put64(p, at >= 0x198 ? (size_t)((ptrdiff_t)at + shift) : at,
+              at == 0 || at == 0xb8 ? (uint64_t)((int)headers[i].size + shift) : headers[i].size);
+    }
+    put32(p, 0x14, 2); put32(p, 0x18, r->selector); put32(p, 0x1c, r->fps_flag);
+    put32(p, 0x28, RESOURCE); put32(p, 0x94, r->fps * 10);
+    if (shift >= 0) {
+        put32(p, 0xc8, r->bitrate); put32(p, 0xcc, r->bitrate);
+        put32(p, 0xd0, (uint32_t)((uint64_t)r->bitrate * 1001 / (r->fps * 1000u)));
+    } else {
+        uint32_t qp = r->bitrate >= 20000000u ? 21 : r->bitrate >= 12000000u ? 24 : r->bitrate >= 8000000u ? 27 : 30;
+        size_t at = shift == -0x20 ? 0xac : 0xc4;
+        put32(p, at, qp); put32(p, at + 4, qp + 4);
+    }
+    put32(p, (size_t)(0x2a0 + shift), mode); put32(p, (size_t)(0x2a4 + shift), 2);
+    put32(p, (size_t)(0x2b0 + shift), 1); p[0x2b4 + shift] = 1;
+    if (r->h265 && cap_hardware_h265(firmware_sdk)) {
+        // FW13 full Remote Play config; HEVC Main, 8-bit SDR. No layout discovery.
+        put32(p, 0x24, 1);
+        put32(p, 0x44, 1); put32(p, 0x48, 1); p[0x58] = 1;
+        put32(p, 0x5c, 9); put64(p, 0x60, 0x18); p[0x68] = 1;
+        put32(p, 0x98, 1); put32(p, 0xd4, 35); put32(p, 0xd8, 0x33);
+        p[0x108] = 1; put32(p, 0x10c, r->selector == 4 ? 0x60000 : 0x40000);
+        p[0x128] = 1; put32(p, 0x12c, 0x19); put64(p, 0x188, 0x10);
+        p[0x190] = 1; put32(p, 0x194, 1);
+        memset(p + 0x220, 0xff, 0x80);
+        put64(p, 0x2b8, 0x10); put32(p, 0x2c0, 1); put32(p, 0x2c4, 0x6e);
+    }
+    return (size_t)(0x2e0 + shift);
+}
+
+static void cache_load(void)
+{
+    have_winner = 0;
+    int fd = open(LAYOUT_CACHE_PATH, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return;
+    struct stat st;
+    struct layout_cache hint;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == sizeof hint &&
+        read(fd, &hint, sizeof hint) == sizeof hint && hint.firmware == firmware_sdk && valid_shift(hint.shift)) {
+        winner = hint; have_winner = 1;
+    }
+    close(fd);
+}
+static void cache_save(int shift)
+{
+    winner = (struct layout_cache){firmware_sdk, shift}; have_winner = 1;
+    int fd = open(LAYOUT_CACHE_PATH ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0) return;
+    struct stat st;
+    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && write(fd, &winner, sizeof winner) == sizeof winner;
+    close(fd);
+    if (ok) rename(LAYOUT_CACHE_PATH ".tmp", LAYOUT_CACHE_PATH);
+    else unlink(LAYOUT_CACHE_PATH ".tmp");
 }
 
 static int mode_paused(uint32_t mode) { return !mode || (mode == 0x40 && !ALLOW_MODE_40); }
+
+static int read_mode(struct capture *c, uint32_t *mode)
+{
+    if (!c->cleaning && c->requested && !owned()) return -1;
+    int output = 0;
+    int rc = AVCALL(MODE, mode, &output);
+    *mode = (uint32_t)output;
+    if (!rc && !c->cleaning) {
+        c->last_mode = *mode;
+        c->mode_valid = 1;
+    }
+    return rc || (!c->cleaning && c->requested && !owned()) ? -1 : 0;
+}
 
 // Poll the existing output-mode query every 100 ms for at most budget_ms; three equal nonzero
 // readings are stable. Seeing mode 0 or blocked 0x40 returns immediately so the caller
@@ -581,7 +710,7 @@ static int wait_stable_mode(struct capture *c, uint32_t *stable, unsigned budget
     uint32_t previous = 0;
     unsigned equal = 0;
     log_line("WAIT_STABLE (%u ms, three nonzero equal samples)", budget_ms);
-    while (!quit && !net_dead && !stop_requested && !c->ctx.quarantined && now_ms() < deadline) {
+    while (!quit && !net_dead && !stop_requested && (!c->requested || owned()) && now_ms() < deadline) {
         uint32_t mode;
         if (read_mode(c, &mode)) return -1;
         log_line("output mode sample=0x%x", mode);
@@ -604,17 +733,16 @@ static int wait_mode_resume(struct capture *c, uint32_t *mode)
     uint32_t previous = 0, last_logged = UINT32_MAX;
     unsigned equal = 0;
     uint64_t last_beat = 0, begin = now_ms(), next_log = begin + 5000;
-    c->pausing = 1;
     log_line("HDMI output unavailable or blocked; pausing capture until a usable mode stabilizes");
-    while (!quit && !net_dead && !stop_requested && !c->ctx.quarantined) {
+    while (!quit && !net_dead && !stop_requested && (!c->requested || owned())) {
         uint64_t now = now_ms();
         c->startup_deadline = now + START_WAIT_MS;
         if (!last_beat || now - last_beat >= PAUSE_HEARTBEAT_MS) {
-            if (net_state_flags(CAP_RECOVERING, CAP_PAUSED, "")) { c->pausing = 0; return -1; }
+            if (net_state_flags(CAP_RECOVERING, CAP_PAUSED, "")) { return -1; }
             last_beat = now;
         }
         uint32_t sample = 0;
-        if (read_mode(c, &sample)) { c->pausing = 0; return -1; }
+        if (read_mode(c, &sample)) { return -1; }
         if (now_ms() >= next_log) { // a silent pause hid the 2026-12-04 freeze
             log_line("paused, mode=0x%x, %u s", sample, (unsigned)((now_ms() - begin) / 1000));
             next_log = now_ms() + 5000;
@@ -628,7 +756,6 @@ static int wait_mode_resume(struct capture *c, uint32_t *mode)
             previous = sample;
             if (equal >= 3) {
                 *mode = sample;
-                c->pausing = 0;
                 c->startup_deadline = now_ms() + START_WAIT_MS;
                 log_line("HDMI output stable mode=0x%x; resuming capture", sample);
                 return 0;
@@ -641,260 +768,242 @@ static int wait_mode_resume(struct capture *c, uint32_t *mode)
         beat();
         net_poll(NULL, &(int){1}, 0);
     }
-    c->pausing = 0;
     return -1;
 }
 
-static const char *abi_name(enum avcap_abi abi)
-{
-    return abi == ABI_V1 ? "v1" : abi == ABI_V2_BUFS ? "v2-buffers" : "v2-plain";
-}
+static void why(const char *text);
 
-static void cache_load(void)
+static int acquire(struct capture *c)
 {
-    winner = (struct avcap_cache){0};
-    int fd = open(ABI_CACHE_PATH, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
-    if (fd < 0) return;
-    struct stat st;
-    struct avcap_cache hint;
-    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == sizeof hint &&
-        read(fd, &hint, sizeof hint) == sizeof hint && hint.abi >= ABI_V1 && hint.abi <= ABI_V2_PLAIN &&
-        hint.bitrate_call <= 1 && hint.sdk == firmware_sdk) winner = hint;
-    close(fd);
-}
-
-static void cache_save(struct capture *c, int bitrate_call)
-{
-    winner = (struct avcap_cache){firmware_sdk, c->abi, (uint32_t)bitrate_call};
-    int fd = open(ABI_CACHE_PATH ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK, 0600);
-    if (fd < 0) return;
-    struct stat st;
-    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && write(fd, &winner, sizeof winner) == sizeof winner;
-    close(fd);
-    if (ok) rename(ABI_CACHE_PATH ".tmp", ABI_CACHE_PATH);
-    else unlink(ABI_CACHE_PATH ".tmp");
-}
-
-#define OPEN_BUSY 0x81950008u
-#ifndef OPEN_RETRIES
-#define OPEN_RETRIES 16u
-#endif
-#ifndef OPEN_RETRY_US
-#define OPEN_RETRY_US 250000u
-#endif
-#ifndef START_TRIES
-#define START_TRIES 6u
-#endif
-#ifndef START_RETRY_US
-#define START_RETRY_US 250000u
-#endif
-
-static int query_buffers(struct capture *c, intptr_t base, uint32_t mode, const struct start_req *req)
-{
-    uint8_t block[0x2f0], in[0x90] = {0}, zero[0x40] = {0};
-    if (c->fn[AVCAP2_STATUS]) {
-        if (sl_inject_write_at(&c->ctx, base + 0x1000, zero, 0x20)) { c->failed = 1; return -1; }
-        int64_t rc = REMOTE(c, AVCAP2_STATUS, base + 0x1000);
-        log_line("status: rc=0x%llx", (unsigned long long)rc);
-        if (rc == SL_CALL_ERROR) return -1;
+    atomic_store(&granted, 0); atomic_store(&refused, 0); atomic_store(&revoked, 0); atomic_store(&refused_value, -1);
+    for (unsigned attempt = 0;; attempt++) {
+        if (cancelled() || now_ms() >= c->startup_deadline) return -1;
+        int32_t active[32] = {0};
+        if (AVCALL(RA_LIST, list, active)) return -1;
+        int listed = 0;
+        for (unsigned i = 0; i < 32; i++) if (active[i] == RESOURCE) listed = 1;
+        if (!listed) break;
+        if (attempt == 40) { log_line("resource 180 still active after 800 ms"); return -1; }
+        usleep(20000); beat();
     }
-    video_params_v2(block, mode, req, FEATURE, 2, NULL);
-    put64(in, 0, sizeof in); memcpy(in + 8, block + 0x10, 0x80);
-    if (sl_inject_write_at(&c->ctx, base + 0x1100, in, sizeof in) ||
-        sl_inject_write_at(&c->ctx, base + 0x1200, zero, sizeof zero)) { c->failed = 1; return -1; }
-    int64_t rc = REMOTE(c, AVCAP2_QUERY, base + 0x1100, base + 0x1200, base + 0x1220);
-    log_line("buffers: rc=0x%llx", (unsigned long long)rc);
-    if (!good(rc)) return -1;
-    if (sl_inject_read_at(&c->ctx, base + 0x1200, &c->bufs, sizeof c->bufs)) { c->failed = 1; return -1; }
-    return memcmp(c->bufs.out1, zero, 0x20) && memcmp(c->bufs.out2, zero, 0x20) ? 0 : -1;
-}
-
-static int reset_encoder(struct capture *c, uint32_t *mode)
-{
-    if (!good(REMOTE(c, TERMINATE))) return -1;
-    c->initialized = 0;
-    if (!good(REMOTE(c, INITIALIZE))) return -1;
-    c->initialized = 1;
-    if (wait_stable_mode(c, mode, MODE_WAIT_MS)) return -1;
-    return mode_paused(*mode) ? wait_mode_resume(c, mode) : 0;
-}
-
-static int64_t open_attempt(struct capture *c, intptr_t base, uint32_t mode, const struct start_req *req)
-{
-    uint8_t block[0x2f0];
-    if (c->abi == ABI_V1) video_params(block, mode, req);
-    else video_params_v2(block, mode, req, FEATURE, 2, c->abi == ABI_V2_BUFS ? &c->bufs : NULL);
-    if (sl_inject_write_at(&c->ctx, base, block, c->abi == ABI_V1 ? 0x2e8 : sizeof block)) return SL_CALL_ERROR;
-    int64_t rc = REMOTE(c, OPEN_VIDEO, base, base + 8, 0);
-    log_line("open: abi=%s scan=%d rc=0x%llx", abi_name(c->abi), c->abi == ABI_V1, (unsigned long long)rc);
-    return rc;
-}
-
-static int64_t open_adaptive(struct capture *c, intptr_t base, uint32_t *mode, const struct start_req *req)
-{
-    const int v2 = c->fn[AVCAP2_QUERY] && c->fn[AVCAP2_STREAM_BUFFER] && c->fn[REMOTE_MEMSET];
-    enum avcap_abi primary = winner.abi && (winner.abi == ABI_V1 || v2) ? winner.abi : ABI_V1;
-    enum avcap_abi plan[] = {primary, ABI_V1, ABI_V2_BUFS, ABI_V2_PLAIN};
-    int scan = 0, dirty = 0, queried = 0, have = 0;
-    int64_t rc = SL_CALL_ERROR;
-    for (unsigned i = 0; i < sizeof plan / sizeof *plan; i++) {
-        enum avcap_abi abi = plan[i];
-        if ((i && abi == primary) || (abi != ABI_V1 && !v2)) continue;
-        if (dirty || (scan && abi != ABI_V1)) {
-            if (reset_encoder(c, mode)) return SL_CALL_ERROR;
-            scan = dirty = 0;
-            queried = 0;
-        }
-        if (abi != ABI_V1) {
-            if (!queried) { have = query_buffers(c, base, *mode, req) == 0; queried = 1; }
-            if (c->failed || c->ctx.quarantined) return SL_CALL_ERROR;
-            if (abi == ABI_V2_BUFS && !have) continue;
-            if (abi == ABI_V2_PLAIN && have && abi != primary) continue;
-        }
-        c->abi = abi;
-        if (abi == ABI_V1 && !scan) {
-            if (!good(REMOTE(c, ENABLE_SCAN))) return SL_CALL_ERROR;
-            scan = 1;
-        }
-        // Give the primary its contention budget before probing another ABI.
-        for (unsigned retry = 0;; retry++) {
-            rc = open_attempt(c, base, *mode, req);
-            if (good(rc)) {
-                log_line("open: selected abi=%s cached=%d", abi_name(c->abi), winner.abi == (unsigned)c->abi);
-                return rc;
-            }
-            if (rc == SL_CALL_ERROR) return rc;
-            if ((uint32_t)rc != OPEN_BUSY || i || retry >= OPEN_RETRIES) break;
-            usleep(OPEN_RETRY_US); beat(); net_poll(NULL, &(int){1}, 0);
-            uint32_t fresh = 0;
-            if (read_mode(c, &fresh)) return SL_CALL_ERROR;
-            if (mode_paused(fresh)) { if (wait_mode_resume(c, &fresh)) return SL_CALL_ERROR; }
-            *mode = fresh;
-        }
-        dirty = (uint32_t)rc != OPEN_BUSY;
+    if (AVCALL(RA_REGISTER, reg, RESOURCE, (void *)resource_event, NULL)) return -1;
+    c->registered = 1;
+    if (cancelled() || now_ms() >= c->startup_deadline) return -1;
+    c->requested = 1;
+    int rc = AVCALL(RA_REQUEST, request, RESOURCE, "RUNNING", NULL, getpid());
+    log_line("RA RUNNING rc=%#x", rc);
+    if (rc < 0) return -1;
+    uint64_t until = now_ms() + RA_GRANT_MS;
+    while (!owned() && !atomic_load(&refused) && !atomic_load(&revoked) && now_ms() < until && now_ms() < c->startup_deadline) {
+        if (cancelled()) return -1;
+        usleep(10000); beat();
     }
-    return rc;
-}
-
-static int take_handle(struct capture *c, intptr_t base)
-{
-    c->video_unknown = 1;
-    if (sl_broker_read_cleanup(&c->ctx, base, &c->video, 8) || !c->video) {
-        c->video = 0;
-        if (sl_broker_read_cleanup(&c->ctx, base, &c->video, 8) || !c->video) {
-            c->cleanup_failed = 1; return -1;
-        }
+    if (!owned()) {
+        log_line("RA outcome=%s value=%d", atomic_load(&revoked) ? "revoked" : atomic_load(&refused) ? "refused" : "timeout",
+                 atomic_load(&refused_value));
+        return -1;
     }
-    c->video_unknown = 0; c->video_open = 1;
+    if (cancelled() || !owned() || now_ms() >= c->startup_deadline) return -1;
+    c->had_grant = 1;
     return 0;
-}
-
-#define STREAM_BUFFER_MAX (64u << 20)
-#define START_NO_STREAMBUF 0x80c78000u
-// v1 open worked but Start wanted a primed stream buffer (13.60-style).
-// Kept for the helper's lifetime so reopens skip the failed first Start.
-static int v1_fill;
-static int prepare_stream_buffer(struct capture *c, intptr_t base)
-{
-    if (c->abi == ABI_V1 && !v1_fill) return 0;
-    uint64_t out[2] = {0};
-    if (!c->fn[AVCAP2_STREAM_BUFFER]) return 0;
-    if (sl_inject_write_at(&c->ctx, base + 0x1300, out, sizeof out)) return -1;
-    int64_t rc = REMOTE(c, AVCAP2_STREAM_BUFFER, c->video, base + 0x1300, base + 0x1308);
-    if (rc == SL_CALL_ERROR) { log_line("streambuf: rc=0x%llx size=0; Start may return 0x80c78000", (unsigned long long)rc); return -1; }
-    if (sl_inject_read_at(&c->ctx, base + 0x1300, out, sizeof out)) {
-        log_line("streambuf: output unreadable; Start may return 0x80c78000"); return -1;
-    }
-    log_line("streambuf: rc=0x%llx size=%llu", (unsigned long long)rc, (unsigned long long)out[1]);
-    if (!good(rc) || !out[0] || !out[1] || out[1] > STREAM_BUFFER_MAX ||
-        out[0] < 0x10000 || out[0] >= 0x800000000000ull || out[1] > 0x800000000000ull - out[0] || !c->fn[REMOTE_MEMSET]) {
-        log_line("streambuf: unavailable; Start may return 0x80c78000"); return 0;
-    }
-    return REMOTE(c, REMOTE_MEMSET, out[0], 0x80, out[1]) == SL_CALL_ERROR ? -1 : 0;
-}
-
-static int start_adaptive(struct capture *c, intptr_t base, uint32_t *mode, const struct start_req *req)
-{
-    unsigned tries = c->abi == ABI_V1 ? 1u : START_TRIES;
-    for (unsigned attempt = 0; attempt < tries; attempt++) {
-        if (prepare_stream_buffer(c, base)) return -1;
-        const int with_rate = c->abi == ABI_V1 || attempt > 0 ||
-                              (winner.abi == (unsigned)c->abi && winner.bitrate_call);
-        if (with_rate) {
-            uint8_t rate[16] = {0};
-            put64(rate, 0, 16); put32(rate, 8, req->bitrate); put32(rate, 12, req->bitrate);
-            if (sl_inject_write_at(&c->ctx, base + 0x780, rate, sizeof rate) ||
-                !good(REMOTE(c, BITRATE_SET, c->video, base + 0x780))) return -1;
-        }
-        c->video_start_attempted = 1;
-        int64_t rc = REMOTE(c, START, c->video);
-        log_line("start: try=%u bitrate_call=%d rc=0x%llx", attempt + 1, with_rate, (unsigned long long)rc);
-        if (good(rc)) { cache_save(c, with_rate); return 0; }
-        if (rc == SL_CALL_ERROR) return -1;
-        if (attempt + 1 >= tries) {
-            // The encoder library is byte-identical on 13.00-13.60, so a firmware between
-            // them may take the v1 block yet need the 13.60 stream-buffer fill. One retry.
-            if (c->abi != ABI_V1 || v1_fill || (uint32_t)rc != START_NO_STREAMBUF) return -1;
-            v1_fill = 1; tries++;
-            log_line("start: v1 needs stream buffer; retrying");
-        }
-        if (!good(REMOTE(c, CLOSE, c->video))) return -1;
-        c->video_open = c->video_start_attempted = 0; c->video = 0;
-        usleep(START_RETRY_US); beat();
-        if (!good(open_attempt(c, base, *mode, req)) || take_handle(c, base)) return -1;
-    }
-    return -1;
 }
 
 static void cleanup(struct capture *c)
 {
-    c->cleanup = 1;
-    sl_broker_set_cancel(NULL);
-    if (!c->ctx.quarantined || c->ctx.aborted_restored) {
-        if (c->video_open) {
-            if (c->video_start_attempted && !good(REMOTE(c, STOP, c->video))) c->failed = c->cleanup_failed = 1;
-            if (!good(REMOTE(c, CLOSE, c->video))) c->failed = c->cleanup_failed = 1;
-        }
-        // free() has no return value; only transport completion is meaningful.
-        if (c->remote_frame && REMOTE(c, REMOTE_FREE, c->remote_frame) == SL_CALL_ERROR) c->failed = c->cleanup_failed = 1;
-        if (c->output_mode && !c->ctx.quarantined) {
-            uint32_t after = 0;
-            if (read_mode(c, &after))
-                log_line("HDMI mode before=0x%x after=unavailable", c->output_mode);
-            else {
-                c->final_mode = after;
-                log_line("HDMI mode before=0x%x after=0x%x", c->output_mode, after);
-            }
-        }
-        // Release the encoder budget on every firmware; from Booskazed's fork (94fada3).
-        if (c->arbitrator_running) {
-            static const char stop[] = "STOP";
-            // ponytail: log-only until a 13.00 console shows STOP returning 0; then a failure may fail cleanup.
-            if (sl_inject_write_at(&c->ctx, c->ctx.scratch + 0x600, stop, sizeof stop) &&
-                sl_inject_write_at(&c->ctx, c->ctx.scratch + 0x600, stop, sizeof stop)) {
-                c->failed = c->cleanup_failed = 1;
-                log_line("arbitrator STOP not sent; cleanup incomplete");
-            } else {
-                int64_t result = REMOTE(c, CHANGE_STATE, FEATURE, c->ctx.scratch + 0x600);
-                if (result == SL_CALL_ERROR) {
-                    c->failed = c->cleanup_failed = 1;
-                    log_line("arbitrator STOP transport failed; cleanup incomplete");
-                } else
-                    c->arbitrator_running = 0;
-                log_line("arbitrator STOP returned 0x%llx", (unsigned long long)result);
-            }
-        }
-        if (c->callback && !good(REMOTE(c, CLEAR_CALLBACK, FEATURE))) c->failed = c->cleanup_failed = 1;
-        if (c->initialized && !good(REMOTE(c, TERMINATE))) c->failed = c->cleanup_failed = 1;
+    c->cleaning = 1;
+#define CLEAN(flag, id, field, ...) do { if (c->flag) { \
+    int rc = AVCALL(id, field, __VA_ARGS__); log_line("%s rc=%#x", symbols[id], rc); \
+    if (rc < 0 || (id == RA_UNREGISTER && rc)) { c->cleanup_failed = 1; } c->flag = 0; } } while (0)
+    CLEAN(started, STOP, stop, c->video);
+    CLEAN(opened, CLOSE, close, c->video);
+    // Reference order: Close -> free Memory Mode1 -> Terminate, even after failures.
+    CLEAN(has_memory, FREE_MEMORY, free_memory, c->memory, c->memory + 0x20);
+    if (c->output_mode) {
+        uint32_t after = 0;
+        if (read_mode(c, &after)) log_line("HDMI mode before=0x%x after=unavailable", c->output_mode);
+        else { c->final_mode = after; log_line("HDMI mode before=0x%x after=0x%x", c->output_mode, after); }
+    }
+    c->output_mode = 0;
+    CLEAN(initialized, TERMINATE, terminate);
+    CLEAN(requested, RA_REQUEST, request, RESOURCE, "STOP", NULL, getpid());
+    CLEAN(registered, RA_UNREGISTER, unreg, RESOURCE);
+#undef CLEAN
+    c->video = 0; c->cleaning = c->had_grant = c->mode_valid = 0;
+}
+
+static int measured_layout(void)
+{
+    static const uint32_t firmware[] = {0x13000000u, 0x10200000u};
+    for (unsigned i = 0; i < sizeof firmware / sizeof *firmware; i++)
+        if ((firmware_sdk & 0xffff0000u) == firmware[i]) return 1;
+    return 0;
+}
+
+static int layout_error(uint32_t rc, int start)
+{
+    return start ? rc == START_LAYOUT_ERROR : (rc == OPEN_BUSY && !measured_layout()) || rc == 0x81950001u || rc == 0x80c70010u;
+}
+
+// A failed service session is fully released before another record is tried.
+static int open_layout(struct capture *c, const struct start_req *req, int paused,
+                       uint8_t *annexb, size_t *annexb_len, uint32_t *mode)
+{
+    int plan[15], count = 0;
+    if (req->h265) {
+        // Fixed measured FW13 layout. Do not consult the AVC cache or candidate list.
+        plan[count++] = 0;
     } else {
-        c->failed = c->cleanup_failed = 1;
-        log_line("remote calls quarantined; service cleanup incomplete, reboot may be needed");
+        if (have_winner) plan[count++] = winner.shift;
+        int table = record_shift(firmware_sdk);
+        if (!count || plan[0] != table) plan[count++] = table;
+        for (unsigned i = 0; i < sizeof layout_shifts / sizeof *layout_shifts; i++) {
+            int seen = 0;
+            for (int j = 0; j < count; j++) if (plan[j] == layout_shifts[i]) seen = 1;
+            if (!seen) plan[count++] = layout_shifts[i];
+        }
     }
-    if (c->video_unknown) {
-        c->failed = c->cleanup_failed = 1;
-        log_line("OpenVideo succeeded but ownership is uncertain; Terminate is not a verified Close");
+    for (int candidate = 0; candidate < count; candidate++) {
+        if (candidate && layout_attempts >= 12) break;
+        if (cancelled()) return -1;
+        if (now_ms() >= c->startup_deadline) { why("The encoder did not open in time. Try again."); return -1; }
+        if (!c->initialized) {
+            if (AVCALL(INITIALIZE, init)) { why("The encoder could not initialize."); return -1; }
+            c->initialized = 1;
+        }
+        if (paused) {
+            if (wait_mode_resume(c, mode)) { why("The display mode could not be checked."); return -1; }
+        } else {
+            uint64_t now = now_ms();
+            uint64_t left = c->startup_deadline > now ? c->startup_deadline - now : 0;
+            unsigned budget = left < MODE_WAIT_MS ? (unsigned)left : MODE_WAIT_MS;
+            if (wait_stable_mode(c, mode, budget)) {
+                why(now_ms() >= c->startup_deadline ? "The encoder did not open in time. Try again." : "The display is changing. Try again.");
+                return -1;
+            }
+        }
+        if (mode_paused(*mode) && wait_mode_resume(c, mode)) { why("The display mode could not be checked."); return -1; }
+        if (acquire(c)) {
+            why(now_ms() >= c->startup_deadline ? "The encoder did not open in time. Try again." : "The encoder resource was not granted.");
+            return -1;
+        }
+        c->output_mode = segment.initial_mode = *mode;
+        log_line("HDMI output mode=0x%x; display settings will not be changed", *mode);
+        uint8_t record[RECORD_CAPACITY];
+        size_t size = build_config(record, plan[candidate], *mode, req);
+        if (req->h265) {
+            if (!cap_hardware_h265(firmware_sdk) || !avcap.read2 || !avcap.reserve_memory || !avcap.free_memory) {
+                why(CAP_HEVC_ERROR); return -1;
+            }
+            uint8_t request[0x90] = {0};
+            put64(request, 0, sizeof request);
+            memcpy(request + 8, record + 8, 0x28);
+            memcpy(request + 0x30, record + 0x30, 0x58);
+            put64(record, 0x198, 0x50); put32(record, 0x1a0, 1);
+            int rc = AVCALL(RESERVE_MEMORY, reserve_memory, request, record + 0x1a8, record + 0x1c8);
+            if (rc) { why(CAP_HEVC_ERROR); return -1; }
+            memcpy(c->memory, record + 0x1a8, sizeof c->memory);
+            c->has_memory = 1;
+            // Reserve as late as possible. All subsequent exits go through cleanup.
+        }
+        int rc = 0, failed_at_start = 0;
+        layout_attempts++;
+        uint64_t open_begin = now_ms(), busy_until = open_begin + OPEN_BUSY_MS;
+        unsigned attempts = 0;
+        int saw_busy = 0, aborted = 0;
+        for (;;) {
+            if (cancelled() || !owned()) { aborted = 1; break; }
+            uint64_t before = now_ms();
+            if (!candidate && attempts && before >= busy_until) break;
+            if (before >= c->startup_deadline) {
+                if ((uint32_t)rc == OPEN_BUSY) break;
+                if (!attempts) { why("The encoder did not open in time. Try again."); return -1; }
+                goto no_layout;
+            }
+            attempts++;
+            rc = AVCALL(OPEN_VIDEO, open_video, &c->video, record, 0);
+            if (attempts == 1 || (uint32_t)rc != OPEN_BUSY) // busy repeats are summed up below
+                log_line("layout: shift %+d record 0x%x OpenVideo rc=0x%08x", plan[candidate], (unsigned)size, (uint32_t)rc);
+            if ((uint32_t)rc != OPEN_BUSY || candidate) break;
+            saw_busy = 1;
+            uint64_t now = now_ms(), until = busy_until < c->startup_deadline ? busy_until : c->startup_deadline;
+            if (now >= until) break;
+            uint64_t left_us = (until - now) * 1000u;
+            usleep((useconds_t)(left_us < OPEN_RETRY_US ? left_us : OPEN_RETRY_US)); beat();
+            if (cancelled() || !owned()) { aborted = 1; break; }
+            if (now_ms() >= until) break;
+            if (read_mode(c, mode)) {
+                if (owned()) why("The display mode could not be checked.");
+                aborted = 1; break;
+            }
+            if (mode_paused(*mode)) {
+                segment.stable_mode = *mode;
+                segment.paused_display = 1;
+                net_state_flags(CAP_RECOVERING, CAP_PAUSED, "");
+                aborted = 1; break;
+            }
+            put32(record, (size_t)(0x2a0 + plan[candidate]), *mode);
+            if (now_ms() >= until) break;
+        }
+        if (saw_busy)
+            log_line("OpenVideo busy: %u retries in %llu ms; rc=0x%08x", attempts - 1,
+                     (unsigned long long)(now_ms() - open_begin), (uint32_t)rc);
+        if (aborted) return -1;
+        if (!candidate && (uint32_t)rc == OPEN_BUSY && measured_layout()) {
+            why("The console's encoder is busy. Try again.");
+            return -1;
+        }
+        if (!rc) {
+            c->output_mode = segment.initial_mode = *mode;
+            c->opened = 1;
+            if (cancelled() || !owned() || now_ms() >= c->startup_deadline) return -1;
+            rc = AVCALL(START, start, c->video);
+            failed_at_start = 1;
+            log_line("layout: shift %+d record 0x%x Start rc=0x%08x", plan[candidate], (unsigned)size, (uint32_t)rc);
+            if (!rc) {
+                c->started = 1;
+                for (unsigned i = 0; i < 20; i++) {
+                    if (cancelled() || !owned()) return -1;
+                    if (now_ms() >= c->startup_deadline) { why("The encoder gave no picture headers."); return -1; }
+                    uint8_t headers[0x1a8] = {0};
+                    put64(headers, 0, sizeof headers);
+                    int hrc = AVCALL(HEADERS, headers, c->video, headers);
+                    if (hrc) {
+                        rc = hrc;
+                        if (candidate || (uint32_t)rc == CAPTURE_STUCK) goto next_candidate;
+                        why("The encoder gave no picture headers."); return -1;
+                    }
+                    if (!headers_annexb(headers, sizeof headers, annexb, 512, annexb_len, req->h265)) {
+                        if (!owned() || cancelled()) return -1;
+                        if (now_ms() >= c->startup_deadline) {
+                            if (candidate) goto no_layout;
+                            why("The encoder gave no picture headers."); return -1;
+                        }
+                        opened_shift = plan[candidate];
+                        opened_by_discovery = candidate > 0;
+                        return 0;
+                    }
+                    usleep(50000); beat();
+                }
+                if (candidate) goto next_candidate;
+                why("The encoder gave no picture headers."); return -1;
+            }
+        }
+next_candidate:
+        if (req->h265) { why(CAP_HEVC_ERROR); return -1; }
+        if ((uint32_t)rc == CAPTURE_STUCK) {
+            log_line("encoder answers 0xffffffff: capture path stuck, only a console restart frees it");
+            break;
+        }
+        if (!owned() || cancelled()) return -1;
+        if (!candidate && !layout_error((uint32_t)rc, failed_at_start)) break;
+        cleanup(c);
+        if (c->cleanup_failed) return -1;
+        paused = 0;
     }
-    if (sl_inject_end(&c->ctx)) { log_line("detach failed"); c->failed = c->cleanup_failed = 1; }
+no_layout:
+    log_line("layout: no shift worked on firmware 0x%08x", firmware_sdk);
+    why("The console's encoder would not open.");
+    return -1;
 }
 
 static void why(const char *text) { if (!segment.why[0]) snprintf(segment.why, sizeof segment.why, "%s", text); }
@@ -934,92 +1043,31 @@ static unsigned recovery_record(struct recovery_window *w, uint64_t now)
     return recovery_recent(w, now);
 }
 
-static int rpc_cancelled(void);
-
-// One capture session: attach, open the encoder, stream until the core stops it or something
+// One capture session: acquire the resource, open the encoder, stream until the core stops it or something
 // fails, then tear everything down. `reopens` bounds encoder retries in a stable mode at each
 // qualifying fault (RECOVERY.md); `paused` carries an active display pause across session
 // re-entry so transitional mode zero or changing modes cannot time out startup before resuming.
 static enum session_end capture_session(const struct start_req *req,
                                         const struct recovery_window *reopens, int paused)
 {
-    sl_broker_set_cancel(rpc_cancelled);
     memset(&segment, 0, sizeof segment);
     struct capture c = {.startup_deadline = now_ms() + START_WAIT_MS};
     uint8_t *frame = NULL;
-    int first_idr = 0, may_recover = 0;
+    int first_idr = 0, may_recover = 0, resource_lost = 0;
     int64_t window_gap = 0, last_read_us = 0;
     size_t window_max = 0, window_idr = 0;
     unsigned gaps[CAP_GAP_BUCKETS] = {0};
     enum session_end end = SESS_FAILED;
-    uint8_t headers[0x200], annexb[512];
+    uint8_t annexb[512];
     size_t annexb_len = 0;
 
-    if (sl_inject_begin("SceRemotePlay", &c.ctx)) {
-        log_line("attach failed: stage=%s errno=%d rip=0x%llx lwp=%d", c.ctx.stage, c.ctx.last_errno,
-                 (unsigned long long)c.ctx.last_rip, (int)c.ctx.thread_pid);
-        why("Capture could not start.");
+    uint32_t mode = 0;
+    if (resolve_api()) { why(req->h265 ? CAP_HEVC_ERROR : "Capture could not start."); goto done; }
+    if (open_layout(&c, req, paused, annexb, &annexb_len, &mode)) {
+        if (req->h265 && !cancelled()) snprintf(segment.why, sizeof segment.why, "%s", CAP_HEVC_ERROR);
         goto done;
     }
-    if (progress) progress->target = c.ctx.target_pid;
-    log_line("attached: pid=%d lwp=%d rip=0x%llx scratch=0x%llx", (int)c.ctx.target_pid, (int)c.ctx.thread_pid,
-             (unsigned long long)c.ctx.last_rip, (unsigned long long)c.ctx.scratch);
-    if (c.ctx.scratch <= 0 || c.ctx.scratch_len < 0x4000 || bind_functions(&c)) {
-        log_line("setup failed: scratch=0x%llx len=0x%zx stage=%s", (unsigned long long)c.ctx.scratch,
-                 (size_t)c.ctx.scratch_len, c.ctx.stage);
-        why("Capture could not start."); goto done;
-    }
-    if (!good(REMOTE(&c, INITIALIZE))) { log_line("Initialize failed: stage=%s", c.ctx.stage); why("Capture could not start."); goto done; }
-    c.initialized = 1;
-    uint32_t mode = 0;
-    intptr_t base = c.ctx.scratch;
-    if (paused) {
-        if (wait_mode_resume(&c, &mode)) {
-            why("The display mode could not be checked.");
-            goto done;
-        }
-    } else {
-        // Transitional mode zero and blocked 0x40 enter the same open-ended pause.
-        if (wait_stable_mode(&c, &mode, MODE_WAIT_MS)) { why("The display is changing. Try again."); goto done; }
-        log_line("HDMI output mode=0x%x; display settings will not be changed", mode);
-        if (mode_paused(mode)) {
-            if (wait_mode_resume(&c, &mode)) {
-                why("The display mode could not be checked.");
-                goto done;
-            }
-        }
-    }
-    c.output_mode = segment.initial_mode = mode;
-    if (!good(REMOTE(&c, SET_CALLBACK, FEATURE, c.fn[REMOTE_GETPID]))) goto done;
-    c.callback = 1;
-    static const char running[] = "RUNNING";
-    if (sl_inject_write_at(&c.ctx, base + 0x600, running, sizeof running) ||
-        !good(REMOTE(&c, CHANGE_STATE, FEATURE, base + 0x600))) goto done;
-    c.arbitrator_running = 1;
-    int64_t opened = open_adaptive(&c, base, &mode, req);
-    if (!good(opened)) {
-        log_line("OpenVideo failed: result=0x%llx mode=0x%x profile=%ux%u@%u bitrate=%u stage=%s errno=%d quarantined=%d",
-                 (unsigned long long)opened, mode, req->width, req->height, req->fps, req->bitrate,
-                 c.ctx.stage ? c.ctx.stage : "unknown", c.ctx.last_errno, c.ctx.quarantined);
-        why("The console's encoder would not open."); goto done;
-    }
-    if (take_handle(&c, base)) { why("The encoder opened but its handle could not be read."); goto done; }
-    if (start_adaptive(&c, base, &mode, req)) { why("The console's encoder would not start."); goto done; }
-
-    int headers_ready = 0;
-    for (unsigned i = 0; i < 20 && !quit && !net_dead && !stop_requested && now_ms() < c.startup_deadline; i++) {
-        net_poll(NULL, &(int){1}, 0);
-        if (quit || net_dead || stop_requested) goto done;
-        memset(headers, 0, sizeof headers);
-        if (sl_inject_write_at(&c.ctx, base + 0x2000, headers, sizeof headers) ||
-            !good(REMOTE(&c, HEADERS, c.video, base + 0x2000)) ||
-            sl_inject_read_at(&c.ctx, base + 0x2000, headers, sizeof headers)) goto done;
-        if (!headers_annexb(headers, sizeof headers, annexb, sizeof annexb, &annexb_len)) { headers_ready = 1; break; }
-        usleep(50000);
-        beat();
-    }
-    if (!headers_ready || quit || net_dead || stop_requested || now_ms() >= c.startup_deadline) { why("The encoder gave no picture headers."); goto done; }
-    if (capture_h264_timing(annexb, &annexb_len, sizeof annexb, req->fps)) {
+    if (!req->h265 && capture_h264_timing(annexb, &annexb_len, sizeof annexb, req->fps)) {
         why("The encoder gave unsupported picture timing.");
         goto done;
     }
@@ -1028,19 +1076,12 @@ static enum session_end capture_session(const struct start_req *req,
     cap_put32(profile + 8, req->fps); cap_put32(profile + 12, mode);
     if (net_send(CAP_PROFILE, 0, profile, sizeof profile) ||
         net_send(CAP_HEADERS, 0, annexb, (uint32_t)annexb_len)) goto done;
-    int64_t allocated = REMOTE(&c, REMOTE_MALLOC, FRAME_CAP);
-    if (allocated == SL_CALL_ERROR || allocated <= 0) goto done;
-    c.remote_frame = (uint64_t)allocated;
-    // Journal and zero the READ_VIDEO metadata output range so sl_inject_end restores it.
-    static const uint8_t read_meta_zero[READ_META_LEN];
-    if (sl_inject_write_at(&c.ctx, base + READ_META_OFF, read_meta_zero, sizeof read_meta_zero)) goto done;
     frame = malloc(CAP_HEADER_BYTES + FRAME_CAP);
-    if (!frame || !good(REMOTE(&c, KEYFRAME, c.video))) goto done;
+    if (!frame || cancelled() || !owned() || AVCALL(KEYFRAME, keyframe, c.video)) goto done;
     net_poll(NULL, &(int){1}, 0);
     if (quit || net_dead || stop_requested || now_ms() >= c.startup_deadline) goto done;
     segment.begin_ms = now_ms();
     uint64_t last_key = segment.begin_ms, next_mode = segment.begin_ms;
-    c.startup_done = 1;
     uint64_t last_picture = segment.begin_ms;
     uint32_t observed_mode = c.output_mode;
     unsigned mode_misses = 0;
@@ -1048,12 +1089,16 @@ static enum session_end capture_session(const struct start_req *req,
     while (!quit && !net_dead && !stop_requested) {
         net_poll(NULL, &(int){1}, 0);
         if (net_dead || stop_requested) break;
+        if (!owned()) {
+            goto done;
+        }
         if (now_ms() >= next_mode) {
             uint32_t current = 0;
             int mode_ok = read_mode(&c, &current) == 0;
             next_mode = now_ms() + MODE_POLL_MS;
             if (!mode_ok) {
-                if (c.failed || c.ctx.quarantined || ++mode_misses >= 3) {
+                if (!owned()) goto done;
+                if (++mode_misses >= 3) {
                     why("The display mode could not be checked."); goto done;
                 }
                 log_line("output mode query missed (%u of 3); picture reads continue", mode_misses);
@@ -1062,6 +1107,7 @@ static enum session_end capture_session(const struct start_req *req,
                 if (mode_paused(current)) {
                     log_line("output mode changed to 0x%x; pausing capture", current);
                     segment.paused_display = 1;
+                    segment.stable_mode = current;
                     net_state_flags(CAP_RECOVERING, CAP_PAUSED, "");
                     goto done;
                 }
@@ -1075,16 +1121,16 @@ static enum session_end capture_session(const struct start_req *req,
         }
         if (key_requested) {
             key_requested = 0;
-            if (!good(REMOTE(&c, KEYFRAME, c.video))) goto done;
+            if (cancelled() || !owned() || AVCALL(KEYFRAME, keyframe, c.video)) goto done;
         }
         // No IDR yet after a second: ask again. No picture in ten: the encoder is not working.
         if (!first_idr && now_ms() - last_key >= 1000) {
             if (now_ms() - segment.begin_ms > NO_PICTURE_MS) { why("The encoder produced no picture."); goto done; }
             last_key = now_ms();
-            if (!good(REMOTE(&c, KEYFRAME, c.video))) goto done;
+            if (cancelled() || !owned() || AVCALL(KEYFRAME, keyframe, c.video)) goto done;
         }
         if (now_ms() - last_picture >= NO_PICTURE_MS) {
-            if (read_nothing && !c.ctx.quarantined) {
+            if (read_nothing) {
                 segment.api_error = 0x81950002u;
                 may_recover = segment.frames && recovery_allowed(reopens, now_ms());
                 if (may_recover) net_state(CAP_RECOVERING, "");
@@ -1093,18 +1139,25 @@ static enum session_end capture_session(const struct start_req *req,
             }
             why("The picture stopped."); goto done;
         }
-        int64_t n = REMOTE(&c, READ_VIDEO, c.video, c.remote_frame, FRAME_CAP, base + READ_META_OFF, 0);
-        read_nothing = n != SL_CALL_ERROR && (int32_t)n == (int32_t)0x81950002u;
+        if (cancelled() || !owned()) goto done;
+        uint8_t desc[0x88] = {0};
+        put64(desc, 0, req->h265 ? 0x88 : 0x70);
+        int n = req->h265 ? AVCALL(READ_VIDEO2, read2, c.video, frame + CAP_HEADER_BYTES, FRAME_CAP, desc, 1) :
+                            AVCALL(READ_VIDEO, read, c.video, frame + CAP_HEADER_BYTES, FRAME_CAP, desc, 1);
+        if (!owned()) {
+            goto done;
+        }
+        read_nothing = (uint32_t)n == 0x81950002u;
         if (read_nothing) {
             usleep(1000);
             continue;
         }
-        if (n == SL_CALL_ERROR || n < 0 || n > FRAME_CAP) {
+        if (n < 0 || (unsigned)n > FRAME_CAP) {
             log_line("ReadVideo failed: 0x%llx", (unsigned long long)n);
-            if (n != SL_CALL_ERROR && (int32_t)n < 0) segment.api_error = (uint32_t)n;
+            if (n < 0) segment.api_error = (uint32_t)n;
             // Only the observed API error is a recovery candidate. Oversize frames, unknown
-            // errors and quarantined transport never are.
-            if (recoverable_read_error(segment.api_error) && !c.ctx.quarantined) {
+            // errors never are.
+            if (recoverable_read_error(segment.api_error)) {
                 may_recover = segment.frames && recovery_allowed(reopens, now_ms());
                 if (may_recover) net_state(CAP_RECOVERING, "");
                 if (!wait_stable_mode(&c, &segment.stable_mode, MODE_WAIT_MS) && mode_paused(segment.stable_mode))
@@ -1117,19 +1170,26 @@ static enum session_end capture_session(const struct start_req *req,
             usleep(1000);
             continue;
         }
-        if (sl_inject_read_at(&c.ctx, (intptr_t)c.remote_frame, frame + CAP_HEADER_BYTES, (size_t)n)) goto done;
         uint8_t *au = frame + CAP_HEADER_BYTES;
         if (!annexb_ok(au, (size_t)n)) { log_line("invalid frame (not Annex-B)"); why("The encoder sent a bad picture."); goto done; }
-        const int idr = has_nal(au, (size_t)n, 5);
+        const int idr = req->h265 ? cap_video_key(au, (size_t)n, 1) : has_nal(au, (size_t)n, 5);
         if (!first_idr && !idr) continue; // wait for the first IDR; nothing earlier is decodable
         if (!first_idr) {
             log_line("first idr: %zu bytes", (size_t)n);
             if (n < 3000) log_line("warning: picture may be black; send this log");
+            // A discovered layout is remembered only once it gave a real picture: a wrong record the
+            // service happened to accept must not stick to this console.
+            else if (!req->h265 && (!have_winner || winner.shift != opened_shift)) {
+                cache_save(opened_shift);
+                if (opened_by_discovery)
+                    log_line("layout: found shift %+d (record 0x%x) on firmware 0x%08x; please share this log",
+                             opened_shift, 0x2e0u + (unsigned)opened_shift, firmware_sdk);
+            }
             first_idr = 1;
             if (net_state(CAP_LIVE, "")) goto done;
         }
         size_t au_len = (size_t)n;
-        if (has_nal(au, au_len, 7) && capture_h264_timing(au, &au_len, FRAME_CAP, req->fps)) {
+        if (!req->h265 && has_nal(au, au_len, 7) && capture_h264_timing(au, &au_len, FRAME_CAP, req->fps)) {
             why("The encoder gave unsupported picture timing."); goto done;
         }
         {   // when each frame came out of the encoder, against the frame period
@@ -1158,61 +1218,82 @@ static enum session_end capture_session(const struct start_req *req,
     }
     end = SESS_STOPPED;
 done:
+    if (c.registered && (c.had_grant || atomic_load(&revoked)) && !owned() && !cancelled()) {
+        if (c.mode_valid && mode_paused(c.last_mode)) {
+            if (!segment.paused_display && !segment.stable_mode) segment.stable_mode = c.last_mode;
+            segment.paused_display = 1;
+        }
+        if (segment.paused_display) {
+            net_state_flags(CAP_RECOVERING, CAP_PAUSED, "");
+        } else {
+            resource_lost = 1;
+            may_recover = segment.frames && recovery_allowed(reopens, now_ms());
+            if (!segment.stable_mode) segment.stable_mode = c.output_mode;
+            snprintf(segment.why, sizeof segment.why, "The encoder resource was revoked.");
+            if (may_recover) net_state(CAP_RECOVERING, "");
+        }
+    }
     free(frame);
     cleanup(&c);
     segment.final_mode = c.final_mode;
-    segment.cleanup_ok = !c.cleanup_failed && (!c.ctx.quarantined || c.ctx.aborted_restored);
-    // The supervisor can still recover or release the target after this worker exits.
-    // Report the failed cleanup without predicting that the console needs a restart.
-    if (!segment.cleanup_ok)
-        snprintf(segment.why, sizeof segment.why, "Capture cleanup failed.");
-    segment.transport_failed = c.ctx.quarantined && !c.ctx.aborted_restored;
+    segment.cleanup_ok = !c.cleanup_failed;
+    if (!segment.cleanup_ok) snprintf(segment.why, sizeof segment.why, "Capture cleanup failed.");
+    else if (!segment.why[0] && atomic_load(&revoked)) why("The encoder resource was revoked.");
     // A stop (the core's, or its disappearance, or ours) is the normal end whatever stopped
     // the setup; only a failed cleanup makes it a failure.
     if (end == SESS_STOPPED || quit || net_dead || stop_requested)
         return segment.cleanup_ok ? SESS_STOPPED : SESS_FAILED;
-    if (segment.paused_display && segment.cleanup_ok && !segment.transport_failed)
+    if (segment.paused_display && segment.cleanup_ok)
         return SESS_PAUSED;
-    if (recoverable_read_error(segment.api_error) && may_recover && segment.cleanup_ok && !segment.transport_failed &&
+    if ((resource_lost || recoverable_read_error(segment.api_error)) && may_recover && segment.cleanup_ok &&
         segment.stable_mode && segment.frames)
         return mode_paused(segment.stable_mode) ? SESS_PAUSED : SESS_RECOVERABLE;
     return SESS_FAILED;
 }
 
-static int rpc_cancelled(void)
+// The worker: connect, wait for the core's start, run the session, recover at most once.
+static int helper_finish(int rc)
 {
-    net_poll(NULL, &(int){1}, 0);
-    return quit || net_dead || stop_requested;
+    atomic_store(&watchdog_stop, 1);
+    return rc;
 }
 
-// The worker: connect, wait for the core's start, run the session, recover at most once.
+#ifndef RUN_CAPTURE_SESSION
+#define RUN_CAPTURE_SESSION capture_session
+#endif
 static int helper_run(void)
 {
-    uint32_t kernel = 0;
-    firmware_sdk = 0;
+    uint32_t kernel = 0, sdk = 0;
+    size_t sdk_len = sizeof sdk;
+    int sdk_rc = 0;
 #ifdef SL_PS5
-    size_t sdk_len = sizeof firmware_sdk;
-    (void)sysctlbyname("kern.sdk_version", &firmware_sdk, &sdk_len, NULL, 0);
+    sdk_rc = sysctlbyname("kern.sdk_version", &sdk, &sdk_len, NULL, 0);
     kernel = kernel_get_fw_version();
+#else
+    kernel = firmware_sdk;
 #endif
-    log_line("fw: sdk=0x%08x kernel=0x%08x", firmware_sdk, kernel);
-    cache_load();
-    if (net_connect()) return 1;
+    firmware_sdk = firmware_select(kernel, sdk, sdk_len, sdk_rc);
+    log_line("fw: sdk=0x%08x kernel=0x%08x using=0x%08x", sdk, kernel, firmware_sdk);
+    layout_attempts = 0;
+    if (net_connect()) return helper_finish(1);
     struct start_req req = {0};
     int got = 0;
     for (uint64_t begin = now_ms(); !got && !net_dead && !quit && !stop_requested && now_ms() - begin < START_WAIT_MS;) {
         net_poll(&req, &got, 100);
         beat();
     }
-    if (!got || stop_requested) { net_close(); return stop_requested ? 0 : 1; }
+    if (!got || stop_requested || quit) { net_close(); return helper_finish(stop_requested || quit ? 0 : 1); }
     const int sel_ok = (req.selector == 3 && req.width == 1280 && req.height == 720) ||
                        (req.selector == 4 && req.width == 1920 && req.height == 1080);
     if (!sel_ok || req.fps_flag > 1 || req.fps != (req.fps_flag ? 60u : 30u) || req.bitrate < 500000 || req.bitrate > 30000000) {
         log_line("refusing an unsupported profile");
         net_state(CAP_ERROR, "Unsupported capture profile.");
         net_close();
-        return 1;
+        return helper_finish(1);
     }
+    if (req.h265 && !cap_hardware_h265(firmware_sdk)) { net_state(CAP_ERROR, CAP_HEVC_ERROR); net_close(); return helper_finish(1); }
+    if (!firmware_sdk) { net_state(CAP_ERROR, "The console firmware could not be detected."); net_close(); return helper_finish(1); }
+    if (!req.h265) cache_load(); // HEVC never even reads the AVC layout cache.
     log_line("start: %ux%u@%u bitrate=%u", req.width, req.height, req.fps, req.bitrate);
     if (ALLOW_MODE_40)
         log_line("test build: the 120 Hz output mode (0x40) is allowed");
@@ -1224,11 +1305,12 @@ static int helper_run(void)
     int rc = 1, paused = 0;
     struct recovery_window reopens = {0};
     for (;;) {
-        enum session_end e = capture_session(&req, &reopens, paused);
+        enum session_end e = RUN_CAPTURE_SESSION(&req, &reopens, paused);
         if (e == SESS_STOPPED) { rc = 0; break; }
         if (e == SESS_PAUSED && !net_dead && !quit && !stop_requested) {
             paused = 1;
             log_line("paused for display switch; waiting to resume");
+            if (segment.cleanup_ok && (quit || stop_requested || net_dead)) { rc = 0; break; }
             continue;
         }
         paused = 0;
@@ -1236,30 +1318,28 @@ static int helper_run(void)
             unsigned recent = recovery_record(&reopens, now_ms());
             log_line("recovery %u of %d in a minute: fresh session (mode 0x%x)", recent, RECOVERY_MAX,
                      segment.stable_mode);
+            if (segment.cleanup_ok && (quit || stop_requested || net_dead)) { rc = 0; break; }
             continue;
         }
+        if (segment.cleanup_ok && (quit || stop_requested || net_dead)) { rc = 0; break; }
         net_state(CAP_ERROR, segment.why[0] ? segment.why : "Capture failed.");
         break;
     }
     net_close();
     log_line("helper done rc=%d", rc);
-    return rc;
+    return helper_finish(rc);
 }
 
-// ---- process: lock, supervisor, worker ---------------------------------------------------
+// ---- process: lock, worker and watchdog --------------------------------------------------
 
-
-// Idle time, not total time: Go Live has no duration. After 15 s without progress the worker
-// is asked to clean up; after 25 s only it is killed.
 #ifndef WATCHDOG_SOFT_MS
 #define WATCHDOG_SOFT_MS 15000u
 #define WATCHDOG_HARD_MS 25000u
 #define TERM_GRACE_MS 10000u
 #endif
-#ifndef RECOVERY_POLL_US
-#define RECOVERY_POLL_US 2000000u // 2 s between restore attempts: a held SceRemotePlay blocks user switches
+#ifndef WATCHDOG_EXIT
+#define WATCHDOG_EXIT(status) _exit(status)
 #endif
-#define RESTORE_MAX_ATTEMPTS 4u // then release it (6 s of waits + up to 2 s per stop: at most ~14 s): the system relaunches SceRemotePlay
 static int watchdog_state(uint64_t idle)
 {
     return idle >= WATCHDOG_HARD_MS ? 2 : idle >= WATCHDOG_SOFT_MS ? 1 : 0;
@@ -1268,73 +1348,35 @@ static int watchdog_state(uint64_t idle)
 // Read heartbeat before the clock and clamp future beats; from Booskazed's fork (6d50702).
 static uint64_t idle_ms(uint64_t heartbeat, uint64_t now) { return now > heartbeat ? now - heartbeat : 0; }
 
-static sl_broker supervisor;
-struct supervision { pid_t child; int lock_fd; };
-static void *supervise(void *arg)
+static void *watchdog_run(void *unused)
 {
-    const struct supervision *s = arg;
-    pid_t child = s->child;
-    int lock_fd = s->lock_fd;
-    int status = 0, term_sent = 0, worker_failed = 0;
-    uint64_t term_deadline = 0;
-    for (;;) {
-        pid_t rc = waitpid(child, &status, WNOHANG);
-        if (rc == child) break;
-        if (rc < 0 && errno != EINTR) {
-            kill(child, SIGKILL);
-            while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-            worker_failed = 1; break;
+    (void)unused;
+    int cleanup_requested = 0;
+    uint64_t cleanup_deadline = 0;
+    while (!atomic_load(&watchdog_stop)) {
+        const uint64_t heartbeat = atomic_load(&progress.heartbeat_ms), now = now_ms();
+        int state = watchdog_state(idle_ms(heartbeat, now));
+        if (!cleanup_requested && (quit || state >= 1)) {
+            quit = 1;
+            cleanup_requested = 1;
+            cleanup_deadline = now + TERM_GRACE_MS;
+            log_best_effort("watchdog requesting graceful cleanup");
         }
-        const uint64_t heartbeat = atomic_load(&progress->heartbeat_ms);
-        int watchdog = watchdog_state(idle_ms(heartbeat, now_ms()));
-        if (!term_sent && (quit || watchdog >= 1)) {
-            log_line("watchdog requesting graceful cleanup");
-            kill(child, SIGTERM); term_sent = 1; term_deadline = now_ms() + TERM_GRACE_MS;
+        if (state == 2 || (cleanup_requested && now >= cleanup_deadline)) {
+            if (atomic_load(&watchdog_stop)) return NULL;
+            int id = progress.function;
+            log_best_effort("watchdog exiting capture process; stage=%s; encoder cleanup unconfirmed",
+                     id > 0 && id <= FUNCTION_COUNT ? symbols[id - 1] : "local work");
+            if (atomic_load(&watchdog_stop)) return NULL;
+            // A wedged service call cannot safely be raced by Close/free on this thread.
+            // Graceful cleanup was requested first; hard exit can leave Mode1 memory reserved
+            // until reboot. Reserve only immediately before OpenVideo; free immediately after Close.
+            WATCHDOG_EXIT(1);
+            return NULL;
         }
-        if (watchdog == 2 || (term_sent && now_ms() >= term_deadline)) {
-            int id = progress->function;
-            log_line("watchdog killing ONLY the owned worker; target=%d stage=%s; reboot may be needed",
-                     progress->target, id > 0 && id <= FUNCTION_COUNT ? symbols[id - 1] : "local work");
-            kill(child, SIGKILL);
-            while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-            break;
-        }
-        int broker_rc = sl_broker_poll(&supervisor, 25);
-        if (broker_rc < 0) {
-            // The worker may have died mid-request, or violated framing. Reap it before
-            // recovering the private context; never run worker cleanup concurrently.
-            kill(child, SIGKILL);
-            while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-            worker_failed = broker_rc == -2; break;
-        }
+        usleep(25000);
     }
-    log_line("worker status=0x%x", status);
-    if (supervisor.context.attached) {
-        worker_failed = 1;
-        log_line("supervisor recovering owned target after worker exit; encoder cleanup unconfirmed, reboot may be needed");
-    }
-    for (unsigned attempts = 1;; attempts++) {
-        int recovered = sl_broker_recover(&supervisor);
-        if ((recovered == 0 || recovered == SL_END_GONE) && !sl_broker_close(&supervisor)) break;
-        worker_failed = 1;
-        if (attempts >= RESTORE_MAX_ATTEMPTS) {
-            // Do not detach into partially restored code. Exiting the entire tracer lets
-            // the kernel terminate the tracee and the system restart SceRemotePlay.
-            log_line("restoration incomplete at %s after %u attempts; supervisor exiting to release target=%d; SceRemotePlay may restart",
-                     supervisor.context.stage ? supervisor.context.stage : "unknown", attempts,
-                     supervisor.context.target_pid);
-            _exit(1);
-        }
-        log_line("restoration incomplete at %s; supervisor retaining tracer and retrying (%u/%u)",
-                 supervisor.context.stage ? supervisor.context.stage : "unknown", attempts, RESTORE_MAX_ATTEMPTS);
-        struct timespec delay = {.tv_sec = RECOVERY_POLL_US / 1000000u,
-                                 .tv_nsec = (RECOVERY_POLL_US % 1000000u) * 1000u};
-        while (nanosleep(&delay, &delay) && errno == EINTR) {}
-    }
-    munmap(progress, sizeof *progress); progress = NULL;
-    close(lock_fd);
-    if (log_file) fclose(log_file);
-    return (void *)(intptr_t)(!worker_failed && WIFEXITED(status) ? WEXITSTATUS(status) : 1);
+    return NULL;
 }
 
 #ifndef CAPTURE_NO_MAIN
@@ -1348,57 +1390,35 @@ int main(void)
     if (mkdir(CAP_DIR, 0700) && errno != EEXIST) return 1;
     if (mkdir(CAP_DIR "/logs", 0700) && errno != EEXIST) return 1;
     int lock_fd = open(LOCK_PATH, O_CREAT | O_RDWR, 0600);
-    if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB)) return 1; // one helper at a time
-    (void)rename(LOG_PATH, LOG_PREV_PATH); // the previous session
-    log_file = log_open();
-    progress = mmap(NULL, sizeof *progress, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
-    if (progress == MAP_FAILED) return 1;
-    memset(progress, 0, sizeof *progress);
+    if (lock_fd < 0) return 1;
+    if (flock(lock_fd, LOCK_EX | LOCK_NB)) { close(lock_fd); return 1; }
+    (void)rename(LOG_PATH, LOG_PREV_PATH);
     signal(SIGTERM, on_signal); signal(SIGINT, on_signal); signal(SIGPIPE, SIG_IGN);
-    atomic_init(&progress->function, 0);
-    atomic_init(&progress->target, 0);
-    atomic_init(&progress->heartbeat_ms, now_ms());
-    if (sl_broker_open(&supervisor)) return 1;
-    pid_t child = fork();
-    if (child < 0) return 1;
-    if (!child) {
-#ifdef SL_PS5
-        sceKernelSetProcessName(CAP_WORKER_NAME); // the parent stays the supervisor
-#endif
-        sl_broker_worker(&supervisor);
-        pthread_attr_t attr;
-        pthread_t thread;
-        if (pthread_attr_init(&attr)) _exit(1);
-        int rc = pthread_attr_setstacksize(&attr, 2u * 1024u * 1024u);
-        if (!rc) rc = pthread_create(&thread, &attr, worker, NULL);
-        pthread_attr_destroy(&attr);
-        if (rc) _exit(1);
-        void *result = NULL;
-        if (pthread_join(thread, &result)) _exit(1);
-        _exit((int)(intptr_t)result);
-    }
-    sl_broker_parent(&supervisor);
-    // Native injector/kernel helpers run on the same generous stack as the capture worker.
-    // Threads share tracing ownership; main never exits before this supervisor thread joins.
-    struct supervision s = {child, lock_fd};
+    atomic_store(&progress.function, 0);
+    atomic_store(&progress.heartbeat_ms, now_ms());
+    atomic_store(&watchdog_stop, 0);
     pthread_attr_t attr;
-    pthread_t thread;
-    if (pthread_attr_init(&attr)) {
-        kill(child, SIGKILL);
-        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
-        sl_broker_close(&supervisor); close(lock_fd); return 1;
-    }
-    int rc = pthread_attr_setstacksize(&attr, 2u * 1024u * 1024u);
-    if (!rc) rc = pthread_create(&thread, &attr, supervise, &s);
+    pthread_t watchdog, capture;
+    int rc = pthread_attr_init(&attr);
+    if (rc) goto done;
+    rc = pthread_attr_setstacksize(&attr, 2u * 1024u * 1024u);
+    if (!rc) rc = pthread_create(&watchdog, &attr, watchdog_run, NULL);
+    if (rc) { pthread_attr_destroy(&attr); goto done; }
+    // Start the watchdog first so a live capture thread always has a timeout bound.
+    rc = pthread_create(&capture, &attr, worker, NULL);
     pthread_attr_destroy(&attr);
     if (rc) {
-        kill(child, SIGKILL);
-        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
-        sl_broker_close(&supervisor); close(lock_fd); return 1;
+        atomic_store(&watchdog_stop, 1);
+        if (pthread_join(watchdog, NULL)) _exit(1);
+        goto done;
     }
     void *result = NULL;
-    // A valid, joinable supervisor thread cannot be discarded while it may own the tracee.
-    if (pthread_join(thread, &result)) for (;;) pause();
-    return (int)(intptr_t)result;
+    if (pthread_join(capture, &result)) _exit(1);
+    atomic_store(&watchdog_stop, 1);
+    if (pthread_join(watchdog, NULL)) _exit(1);
+    rc = (int)(intptr_t)result;
+done:
+    close(lock_fd);
+    return rc;
 }
 #endif

@@ -59,6 +59,7 @@ extern "C"
     int sceUserServiceInitialize(const void *params);
     int sceUserServiceTerminate(void);
     int sceUserServiceGetInitialUser(int *user);
+    int sceUserServiceGetForegroundUser(int *user);
     int scePadInit(void);
     int scePadOpen(int user, int type, int index, const void *parameters);
     int scePadRead(int handle, RawPadSample *samples, int count);
@@ -76,37 +77,71 @@ Pad::~Pad()
     close();
 }
 
-bool Pad::open()
+bool Pad::open(int user)
 {
+    close();
     const int init = sceUserServiceInitialize(nullptr);
     owns_user_service_ = init == 0;
     if (init != 0 && init != kAlreadyInitialized)
-        sys::log("[HUI] pad sceUserServiceInitialize=0x%08x", static_cast<unsigned>(init));
-    if (sceUserServiceGetInitialUser(&user_) != 0)
     {
-        sys::log("[HUI] pad no initial user");
+        sys::log("[HUI] pad sceUserServiceInitialize=0x%08x", static_cast<unsigned>(init));
+        close();
         return false;
     }
+    if (user < 0 && (sceUserServiceGetInitialUser(&user) != 0 || user < 0))
+    {
+        sys::log("[HUI] pad no initial user");
+        close();
+        return false;
+    }
+    user_ = user;
     const int pad_init = scePadInit();
     if (pad_init != 0)
         sys::log("[HUI] pad scePadInit=0x%08x", static_cast<unsigned>(pad_init));
-    // The pad service can lag behind title start; retry briefly.
-    for (int attempt = 0; attempt < 20; ++attempt)
+    // One attempt only: retries belong to update_user(), never a sleep in the render loop.
+    handle_ = scePadOpen(user_, 0, 0, nullptr);
+    if (handle_ >= 0)
     {
-        handle_ = scePadOpen(user_, 0, 0, nullptr);
-        if (handle_ >= 0)
-        {
-            const int mode = scePadSetVibrationMode(handle_, kVibrationModeCompatible);
-            sys::log("[HUI] pad open user=0x%08x handle=%d attempts=%d vibration_mode=0x%x",
-                     static_cast<unsigned>(user_), handle_, attempt + 1,
-                     static_cast<unsigned>(mode));
-            return true;
-        }
-        sys::sleep_us(50000);
+        const int mode = scePadSetVibrationMode(handle_, kVibrationModeCompatible);
+        sys::log("[HUI] pad open user=0x%08x handle=%d vibration_mode=0x%x",
+                 static_cast<unsigned>(user_), handle_, static_cast<unsigned>(mode));
+        return true;
     }
     sys::log("[HUI] pad scePadOpen failed=0x%08x", static_cast<unsigned>(handle_));
-    handle_ = -1;
+    close();
     return false;
+}
+
+void Pad::update_user(int core_user, std::int64_t now_us)
+{
+    // The controller belongs to the user on screen. That is the core's owner, except while the
+    // Go Live dummy is in front: the owner is then logged out and scePadOpen fails (0x809b0081).
+    if (now_us >= next_foreground_us_)
+    {
+        next_foreground_us_ = now_us + 1000000;
+        if (!user_service_up_) // ponytail: stays initialized for the app's lifetime
+        {
+            const int init = sceUserServiceInitialize(nullptr);
+            user_service_up_ = init == 0 || init == kAlreadyInitialized;
+        }
+        int user = -1;
+        foreground_ = user_service_up_ && sceUserServiceGetForegroundUser(&user) == 0 ? user : -1;
+    }
+    // Older/unreachable cores publish no owner. Keep an existing controller, or
+    // use the title's initial user until a known owner becomes available.
+    const int owner = foreground_ >= 0 ? foreground_ : core_user;
+    const int target = owner >= 0 ? owner : (is_open() ? user_ : -1);
+    if (is_open() && target == user_)
+        return;
+    if (target != retry_user_)
+    {
+        retry_user_ = target;
+        next_try_us_ = 0; // a newly known owner must not wait on fallback's cooldown
+    }
+    if (now_us < next_try_us_)
+        return;
+    open(target);
+    next_try_us_ = sys::monotonic_us() + 1000000;
 }
 
 void Pad::set_light_bar(std::uint8_t r, std::uint8_t g, std::uint8_t b)
@@ -161,6 +196,9 @@ void Pad::close()
         scePadClose(handle_);
     }
     handle_ = -1;
+    user_ = -1;
+    light_bar_ = 0xffffffffu;
+    rumble_left_ = 0.0f;
     if (owns_user_service_)
         sceUserServiceTerminate();
     owns_user_service_ = false;

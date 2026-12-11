@@ -38,16 +38,19 @@ void draw_sign_in(DrawList &list, const Ink &ink, const discord::Snapshot &s, fl
                  gfx::Align::center);
         ui::text(list, ink.fonts.semibold, steps[i], left + 150.0f, cy + 15.0f, 42.0f, kText);
     }
-    const Rect status{left, 742.0f, 940.0f, 108.0f};
-    list.rounded_rect(status, 22.0f, kRaised);
-    spinner(list, status.x + 66.0f, status.cy(), 26.0f, time);
-    if (!s.login_note.empty() && !s.login_scanned)
-        ui::paragraph(list, ink.fonts.regular, s.login_note, status.x + 120.0f, status.y + 34.0f, 22.0f,
-                      status.w - 150.0f, 28.0f, s.login_browser ? kDim : kCoral, 3, gfx::Align::left);
-    else
-        ui::text(list, ink.fonts.regular,
-                 s.login_scanned ? "Scanned. Approve the login on your phone." : "Waiting for scan…",
-                 status.x + 120.0f, status.cy() + 12.0f, 33.0f, kDim);
+    if (!s.login_key_problem)
+    {
+        const Rect status{left, 742.0f, 940.0f, 108.0f};
+        list.rounded_rect(status, 22.0f, kRaised);
+        spinner(list, status.x + 66.0f, status.cy(), 26.0f, time);
+        if (!s.login_note.empty() && !s.login_scanned)
+            ui::paragraph(list, ink.fonts.regular, s.login_note, status.x + 120.0f, status.y + 34.0f, 22.0f,
+                          status.w - 150.0f, 28.0f, s.login_browser ? kDim : kCoral, 3, gfx::Align::left);
+        else
+            ui::text(list, ink.fonts.regular,
+                     s.login_scanned ? "Scanned. Approve the login on your phone." : "Waiting for scan…",
+                     status.x + 120.0f, status.cy() + 12.0f, 33.0f, kDim);
+    }
     if (!s.login_scanned) // mid-approval, Cross would throw the phone's login away
     {
         ui::text(list, ink.fonts.regular,
@@ -88,7 +91,11 @@ void draw_sign_in(DrawList &list, const Ink &ink, const discord::Snapshot &s, fl
     }
     else
     {
-        spinner(list, card.cx(), card.cy(), 46.0f, time);
+        if (s.login_key_problem)
+            ui::paragraph(list, ink.fonts.regular, s.login_note, card.x + 70.0f, card.cy() - 60.0f,
+                          30.0f, card.w - 140.0f, 40.0f, Color::rgb(0x111111), 5, gfx::Align::left);
+        else
+            spinner(list, card.cx(), card.cy(), 46.0f, time);
     }
 
     const ui::Hint browser_hints[] = {

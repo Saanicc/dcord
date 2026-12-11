@@ -212,13 +212,26 @@ bool Ime::close()
             return false;
     }
     state_ = State::idle;
+    cancelling_ = false;
     text_.clear();
     buffer_[0] = title_[0] = 0;
     return true;
 }
 
+void Ime::cancel()
+{
+    if (state_ == State::open)
+    {
+        cancelling_ = true;
+        if (close())
+            state_ = State::cancelled;
+    }
+}
+
 Ime::State Ime::poll()
 {
+    if (cancelling_)
+        return close() ? State::cancelled : State::open;
     if (state_ != State::open)
     {
         const State out = state_;

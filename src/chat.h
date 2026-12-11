@@ -21,6 +21,7 @@ char *chat_tree_json(void); // with "version": chat_tree_version() when it was m
 long chat_tree_version(void); // -1 before READY
 // The account's id into out. 0 until READY: the "not signed in" check of the voice routes.
 int chat_me_id(char *out, size_t cap);
+int chat_premium_type(void); // READY user's premium_type; -1 if missing, malformed or reset
 // 1 when a call exists in this DM (ringing or running), from the calls entries.
 int chat_call_active(const char *channel_id);
 // The call in channel_id for the in-game overlay: its name (the room, a group DM's name, or

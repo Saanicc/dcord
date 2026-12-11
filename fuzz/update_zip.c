@@ -147,7 +147,7 @@ static int memory_sync_close(int fd)
 #define write memory_write
 #define fsync memory_sync_close
 #define close memory_sync_close
-#include "../src/update_verify.c"
+#include "../src/update_zip.c"
 #undef fopen
 #undef mkdir
 #undef open

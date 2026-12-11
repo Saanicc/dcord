@@ -4,6 +4,7 @@
 // service is) and serves its socket. A crashed or wedged helper never takes the core down; a
 // crashed core closes the socket, which makes the helper clean up and leave SceRemotePlay.
 #include "capture_bc.h"
+#include "app_path.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -27,7 +28,31 @@
 #include "log.h"
 #include "tls.h"
 
-#define APP_ASSETS "/data/homebrew/PPSA99072/assets"
+#ifdef __PROSPERO__
+#include <ps5/kernel.h>
+#include <sys/sysctl.h>
+#define capture_kernel_firmware kernel_get_fw_version
+static int capture_sdk_firmware(uint32_t *sdk, size_t *size)
+{
+    return sysctlbyname("kern.sdk_version", sdk, size, NULL, 0);
+}
+#else
+// Host overrides exercise detection without a helper or a console.
+__attribute__((weak)) uint32_t capture_kernel_firmware(void) { return 0; }
+__attribute__((weak)) int capture_sdk_firmware(uint32_t *sdk, size_t *size)
+{
+    (void)sdk; (void)size; return -1;
+}
+#endif
+
+uint32_t capture_firmware(void)
+{
+    uint32_t firmware = capture_kernel_firmware();
+    if (firmware) return firmware;
+    size_t size = sizeof firmware;
+    return !capture_sdk_firmware(&firmware, &size) && size == sizeof firmware ? firmware : 0;
+}
+
 #define HELLO_SLOTS 8
 #define HELLO_MS 500
 #define COMMAND_MS 1000
@@ -69,7 +94,7 @@ void capture_set_media_timeouts(int first_ms, int progress_ms, int recover_ms)
 // The helper payload from the app's assets to elfldr (as overlay.c's send_elf).
 static int send_helper(const capture_params *p, uint64_t deadline)
 {
-    const char *path = APP_ASSETS "/" CAP_ELF_NAME;
+    const char *path = app_asset(CAP_ELF_NAME);
     // No fallback to an old discord-capture.elf: it reads its connection file from the old
     // data folder and would only time out.
     FILE *f = fopen(path, "rb");
@@ -359,7 +384,7 @@ const char *capture_run(const capture_params *p)
     uint64_t tx_at = mono_ms();
     {
         uint8_t *m = tx;
-        cap_pack_header(m, CAP_START, 0, 24);
+        cap_pack_header(m, CAP_START, p->h265 ? CAP_START_H265 : 0, 24);
         const uint32_t selector = p->height >= 1080 ? 4 : 3, flag = p->fps >= 60;
         cap_put32(m + 8, selector), cap_put32(m + 12, flag), cap_put32(m + 16, (uint32_t)p->bitrate);
         cap_put32(m + 20, (uint32_t)p->width), cap_put32(m + 24, (uint32_t)p->height), cap_put32(m + 28, (uint32_t)p->fps);
@@ -445,6 +470,7 @@ const char *capture_run(const capture_params *p)
             switch (h.type) {
             case CAP_VIDEO:
                 if (!h.len || !profile_seen || !headers_seen) { bad = 1; break; }
+                if (p->h265 && !!(h.flags & CAP_KEY) != cap_video_key(body, h.len, 1)) { bad = 1; break; }
                 if (!idr_seen && !(h.flags & CAP_KEY)) break;
                 if (h.flags & CAP_KEY) {
                     idr_seen = 1;

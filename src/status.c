@@ -1,4 +1,7 @@
 #include "status.h"
+#include "app_path.h"
+#include "core_key.h"
+#include "console_user.h"
 
 #include "build_config.h"
 #include "log.h"
@@ -86,8 +89,13 @@ static int reinstall_needed(void)
         return 0;
     }
     if (!timed || now.tv_sec >= reinstall_next) {
+#ifdef __PROSPERO__
+        const char *package_path = app_file("sce_sys/param.json");
+#else
+        const char *package_path = package_param;
+#endif
         reinstall_cached = reinstall_migrated ||
-                           (read_title(registered_param, registered) && read_title(package_param, package) &&
+                           (read_title(registered_param, registered) && read_title(package_path, package) &&
                             strcmp(registered, package) != 0);
         reinstall_next = timed ? now.tv_sec + 5 : 0;
         report = reinstall_cached && !reinstall_reported;
@@ -213,8 +221,15 @@ void status_attempt(int n)
 char *status_json(int with_qr, cJSON *update)
 {
     int reinstall = reinstall_needed();
+    int32_t console_user;
+    uint32_t generation;
+    console_effective_snapshot(&console_user, &generation);
     cJSON *j = cJSON_CreateObject();
+    cJSON_AddNumberToObject(j, "console_user", console_user);
+    cJSON_AddNumberToObject(j, "console_generation", generation);
     cJSON_AddBoolToObject(j, "reinstall_needed", reinstall);
+    const char *key_error = core_key_error();
+    if (*key_error) cJSON_AddStringToObject(j, "key_error", key_error);
     if (update)
         cJSON_AddItemToObject(j, "update", update);
     pthread_mutex_lock(&lock);
