@@ -78,16 +78,16 @@ struct Row
 };
 
 constexpr const char *kOverlayOpen[] = {"Hold Options", "Custom buttons"};
-// Prefs::golive_quality. Remote Play streams 1080p at most; Discord wants H.264.
+// Prefs::golive_quality. Remote Play streams 1080p at most.
 constexpr const char *kQualities[] = {"720p · 30 fps", "720p · 60 fps", "1080p · 30 fps", "1080p · 60 fps"};
-// Prefs::golive_bitrate: 0 follows the quality (the core's broadcast.c recommended_mbps), level n
+constexpr const char *kMethods[] = {"Hardware encoder", "Remote Play"};
+// Prefs::golive_bitrate: 0 is Auto (Nitro-aware in the core), level n
 // is n + 1 Mbit/s. Custom stops at what the stream tells Discord it may send: 10 Mbit/s at 720p,
 // 20 at 1080p (src/stream.c max_bitrate).
-constexpr const char *kBitrates[] = {"Recommended", "2 Mbit/s",  "3 Mbit/s",  "4 Mbit/s",  "5 Mbit/s",
+constexpr const char *kBitrates[] = {"Auto",        "2 Mbit/s",  "3 Mbit/s",  "4 Mbit/s",  "5 Mbit/s",
                                      "6 Mbit/s",    "7 Mbit/s",  "8 Mbit/s",  "9 Mbit/s",  "10 Mbit/s",
                                      "11 Mbit/s",   "12 Mbit/s", "13 Mbit/s", "14 Mbit/s", "15 Mbit/s",
                                      "16 Mbit/s",   "17 Mbit/s", "18 Mbit/s", "19 Mbit/s", "20 Mbit/s"};
-constexpr int kRecommendedMbps[] = {4, 6, 6, 8}; // per golive_quality, as the core's broadcast.c
 
 Row bitrate_row(int quality, int level)
 {
@@ -96,9 +96,7 @@ Row bitrate_row(int quality, int level)
     Row r{Kind::choice, "Bitrate", "", "", 0};
     r.level = std::clamp(level, 0, count - 1);
     r.value = kBitrates[r.level];
-    const std::string rec = std::to_string(kRecommendedMbps[q]) + " Mbit/s";
-    r.desc = r.level ? "Recommended for this quality: " + rec + ". Lower it if viewers stutter."
-                     : rec + " for this quality. Lower it if viewers stutter.";
+    r.desc = "Auto adjusts for Nitro. Lower it if viewers stutter. Applies to your next Go Live.";
     r.act = Act::pref;
     r.key = "golive_bitrate";
     r.options = kBitrates;
@@ -222,7 +220,29 @@ std::vector<Row> build_rows(int section, const discord::Snapshot &s, const hui::
             choice_row("Stream quality", "From the next Go Live on. Above 720p · 30 fps may need Nitro.",
                        "golive_quality", kQualities, s.prefs.golive_quality),
             bitrate_row(s.prefs.golive_quality, s.prefs.golive_bitrate),
+            choice_row("Capture method", "", "golive_method", kMethods, s.prefs.golive_method),
         };
+        if (s.prefs.golive_method == 1)
+        {
+            rows.push_back(toggle_row("H.265 (experimental)", "", "golive_h265", s.prefs.golive_h265));
+            const discord::RemotePlayDummy &d = v.rp_dummy;
+            const std::string val = d.paired && d.in_use     ? "Paired (dummy)"
+                                    : d.paired               ? "Dummy paired"
+                                    : d.exists && !d.activated ? "Needs activation"
+                                    : d.exists               ? "Not paired"
+                                                             : "No dummy user";
+            const std::string desc =
+                d.paired && d.in_use
+                    ? "Remote Play runs as dcord-live-dummy; your controller stays yours."
+                    : d.paired
+                          ? "Select dcord-live-dummy for Go Live; otherwise the hardware encoder runs."
+                          : d.exists && !d.activated
+                                ? "Offline-activate dcord-live-dummy and reboot the PS5 before pairing."
+                                : d.exists
+                                      ? "Pair dcord-live-dummy to enable Remote Play fallback."
+                                      : "Create and offline-activate dcord-live-dummy; otherwise the hardware encoder runs.";
+            rows.push_back({Kind::value, "Pairing", desc, val, 0, false, false, Act::pair});
+        }
         return rows;
     }
     case 2: {
@@ -376,6 +396,7 @@ const char *row_help_id(const Row &row)
 {
     if (row.key) return row.key;
     switch (row.act) {
+    case Act::pair: return "golive_pairing";
     case Act::sign_out: return "sign_out";
     case Act::quit: return "quit";
     case Act::bt_power: return "bluetooth";
@@ -407,7 +428,8 @@ std::vector<Row> rows_for(int section, const discord::Snapshot &s, const hui::Se
     for (auto &row : rows) {
         row.help_id = row_help_id(row);
         const bool live = row.act == Act::bt_power || row.act == Act::bt_devices || row.act == Act::usb_devices ||
-                          row.act == Act::update || row.act == Act::restore || row.act == Act::overlay_reload ||
+                          row.act == Act::pair || row.act == Act::update || row.act == Act::restore ||
+                          row.act == Act::overlay_reload ||
                           (row.key && (!std::strcmp(row.key, "overlay") || !std::strcmp(row.key, "golive_bitrate"))) ||
                           (row.title == "Bluetooth") || row.title == "Overlay";
         if (!live) row.desc.clear();
@@ -682,6 +704,8 @@ void SettingsScreen::update_pair(const discord::Snapshot &s, const hui::InputFra
     if (pair_ == Pair::users)
     {
         const int n = static_cast<int>(v.rp_users.size());
+        if (n > 0)
+            user_at_ = std::clamp(user_at_, 0, n - 1);
         if (input.is_pressed(Action::back))
         {
             pair_ = Pair::none;
@@ -696,6 +720,8 @@ void SettingsScreen::update_pair(const discord::Snapshot &s, const hui::InputFra
         {
             const discord::RemotePlayUser &u = v.rp_users[user_at_];
             target_ = u.id;
+            // The PS5 pairs only the user on screen: another user's account id is refused as
+            // 0x80108b02 Invalid PSN ID (tested 2026-12-10 with the Go Live dummy).
             if (!u.account || (!u.paired && !u.on_screen))
                 feedback.play(hui::audio::Cue::error); // needs a PSN account, and to be the user on screen
             else if (!u.paired)
@@ -1260,10 +1286,16 @@ bool SettingsScreen::handle_input(const discord::Snapshot &s, const hui::InputFr
         case Act::pair:
             feedback.play(hui::audio::Cue::modal_open);
             pair_ = Pair::users;
-            user_at_ = 0; // start on the Go Live user, else the one on screen
+            user_at_ = 0; // start on the Go Live user, else the managed dummy, else the one on screen
             for (int i = 0; i < static_cast<int>(s.voice.rp_users.size()); ++i)
-                if (s.voice.rp_users[i].id == s.voice.rp_use ||
-                    (s.voice.rp_use.empty() && s.voice.rp_users[i].on_screen))
+                if (s.voice.rp_users[i].id == s.voice.rp_use)
+                {
+                    user_at_ = i;
+                    break;
+                }
+                else if (s.voice.rp_use.empty() && s.voice.rp_users[i].dummy)
+                    user_at_ = i;
+                else if (s.voice.rp_use.empty() && !s.voice.rp_dummy.exists && s.voice.rp_users[i].on_screen)
                     user_at_ = i;
             break;
         default:
@@ -1635,21 +1667,29 @@ void SettingsScreen::draw_pair(const discord::Snapshot &s, DrawList &list, float
         ui::text(list, ink_.fonts.regular, "Each console user pairs once. Go Live runs as the one marked.", left,
                  card.y + 146.0f, 25.0f, kDim);
         const int n = static_cast<int>(v.rp_users.size());
+        constexpr int kVisible = 4;
+        const int focused = n > 0 ? std::clamp(user_at_, 0, n - 1) : 0;
+        const int first = n <= kVisible ? 0 : std::clamp(focused - kVisible + 1, 0, n - kVisible);
         if (n == 0)
             ui::text(list, ink_.fonts.regular, "Reading the console's users…", left, card.y + 230.0f, 26.0f, kDim);
-        for (int i = 0; i < n && i < 4; ++i)
+        for (int i = first; i < n && i < first + kVisible; ++i)
         {
             const discord::RemotePlayUser &u = v.rp_users[i];
-            const Rect r{card.x + 56.0f, card.y + 180.0f + i * 104.0f, card.w - 112.0f, 90.0f};
+            const Rect r{card.x + 56.0f, card.y + 180.0f + (i - first) * 104.0f, card.w - 112.0f, 90.0f};
             list.push_opacity(u.account && (u.paired || u.on_screen) ? 1.0f : 0.45f);
             list.rounded_rect(r, kCardRadius, kRaisedHigh);
-            ui::text(list, ink_.fonts.semibold, u.name + (u.on_screen ? "  · on screen" : ""), r.x + 28.0f,
-                     r.y + 40.0f, 28.0f, kText);
-            const std::string line = !u.account  ? "No PSN account: Remote Play cannot pair this user."
-                                     : !u.paired && u.on_screen ? "Not paired. Select to pair."
-                                     : !u.paired ? "Not paired. To pair, switch to this user on the PS5."
-                                     : u.on_screen ? "Paired · controller on USB, with voice"
-                                                   : "Paired · your controller stays yours, no voice in games";
+            ui::text(list, ink_.fonts.semibold,
+                     u.name + (u.dummy ? "  · Go Live dummy" : "") + (u.on_screen ? "  · on screen" : ""),
+                     r.x + 28.0f, r.y + 40.0f, 28.0f, kText);
+            const std::string line =
+                !u.account ? (u.dummy ? "Not activated: offline-activate this user and reboot the PS5."
+                                      : "No PSN account: Remote Play cannot pair this user.")
+                : !u.paired && u.on_screen ? "Not paired. Select to pair."
+                : !u.paired && u.dummy     ? "Not paired. Switch to this user once and pair; Dcord keeps your account."
+                : !u.paired                ? "Not paired. To pair, switch to this user on the PS5."
+                : u.dummy                  ? "Paired · Remote Play fallback, your controller stays yours"
+                : u.on_screen              ? "Paired · controller on USB, with voice"
+                                           : "Paired · your controller stays yours, no voice in games";
             ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, line, 22.0f, r.w - 300.0f), r.x + 28.0f,
                      r.y + 72.0f, 22.0f, kDim);
             if (u.id == v.rp_use)
@@ -1660,9 +1700,12 @@ void SettingsScreen::draw_pair(const discord::Snapshot &s, DrawList &list, float
                          gfx::Align::center);
             }
             list.pop_opacity();
-            if (i == user_at_)
+            if (i == focused)
                 focus_outline(list, r, kCardRadius, 1.0f);
         }
+        if (n > kVisible)
+            ui::text(list, ink_.fonts.regular, std::to_string(focused + 1) + " / " + std::to_string(n),
+                     left, card.y + card.h - 36.0f, 22.0f, kDim);
         ui::paragraph(list, ink_.fonts.regular,
                       "Only the user on screen can pair: for another, switch to them on the PS5 and open the app "
                       "there. Turn Remote Play on first (PS5 Settings › System › Remote Play). Removing a pairing "

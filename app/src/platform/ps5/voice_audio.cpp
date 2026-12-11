@@ -42,7 +42,7 @@ namespace hui::ps5
 namespace
 {
 
-// Capture for the foreground console user: type 0 (voice),
+// Capture for the core-published effective console user: type 0 (voice),
 // 48 kHz, format 1 (S16 mono).
 constexpr int kPortType = 0;
 constexpr unsigned int kFrequency = 48000;
@@ -96,9 +96,10 @@ std::int64_t real_mono_ms()
 // Bounded non-blocking connect and framed hello send so a stalled loopback listener
 // never blocks the link thread or VoiceAudio::stop().
 int connect_core_with_key(std::uint16_t port, const std::string &key,
-                          const std::atomic<bool> *stop = nullptr, int timeout_ms = 2000)
+                          const std::atomic<bool> *stop = nullptr, int timeout_ms = 2000, bool *refused = nullptr)
 {
-    if (key.empty() || timeout_ms <= 0)
+    if (refused) *refused = false;
+    if (key.empty() || timeout_ms <= 0 || (stop && stop->load(std::memory_order_relaxed)))
         return -1;
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
@@ -212,13 +213,35 @@ int connect_core_with_key(std::uint16_t port, const std::string &key,
         close(fd);
         return -1;
     }
+    // Older cores reject v3 before taking ownership. Never fall back to v2:
+    // its controls cannot identify the capture user safely.
+    char ack[2]{};
+    std::size_t have = 0;
+    while (have < sizeof ack) {
+        if ((stop && stop->load(std::memory_order_relaxed)) || real_mono_ms() >= deadline) {
+            close(fd); return -1;
+        }
+        pollfd p{fd, POLLIN, 0};
+        const int ready = poll(&p, 1, 20);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) { close(fd); return -1; }
+        if (!ready) continue;
+        const ssize_t n = recv(fd, ack + have, sizeof ack - have, MSG_DONTWAIT);
+        if (n > 0) { have += static_cast<std::size_t>(n); continue; }
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        close(fd); return -1;
+    }
+    if (ack[0] != 'O' || ack[1] != 'K') {
+        if (refused) *refused = true;
+        close(fd); return -1;
+    }
     return fd;
 }
 
 // The core's audio socket on loopback; -1 when it is not listening (yet).
-int connect_core(std::uint16_t port, const std::atomic<bool> *stop = nullptr)
+int connect_core(std::uint16_t port, const std::atomic<bool> *stop, bool *refused)
 {
-    return connect_core_with_key(port, core_key(), stop, 2000);
+    return connect_core_with_key(port, core_key(), stop, 2000, refused);
 }
 
 void sleep_ms(std::uint32_t ms)
@@ -251,11 +274,12 @@ VoiceAudio::~VoiceAudio()
     stop();
 }
 
-void VoiceAudio::start(int user)
+void VoiceAudio::start()
 {
     if (started_)
         return;
-    user_ = user;
+    mic_user_ = -1;
+    mic_identity_generation_ = 0;
     std::signal(SIGPIPE, SIG_IGN); // a core that closes mid-write is an error, not a crash
     stop_.store(false);
     mic_command_.store(256);
@@ -302,16 +326,22 @@ void VoiceAudio::mic_run()
 {
     int handle = -1;
     int opened_user = -1;
-    using Foreground = int (*)(int *);
-    Foreground foreground = nullptr;
-    bool foreground_attempted = false;
+    std::uint32_t opened_identity = 0;
     bool reported = false; // the first failure to open is logged, then only retried quietly
     std::int64_t retry_at = 0;
     std::int16_t grain[kGrainFrames];
     while (!stop_.load(std::memory_order_relaxed))
     {
-        const auto command = mic_command_.load(std::memory_order_acquire);
-        if (!(command & 2) || !want_mic_.load(std::memory_order_relaxed))
+        std::uint64_t command;
+        std::int32_t user;
+        std::uint32_t identity;
+        {
+            std::lock_guard<std::mutex> guard(mic_control_lock_);
+            command = mic_command_.load(std::memory_order_acquire);
+            user = mic_user_;
+            identity = mic_identity_generation_;
+        }
+        if (!(command & 2) || !want_mic_.load(std::memory_order_relaxed) || user < 0)
         {
             if (handle >= 0)
             {
@@ -323,18 +353,9 @@ void VoiceAudio::mic_run()
             sleep_ms(5);
             continue;
         }
-        if (!foreground_attempted) {
-            foreground_attempted = true;
-            if (const char *sandbox = sceKernelGetFsSandboxRandomWord()) {
-                const std::string path = std::string("/") + sandbox + "/common/lib/libSceUserService.sprx";
-                const int module = sceKernelLoadStartModule(path.c_str(), 0, nullptr, 0, nullptr, nullptr);
-                resolve(module, "libSceUserService.sprx", "sceUserServiceGetForegroundUser", foreground);
-            }
-        }
-        int user = user_;
-        if (foreground && foreground(&user) != 0) user = -1;
-        if (handle >= 0 && user != opened_user) {
+        if (handle >= 0 && (user != opened_user || identity != opened_identity)) {
             close_mic(handle);
+            retry_at = 0;
         }
         if (handle < 0)
         {
@@ -347,6 +368,7 @@ void VoiceAudio::mic_run()
             if (api.ok() && user >= 0)
                 handle = api.open(user, kPortType, 0, kGrainFrames, kFrequency, kFormatS16Mono);
             opened_user = user;
+            opened_identity = identity;
             if (handle < 0)
             {
                 if (!reported)
@@ -368,8 +390,11 @@ void VoiceAudio::mic_run()
             retry_at = sys::monotonic_us() + 1000000;
             continue;
         }
-        int current_user = -1;
-        if (foreground && (foreground(&current_user) != 0 || current_user != opened_user)) continue;
+        // A grant/identity update during blocking input makes this grain stale.
+        std::lock_guard<std::mutex> guard(mic_control_lock_);
+        if (mic_command_.load(std::memory_order_acquire) != command ||
+            mic_user_ != opened_user || mic_identity_generation_ != opened_identity ||
+            !want_mic_.load(std::memory_order_relaxed)) continue;
         double sum_sq = 0.0;
         for (const std::int16_t s : grain)
             sum_sq += static_cast<double>(s) * s;
@@ -399,8 +424,17 @@ int VoiceAudio::link_frame(std::uint8_t type, std::uint8_t flags, const std::uin
                           unsigned n, std::size_t &played)
 {
     if (type == 'C') {
-        if (n != 4) return 0;
+        if (n != 12) return 0; // Legacy controls lack a safe capture owner.
         if (!(flags & 1)) playback_.discard_buffered();
+        std::lock_guard<std::mutex> guard(mic_control_lock_);
+        const auto user = static_cast<std::int32_t>(mic_owner_unpack(data + 4));
+        const auto identity = mic_owner_unpack(data + 8);
+        if (user != mic_user_ || identity != mic_identity_generation_) {
+            mic_ring_.clear();
+            level_.store(0.0f, std::memory_order_relaxed);
+        }
+        mic_user_ = user;
+        mic_identity_generation_ = identity;
         mic_command_.store((std::uint64_t(mic_owner_unpack(data)) << 32) | (flags & 2),
                            std::memory_order_release);
     } else if (type == 'L') {
@@ -426,6 +460,7 @@ void VoiceAudio::link_run()
 {
     int fd = -1;
     std::int64_t retry_at = 0;
+    bool refused = false;
     std::vector<std::uint8_t> out;     // mic bytes waiting for the socket (even length kept)
     voice_relay_parser parser{};
     std::size_t st_played = 0;
@@ -461,7 +496,10 @@ void VoiceAudio::link_run()
         // Unique local command: an earlier closed state must not satisfy this
         // barrier while a mic thread is still opening from an older grant.
         const std::uint64_t revoke = mic_owner_local_command(++disconnect_serial);
-        mic_command_.store(revoke, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> guard(mic_control_lock_);
+            mic_command_.store(revoke, std::memory_order_release);
+        }
         while (!mic_finished_.load(std::memory_order_acquire) &&
                mic_closed_.load(std::memory_order_acquire) != revoke)
             sleep_ms(1);
@@ -476,6 +514,7 @@ void VoiceAudio::link_run()
     {
         if (!want_link_.load(std::memory_order_relaxed))
         {
+            refused = false;
             if (fd >= 0)
             {
                 drop();
@@ -486,12 +525,13 @@ void VoiceAudio::link_run()
         }
         if (fd < 0)
         {
-            if (sys::monotonic_us() < retry_at)
+            if (refused || sys::monotonic_us() < retry_at)
             {
                 sleep_ms(50);
                 continue;
             }
-            fd = connect_core(kCorePort, &stop_);
+            fd = connect_core(kCorePort, &stop_, &refused);
+            if (refused) sys::log("[HUI] voice protocol refused; deferring until call ends");
             if (fd < 0)
             {
                 retry_at = sys::monotonic_us() + 500000;

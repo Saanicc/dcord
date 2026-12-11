@@ -6,9 +6,10 @@ struct RelayWorker {
     bool started=false;
     int fd=-1,out=-1,in=-1;
     unsigned wanted=0;
-    std::uint32_t mic_generation=0;
+    std::uint32_t mic_generation=0,identity_generation=0,opened_identity=0;
+    std::int32_t mic_user=-1,opened_user=-1;
     bool mic_ack_pending=false;
-    bool unavailable=false;
+    bool unavailable=false,protocol_refused=false;
     std::uint64_t mic_retry_at=0;
     voice_relay_parser parser{};
     RelayAudio audio;
@@ -60,11 +61,12 @@ struct RelayWorker {
     }
     void reset_link(){
         wanted=0;unavailable=false;tx_len=0;parser={};
-        mic_ack_pending=false;mic_generation=0;
+        mic_ack_pending=false;mic_generation=0;identity_generation=opened_identity=0;
+        mic_user=opened_user=-1;
     }
     bool update_audio(){
         if(!(wanted&1)&&out>=0){note("RELAY AudioOut close rc=0x%x",unsigned(fn<Close>(AudioOutClose)(out)));out=-1;audio.clear();if(!report())return false;}
-        if(!(wanted&2)&&in>=0){
+        if(in>=0&&(!(wanted&2)||mic_user<0||mic_user!=opened_user||identity_generation!=opened_identity)){
             close_mic();if(!report())return false;
         }
         if(!(wanted&2)&&in<0&&mic_ack_pending){
@@ -85,10 +87,10 @@ struct RelayWorker {
         // Probe availability even after the core revoked the failed input.
         // No AudioIn is opened without a new exclusive grant.
         if(unavailable&&now_ms()>=mic_retry_at){unavailable=false;if(!report())return false;}
-        if((wanted&2)&&in<0&&!unavailable){
-            int user=-1;int rc=fn<int(*)(int*)>(UserGetForegroundUser)(&user);
-            in=rc==0?fn<Open>(AudioInOpen)(user,0,0,256,48000,1):-1;
-            note("RELAY AudioIn open user=0x%x user_rc=0x%x rc=0x%x",unsigned(user),unsigned(rc),unsigned(in));
+        if((wanted&2)&&mic_user>=0&&in<0&&!unavailable){
+            in=fn<Open>(AudioInOpen)(mic_user,0,0,256,48000,1);
+            opened_user=mic_user;opened_identity=identity_generation;
+            note("RELAY AudioIn open user=0x%x identity=%u rc=0x%x",unsigned(mic_user),identity_generation,unsigned(in));
             if(in<0){wanted&=~2u;unavailable=true;mic_retry_at=now_ms()+2000;}
             if(!report())return false;
         }
@@ -97,9 +99,14 @@ struct RelayWorker {
     static int frame(void* context,std::uint8_t type,std::uint8_t flags,const std::uint8_t* data,unsigned n){
         auto& r=*static_cast<RelayWorker*>(context);
         if(type=='C'){
-            if(n!=4)return 0;
-            r.mic_generation=std::uint32_t(data[0])|(std::uint32_t(data[1])<<8)|
-                             (std::uint32_t(data[2])<<16)|(std::uint32_t(data[3])<<24);
+            if(n!=12)return 0; // No capture without the core's effective owner.
+            const auto unpack=[](const std::uint8_t* p){
+                return std::uint32_t(p[0])|(std::uint32_t(p[1])<<8)|
+                       (std::uint32_t(p[2])<<16)|(std::uint32_t(p[3])<<24);
+            };
+            r.mic_generation=unpack(data);
+            r.mic_user=std::int32_t(unpack(data+4));
+            r.identity_generation=unpack(data+8);
             r.mic_ack_pending=!(flags&2);
             r.wanted=flags&3;note("RELAY C play=%u mic=%u",flags&1,(flags>>1)&1);
             if(!(r.wanted&1))r.audio.clear();
@@ -170,13 +177,17 @@ struct RelayWorker {
             else if(error()!=EAGAIN&&error()!=EWOULDBLOCK&&error()!=EINTR)return false;
             if(have<2){pollfd p{fd,short(POLLIN|(tx_len?POLLOUT:0)),0};fn<Poll>(RelayPoll)(&p,1,20);}
         }
-        if(have!=2||ack[0]!='O'||ack[1]!='K'||stop.load())return false;
+        if(have!=2||stop.load())return false;
+        if(ack[0]!='O'||ack[1]!='K'){protocol_refused=true;return false;}
         note("RELAY connected");return report();
     }
     void run(){
         note("RELAY thread start");last_log=now_ms();
         while(!stop.load()){
             if(fd<0){
+                // Protocol rejection is terminal for this injected worker.
+                // A newer core/overlay pair can start a new worker after update.
+                if(protocol_refused){usleep(20000);continue;}
                 if(!connect_core()){
                     if(fd>=0)close(fd);fd=-1;tx_len=0;
                     for(unsigned i=0;i<50&&!stop.load();i++)usleep(20000);
@@ -219,7 +230,7 @@ struct RelayWorker {
     static void* entry(void* context){static_cast<RelayWorker*>(context)->run();return nullptr;}
     void start(){
         if(started)return; // A timed-out worker still owns this static context.
-        for(unsigned i=AudioOutInit;i<FunctionCount;i++)if(!request.functions[i]){
+        for(unsigned i=AudioOutInit;i<FunctionCount;i++)if(i!=UserGetForegroundUser&&!request.functions[i]){
             note("RELAY thread skipped missing %s",symbols[i]);return;}
         int rc=fn<int(*)(pthread_t*,const pthread_attr_t*,void*(*)(void*),void*)>(RelayThreadCreate)(&thread,nullptr,entry,this);
         started=rc==0;note("RELAY thread create rc=%d",rc);

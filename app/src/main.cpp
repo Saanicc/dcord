@@ -341,11 +341,11 @@ int main()
     };
 
     ps5::Pad pad;
-    pad.open();
+    pad.update_user(client.console_user(), sys::monotonic_us());
     InputTracker tracker;
     ps5::Ime ime;
     art.keyboard_close = [&] { return ime.close(); };
-    art.keyboard_open = [&](const std::string &title) { return ime.open(pad.user(), title, ""); };
+    art.keyboard_open = [&](const std::string &title) { return pad.is_open() && ime.open(pad.user(), title, ""); };
     art.keyboard_poll = [&](std::string &out) {
         switch (ime.poll())
         {
@@ -367,7 +367,7 @@ int main()
     // Voice audio: the mic and the core's audio socket. Its playback is a
     // voice ring on the mixer, attached before the audio thread starts.
     ps5::VoiceAudio voice_audio;
-    voice_audio.start(pad.user());
+    voice_audio.start();
     mixer.attach_voice(&voice_audio.playback());
     ps5::AudioOut audio_out;
     audio_out.start(mixer);
@@ -482,6 +482,11 @@ int main()
         last_frame_start = now;
         if (dt > 0.05f)
             dt = 0.05f; // a hitch must not teleport the animations
+        // Core owner wins when known; initial-user input also works with older/offline cores.
+        const int previous_pad_user = pad.user();
+        pad.update_user(client.console_user(), now); // tours display a synthetic snapshot
+        if (pad.user() != previous_pad_user)
+            ime.cancel();
         const std::size_t count = pad.read(samples);
         InputFrame input = tracker.update(std::span<const PadSample>(samples, count),
                                           static_cast<std::uint64_t>(now));

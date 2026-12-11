@@ -98,6 +98,8 @@ class Client
     void submit(const Request &request);
     // Copies the latest snapshot into out when it changed since the last call.
     bool take(Snapshot &out);
+    // Effective console owner for initial user-bound resources, independent of UI snapshots.
+    std::int32_t console_user();
     // Queues a CDN image (avatar, icon) for download; take_images hands back the results.
     void want_image(const std::string &url);
     std::vector<Image> take_images();

@@ -23,6 +23,7 @@
 #include "app_path.h"
 #include "chat.h"
 #include "core_key.h"
+#include "console_user.h"
 #include "gateway.h"
 #include "http.h"
 #include "log.h"
@@ -39,6 +40,7 @@
 #include "headset.h"
 #include "game_audio.h"
 #include "overlay.h"
+#include "console_user.h"
 #include "rp_pair.h"
 #include "stream.h"
 #include "browser_auth.h"
@@ -751,6 +753,11 @@ static char *voice_json(void)
     free(s);
     if (!o)
         return NULL;
+    int32_t console_user;
+    uint32_t generation;
+    console_effective_snapshot(&console_user, &generation);
+    cJSON_AddNumberToObject(o, "console_user", console_user);
+    cJSON_AddNumberToObject(o, "console_generation", generation);
     vau_route_status speaker, microphone;
     vau_routes(&speaker, &microphone);
     const char *owner = speaker.effective;
@@ -782,10 +789,12 @@ static char *voice_json(void)
     // Pairings: every console user, the one Go Live runs as, and the last pairing's state.
     rp_user users[RP_MAX_USERS];
     int n = rp_users(users, RP_MAX_USERS);
-    int32_t used = rp_used(), fg = rp_foreground();
+    int32_t used = rp_used(), fg = rp_foreground(), dummy_id = console_dummy_user();
+    int dummy_exists = dummy_id >= 0, dummy_activated = 0, dummy_paired = 0;
     char id[12];
     cJSON *list = cJSON_AddArrayToObject(bc, "users");
     for (int i = 0; i < n; i++) {
+        int is_dummy = console_is_dummy(users[i].id);
         cJSON *u = cJSON_CreateObject();
         snprintf(id, sizeof id, "%08x", (unsigned)users[i].id);
         cJSON_AddStringToObject(u, "id", id);
@@ -793,23 +802,43 @@ static char *voice_json(void)
         cJSON_AddBoolToObject(u, "account", users[i].has_account);
         cJSON_AddBoolToObject(u, "paired", users[i].paired);
         cJSON_AddBoolToObject(u, "on_screen", users[i].id == fg);
+        cJSON_AddBoolToObject(u, "dummy", is_dummy);
         cJSON_AddStringToObject(u, "console", users[i].console);
         cJSON_AddNumberToObject(u, "since", (double)users[i].since);
         cJSON_AddItemToArray(list, u);
+        if (is_dummy) {
+            dummy_exists = 1;
+            if (dummy_id < 0)
+                dummy_id = users[i].id;
+            dummy_activated = users[i].has_account != 0;
+            dummy_paired = users[i].paired != 0;
+        }
         if (users[i].id == used) {
             cJSON_AddStringToObject(bc, "pair_console", users[i].console);
             cJSON_AddStringToObject(bc, "pair_user", users[i].name);
             cJSON_AddNumberToObject(bc, "pair_since", (double)users[i].since);
         }
     }
+    int needs_pairing = bc_needs_pairing();
+    int dummy_active = bc_dummy_active();
+    int dummy_in_use = dummy_active || (dummy_exists && dummy_paired && used == dummy_id && needs_pairing);
     snprintf(id, sizeof id, "%08x", (unsigned)used);
     cJSON_AddStringToObject(bc, "use", used >= 0 ? id : "");
     // The wireless capture needs no pairing: the app asks for one only when Remote Play would run.
-    cJSON_AddBoolToObject(bc, "paired", used >= 0 || !bc_needs_pairing());
-    cJSON_AddStringToObject(bc, "backend", bc_needs_pairing() ? "remote_play" : "wireless");
+    cJSON_AddBoolToObject(bc, "paired", used >= 0 || !needs_pairing);
+    cJSON_AddStringToObject(bc, "backend", needs_pairing ? "remote_play" : "wireless");
     cJSON_AddStringToObject(bc, "pair_state", rp_pair_state());
     cJSON_AddStringToObject(bc, "pair_error", rp_pair_error());
     cJSON_AddStringToObject(bc, "controller", bc_controller());
+    cJSON_AddStringToObject(bc, "notice", bc_notice());
+    cJSON *dummy = cJSON_AddObjectToObject(bc, "dummy");
+    cJSON_AddBoolToObject(dummy, "exists", dummy_exists);
+    cJSON_AddBoolToObject(dummy, "activated", dummy_activated);
+    cJSON_AddBoolToObject(dummy, "paired", dummy_paired);
+    cJSON_AddBoolToObject(dummy, "in_use", dummy_in_use);
+    cJSON_AddBoolToObject(dummy, "active", dummy_active);
+    snprintf(id, sizeof id, "%08x", (unsigned)dummy_id);
+    cJSON_AddStringToObject(dummy, "id", dummy_exists ? id : "");
     cJSON_AddItemToObject(o, "prefs", prefs_json());
     cJSON_AddItemToObject(o, "bt", hs_state_json());
     cJSON *usb = cJSON_AddArrayToObject(o, "usb_devices");

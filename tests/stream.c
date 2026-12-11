@@ -3,6 +3,7 @@
 // with fake websocket, broadcast and DAVE seams (src/stream.c).
 #include <assert.h>
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -38,6 +39,7 @@ static int test_usleep(useconds_t usec)
 }
 
 static int expect_start_rollback;
+static int expect_media_publication;
 static int test_mutex_unlock(pthread_mutex_t *mu);
 
 #define pthread_mutex_unlock test_mutex_unlock
@@ -54,6 +56,8 @@ static int test_mutex_unlock(pthread_mutex_t *mu)
     // neither the gateway nor a concurrent start may observe want == 1.
     if (mu == &lock && expect_start_rollback)
         assert(!want);
+    if (mu == &mlock && expect_media_publication && media)
+        assert(video_id == media_id); // Queue generation must already match at publication.
     return pthread_mutex_unlock(mu);
 }
 
@@ -77,8 +81,20 @@ static void wait_flag(pthread_cond_t *cv, pthread_mutex_t *mu, const int *flag)
 // ---- stubs for log, voice, broadcast, ws/tls, and DAVE ------------------------------------
 
 static void (*start_log_hook)(void);
+static int codec_logs, encrypt_logs;
+static size_t logged_nals;
 void log_printf(const char *fmt, ...)
 {
+    if (!strcmp(fmt, "stream: op %d video_codec=%s audio_codec=%s keyframe_interval=%g"))
+        codec_logs++;
+    if (!strcmp(fmt, "stream: DAVE %s encrypt failed, %zu NALs (%zu cached parameters), %zu bytes")) {
+        va_list ap;
+        va_start(ap, fmt);
+        (void)va_arg(ap, const char *);
+        logged_nals = va_arg(ap, size_t);
+        va_end(ap);
+        encrypt_logs++;
+    }
     if (!strcmp(fmt, "stream: asked for %s")) {
         va_list ap;
         va_start(ap, fmt);
@@ -111,6 +127,8 @@ static enum bc_start_mode fake_bc_mode = BC_START_OK;
 static _Atomic int fake_bc_starts;
 static _Atomic int fake_bc_stops;
 static _Atomic int fake_bc_paced;
+static int fake_bc_h265;
+int bc_video_h265(void) { return fake_bc_h265; }
 static _Atomic int fake_keyframes;
 static _Atomic int check_lock_in_bc_stop;
 static char fake_bc_err[128];
@@ -124,7 +142,8 @@ static void *fail_capture(void *arg)
 
 void bc_set_sink(const bc_sink *s) { (void)s; }
 void bc_forget_error(void) {}
-void bc_profile(int *w, int *h, int *fps) { *w = 1280; *h = 720; *fps = 30; }
+static int fake_fps = 30;
+void bc_profile(int *w, int *h, int *fps) { *w = 1280; *h = 720; *fps = fake_fps; }
 int bc_paced(void) { return fake_bc_paced; }
 void bc_request_keyframe(void) { fake_keyframes++; }
 const char *bc_error(void) { return fake_bc_err; }
@@ -161,7 +180,7 @@ static int fake_ws_open_gate;
 static int fake_ws_entered;
 static int fake_ws_release;
 static int fake_ws_open_rc = -1;
-static char ws_sent_text[16][256];
+static char ws_sent_text[16][1024];
 static int ws_sent_count;
 
 static tls_cancel_fn fake_ws_cancel;
@@ -229,6 +248,7 @@ struct DAVESessionHandle_s {
 struct DAVEEncryptorHandle_s {
     int epoch;
     int sets;
+    DAVECodec video_codec;
 };
 static struct DAVECommitResultHandle_s { int failed; } commit_ok = {0}, commit_bad = {1};
 static struct DAVEWelcomeResultHandle_s { int unused; } welcome_ok = {0};
@@ -314,7 +334,9 @@ DAVEEncryptorHandle daveEncryptorCreate(void) { return calloc(1, sizeof(struct D
 void daveEncryptorDestroy(DAVEEncryptorHandle encryptor) { free(encryptor); }
 void daveEncryptorAssignSsrcToCodec(DAVEEncryptorHandle encryptor, uint32_t ssrc, DAVECodec codecType)
 {
-    (void)encryptor; (void)ssrc; (void)codecType;
+    (void)ssrc;
+    if (codecType != DAVE_CODEC_OPUS)
+        encryptor->video_codec = codecType;
 }
 size_t daveEncryptorGetMaxCiphertextByteSize(DAVEEncryptorHandle encryptor, DAVEMediaType mediaType, size_t frameSize)
 {
@@ -333,12 +355,21 @@ void daveEncryptorSetPassthroughMode(DAVEEncryptorHandle encryptor, bool passthr
 {
     (void)encryptor; (void)passthroughMode;
 }
+static int fake_encrypt_fail;
+static size_t encrypted_capacity, encrypted_len;
+static uint8_t encrypted_input[4096];
 DAVEEncryptorResultCode daveEncryptorEncrypt(DAVEEncryptorHandle encryptor, DAVEMediaType mediaType, uint32_t ssrc,
                                              const uint8_t *frame, size_t frameLength, uint8_t *encryptedFrame,
                                              size_t encryptedFrameCapacity, size_t *bytesWritten)
 {
-    (void)mediaType; (void)ssrc;
-    if (!encryptor || encryptor->epoch <= 0 || frameLength > encryptedFrameCapacity)
+    (void)ssrc;
+    if (mediaType == DAVE_MEDIA_TYPE_VIDEO) {
+        encrypted_capacity = encryptedFrameCapacity;
+        encrypted_len = frameLength;
+        assert(frameLength <= sizeof encrypted_input);
+        memcpy(encrypted_input, frame, frameLength);
+    }
+    if (fake_encrypt_fail || !encryptor || encryptor->epoch <= 0 || frameLength > encryptedFrameCapacity)
         return DAVE_ENCRYPTOR_RESULT_CODE_ENCRYPTION_FAILURE;
     memcpy(encryptedFrame, frame, frameLength);
     *bytesWritten = frameLength;
@@ -655,6 +686,8 @@ static void test_r1_17_pacing_generation(void)
     assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
     conn *c = calloc(1, sizeof *c);
     assert(c);
+    c->video_pt = PT_H264;
+    c->video_rtx_pt = PT_H264_RTX;
     c->udp = sv[0];
     c->video_ssrc = 0x11111111u;
     c->media_ok = 1;
@@ -830,14 +863,437 @@ static void test_r13_2_bounded_readds(void)
     ws_sent_count = 0;
 }
 
+// Remote Play enqueues without taking mlock; overflow drops the oldest AU and
+// prediction resumes only from an IDR newer than the loss. No device or timing sleeps.
+static void test_remote_video_queue(void)
+{
+    const uint8_t ps[] = {0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0x11};
+    const uint8_t p[] = {0, 0, 0, 1, 0x41, 0x22};
+    const uint8_t idr[] = {0, 0, 0, 1, 0x65, 0x33};
+    fake_bc_paced = 0;
+    on_video(ps, sizeof ps, 0); // before stream_main/worker startup
+    assert(video_ps_len == sizeof ps && !memcmp(video_ps, ps, sizeof ps));
+    assert(!video_active);
+
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+    conn *c = calloc(1, sizeof *c);
+    assert(c);
+    c->video_pt = PT_H264;
+    c->video_rtx_pt = PT_H264_RTX;
+    c->udp = sv[0];
+    c->media_ok = 1;
+    c->video_ssrc = 123;
+    pthread_mutex_lock(&mlock);
+    media = c;
+    media_id = ++next_media_id;
+    // Holding mlock proves the callback never enters the sending/encryption lock.
+    video_id = media_id;
+    video_active = 1;
+    video_head = video_count = video_dropped = 0;
+    video_seq = video_loss_seq = 0;
+    const int requested = fake_keyframes;
+    freeze_media_clock = 1;
+    for (unsigned j = 0; j < VIDEO_QUEUE_CAP + 1; j++)
+        on_video(p, sizeof p, 0);
+    freeze_media_clock = 0;
+    assert(video_count == VIDEO_QUEUE_CAP && video_dropped == 1);
+    assert(video_queue[video_head].seq == 2 && video_loss_seq == 1);
+    assert(video_queue[video_head].arrived_us == 100000000);
+    assert(fake_keyframes == requested + 1);
+    pthread_mutex_unlock(&mlock);
+
+    unsigned dropped = video_dropped;
+    video_dropped = 0;
+    while (video_count) {
+        struct queued_video f = video_queue[video_head];
+        video_head = (video_head + 1) % VIDEO_QUEUE_CAP;
+        video_count--;
+        process_video(f.au, f.n, f.h265, f.arrived_us, f.id, f.seq, video_loss_seq, dropped);
+        dropped = 0;
+        free(f.au);
+    }
+    assert(c->need_idr && c->dropped == 1 && !c->sent_frames);
+    // An already-popped IDR preceding the loss must not clear recovery state.
+    process_video(idr, sizeof idr, 0, 100000000, media_id, 1, video_loss_seq, 0);
+    assert(c->need_idr && !c->sent_frames);
+    // Keep the original arrival timestamp, even though sending happens much later.
+    process_video(idr, sizeof idr, 0, 100033333, media_id, ++video_seq, video_loss_seq, 0);
+    assert(!c->need_idr && c->sent_frames == 1);
+    assert(c->last_in_us == 100033333 && c->last_ts_us == 100033333);
+    process_video(ps, sizeof ps, 0, 100066666, media_id, 0, 0, 0);
+    process_video(p, sizeof p, 0, 100066666, media_id, ++video_seq, video_loss_seq, 0);
+    assert(!c->need_idr && c->sent_frames == 2); // PS replay must not reset the loss boundary
+    process_video(p, sizeof p, 0, 100066666, media_id + 1, ++video_seq, video_loss_seq, 0);
+    assert(c->sent_frames == 2); // stale generation cannot reach a replacement
+    // Allocation failure can lose a newer AU before an older queued AU is evicted.
+    video_lost(100);
+    video_lost(99);
+    assert(video_loss_seq == 100 && video_dropped == 2);
+    video_dropped = 0;
+
+    // Stop joins the idle worker; no detached sender survives teardown.
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, video_main, NULL) == 0);
+    assert(video_stop(thread) == 0);
+    assert(!video_active && !video_count);
+    pthread_mutex_lock(&mlock);
+    media = NULL;
+    media_id = 0;
+    pthread_mutex_unlock(&mlock);
+    close(sv[0]);
+    close(sv[1]);
+    free(c);
+}
+
+// Transport decryption proves the negotiated PT reaches the wire, not only conn fields.
+static size_t recv_video(int fd, conn *c, uint8_t plain[1600], int pt)
+{
+    uint8_t wire[1600];
+    ssize_t n = recv(fd, wire, sizeof wire, MSG_DONTWAIT);
+    assert(n > 0);
+    size_t len = voice_gcm_open(c->key, wire, (size_t)n, plain, 1600);
+    assert(len >= 12 && (plain[1] & 0x7f) == pt);
+    return len;
+}
+
+// Whole parameter AUs survive early publication, overflow and same-codec restarts.
+// A stale queued codec cannot change cache tags or send using another codec's PT.
+static void test_video_cache_tags(void)
+{
+    const uint8_t avc[] = {0,0,1,0x67,0x11, 0,0,1,0x68,0x22};
+    const uint8_t hevc[] = {0,0,1,0x40,1,0x11, 0,0,1,0x42,1,0x22, 0,0,1,0x44,1,0x33};
+    fake_bc_paced = 0;
+    for (int h265 = 0; h265 <= 1; h265++) {
+        const uint8_t *ps = h265 ? hevc : avc, *other = h265 ? avc : hevc;
+        const size_t n = h265 ? sizeof hevc : sizeof avc;
+        const size_t other_n = h265 ? sizeof avc : sizeof hevc;
+        fake_bc_h265 = h265;
+        assert(!media);
+        sps_pps_len = video_ps_len = 0; // empty-cache setup for each codec
+        // No published connection, including a deliberately mismatched expected_id.
+        process_video(ps, n, h265, 100000000, media_id + 1, 0, 0, 0);
+        on_video(ps, n, 0);
+        assert(sps_pps_h265 == h265 && sps_pps_len == n && !memcmp(sps_pps, ps, n));
+        assert(video_ps_h265 == h265 && video_ps_len == n && !memcmp(video_ps, ps, n));
+        uint8_t oversized[sizeof sps_pps + 1];
+        memcpy(oversized, ps, n);
+        memset(oversized + n, 0x77, sizeof oversized - n);
+        process_video(oversized, sizeof oversized, h265, 100000000, media_id + 1, 0, 0, 0);
+        on_video(oversized, sizeof oversized, 0);
+        assert(sps_pps_len == n && !memcmp(sps_pps, ps, n));
+        assert(video_ps_len == n && !memcmp(video_ps, ps, n));
+        assert(stream_start() == 0);
+        assert(sps_pps_len == n && video_ps_len == n);
+        stream_stop();
+        stream_forget_gateway();
+
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+        conn c = {0};
+        c.udp = sv[0];
+        c.media_ok = 1;
+        c.video_h265 = h265;
+        c.video_pt = h265 ? PT_H265 : PT_H264;
+        media = &c;
+        media_id = ++next_media_id;
+        video_id = media_id;
+        video_active = 1;
+        const uint8_t key[] = {0,0,1, h265 ? 19 << 1 : 0x65, 1,0x77};
+        on_video(key, sizeof key, 1);
+        assert(video_count == 1);
+        struct queued_video f = video_queue[video_head];
+        assert(f.h265 == h265);
+        video_head = (video_head + 1) % VIDEO_QUEUE_CAP;
+        video_count = video_active = 0;
+
+        fake_bc_h265 = !h265;
+        // Old queued PS triggers invalidation, never restores its old codec tag.
+        process_video(ps, n, h265, 100000000, media_id, 0, 0, 0);
+        assert(!sps_pps_len && sps_pps_h265 == !h265);
+        const uint8_t delta[] = {0,0,1, h265 ? 0x41 : 2, 1,0x77};
+        on_video(delta, sizeof delta, 0);
+        assert(!video_ps_len && video_ps_h265 == !h265);
+        on_video(other, other_n, 0);
+        process_video(other, other_n, !h265, 100000000, media_id + 1, 0, 0, 0);
+        // Current-codec frame must also drop while old connection tears down.
+        process_video(delta, sizeof delta, !h265, 100000000, media_id, 0, 0, 0);
+        c.video_h265 = !h265;
+        c.video_pt = h265 ? PT_H264 : PT_H265;
+        process_video(ps, n, h265, 100000000, media_id, 0, 0, 0);
+        process_video(f.au, f.n, f.h265, f.arrived_us, f.id, f.seq, 0, 0);
+        free(f.au);
+        assert(sps_pps_h265 == !h265 && sps_pps_len == other_n && !memcmp(sps_pps, other, other_n));
+        assert(video_ps_h265 == !h265 && video_ps_len == other_n && !memcmp(video_ps, other, other_n));
+        uint8_t wire[1600];
+        assert(!c.sent_frames && recv(sv[1], wire, sizeof wire, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+        media = NULL;
+        media_id = 0;
+        close(sv[0]);
+        close(sv[1]);
+    }
+    fake_bc_h265 = 0;
+}
+
+static void test_video_codecs(void)
+{
+    for (int h265 = 0; h265 <= 1; h265++) {
+        fake_bc_h265 = h265;
+        fake_bc_paced = 0;
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+        conn *c = calloc(1, sizeof *c);
+        assert(c);
+        c->udp = sv[0];
+        c->video_h265 = h265;
+        c->video_pt = h265 ? PT_H265 : PT_H264;
+        c->video_rtx_pt = h265 ? PT_H265_RTX : PT_H264_RTX;
+        c->video_ssrc = 123;
+        c->audio_ssrc = 456;
+        c->rtx_ssrc = 789;
+        strcpy(c->user_id, "42");
+        strcpy(c->server_id, "1000");
+        ws_sent_count = 0;
+        assert(select_protocol(c, "127.0.0.1", 5000) == 0);
+        assert(ws_sent_count == 1);
+        cJSON *offer = cJSON_Parse(ws_sent_text[0]);
+        assert(offer && num(offer, "op") == 1);
+        cJSON *codecs = cJSON_GetObjectItem(cJSON_GetObjectItem(offer, "d"), "codecs");
+        assert(cJSON_GetArraySize(codecs) == 2); // only the running encoder's codec
+        cJSON *opus = cJSON_GetArrayItem(codecs, 0), *v = cJSON_GetArrayItem(codecs, 1);
+        assert(!strcmp(str(opus, "name"), "opus") && num(opus, "payload_type") == PT_OPUS);
+        assert(!strcmp(str(v, "name"), h265 ? "H265" : "H264"));
+        assert(!strcmp(str(v, "type"), "video") && num(v, "priority") == 1000);
+        assert(num(v, "payload_type") == c->video_pt && num(v, "rtx_payload_type") == c->video_rtx_pt);
+        assert(cJSON_IsTrue(cJSON_GetObjectItem(v, "encode")) && cJSON_IsTrue(cJSON_GetObjectItem(v, "decode")));
+        cJSON_Delete(offer);
+
+        // Backend/pref changes must not change an existing connection's codec offer.
+        fake_bc_h265 = !h265;
+        ws_sent_count = 0;
+        assert(select_protocol(c, "127.0.0.1", 5000) == 0);
+        assert(strstr(ws_sent_text[0], h265 ? "H265" : "H264"));
+        fake_bc_h265 = h265;
+
+        if (!h265) {
+            // Wireless emits its standalone headers before Discord's session opens.
+            const uint8_t early_ps[] = {0,0,1,0x67,0x11, 0,0,1,0x68,0x22};
+            fake_bc_paced = 1;
+            on_video(early_ps, sizeof early_ps, 0);
+            assert(sps_pps_len == sizeof early_ps && !memcmp(sps_pps, early_ps, sizeof early_ps));
+            fake_bc_paced = 0;
+        }
+        cJSON *d = cJSON_CreateObject();
+        cJSON_AddStringToObject(d, "video_codec", h265 ? "H265" : "H264");
+        cJSON_AddStringToObject(d, "audio_codec", "opus");
+        cJSON_AddNumberToObject(d, "keyframe_interval", 1000);
+        cJSON *k = cJSON_AddArrayToObject(d, "secret_key");
+        for (int i = 0; i < 32; i++)
+            cJSON_AddItemToArray(k, cJSON_CreateNumber(i));
+        codec_logs = 0;
+        expect_media_publication = 1;
+        assert(on_session(c, d) == 0);
+        expect_media_publication = 0;
+        assert(codec_logs == 1 && c->media_ok && c->need_idr);
+        assert(video_id == media_id);
+        cJSON_SetNumberValue(cJSON_GetObjectItem(d, "keyframe_interval"), 1e300);
+        assert(check_video_codec(c, d, 4) == 0);
+        cJSON_SetNumberValue(cJSON_GetObjectItem(d, "keyframe_interval"), HUGE_VAL);
+        assert(check_video_codec(c, d, 4) == 0);
+        assert(c->enc->video_codec == (h265 ? DAVE_CODEC_H265 : DAVE_CODEC_H264));
+        cJSON_Delete(d);
+        // Exercise DAVE with a passthrough test encryptor, including exact NAL headroom.
+        c->dave_version = 1;
+        c->enc->epoch = 1;
+        const uint8_t hevc_ps[] = {0,0,1,0x40,1,0x11, 0,0,1,0x42,1,0x22, 0,0,1,0x44,1,0x33};
+        const uint8_t avc_ps[] = {0,0,1,0x67,0x11, 0,0,1,0x68,0x22};
+        const uint8_t *ps = h265 ? hevc_ps : avc_ps;
+        const size_t ps_len = h265 ? sizeof hevc_ps : sizeof avc_ps;
+        const size_t parameters = h265 ? 3 : 2;
+        on_video(ps, ps_len, 0);
+        assert(video_ps_len == ps_len && !memcmp(video_ps, ps, ps_len));
+        process_video(video_ps, video_ps_len, h265, 100000000, media_id, 0, 0, 0);
+        assert(sps_pps_len == ps_len && !memcmp(sps_pps, ps, ps_len));
+        // Parameter caching precedes the generation check even with published media.
+        sps_pps_len = 0;
+        process_video(ps, ps_len, h265, 100000000, media_id + 1, 0, 0, 0);
+        assert(sps_pps_len == ps_len && !memcmp(sps_pps, ps, ps_len));
+
+        uint8_t frame[] = {0,0,1,0,1,0x55, 0,0,1,0,1,0x66};
+        frame[3] = h265 ? 35 << 1 : 9; // AUD must never reach DAVE or RTP
+        frame[9] = h265 ? 19 << 1 : 0x65;
+        uint8_t plain[1600];
+        for (int key_type = 19; key_type <= (h265 ? 21 : 19); key_type++) {
+            frame[9] = h265 ? key_type << 1 : 0x65;
+            c->need_idr = 1;
+            const unsigned before = c->sent_frames;
+            process_video(frame, sizeof frame, h265, 100000000 + key_type * 33333, media_id, 0, 0, 0);
+            assert(!c->need_idr && c->sent_frames == before + 1);
+            assert(encrypted_len == sps_pps_len + 7);
+            assert(!memcmp(encrypted_input, sps_pps, sps_pps_len));
+            assert(encrypted_input[sps_pps_len + 4] == frame[9]);
+            assert(encrypted_capacity == encrypted_len + 16 + 8 * (parameters + 2));
+            for (size_t j = 0; j <= parameters; j++) {
+                size_t len = recv_video(sv[1], c, plain, c->video_pt);
+                assert(len == 15u - (h265 ? 0u : (j < parameters ? 1u : 0u)));
+                assert(!!(plain[1] & 0x80) == (j == parameters));
+                assert(plain[12] == (uint8_t)(j == parameters ? frame[9] : h265 ? (32 + j) << 1 : j ? 0x68 : 0x67));
+            }
+        }
+        if (!h265) {
+            // Preserve HEAD's && len termination on an empty NAL before a slice.
+            const uint8_t empty_first[] = {0,0,1, 0,0,1,0x65,1,0x77};
+            const unsigned before = c->sent_frames;
+            process_video(empty_first, sizeof empty_first, h265, 101000000, media_id, 0, 0, 0);
+            assert(c->sent_frames == before);
+            assert(recv(sv[1], plain, sizeof plain, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+        }
+        // Every HEVC VCL type (0..31) is a slice; delta frames carry no cached parameters.
+        for (int t = 0; t < (h265 ? 32 : 1); t++) {
+            const uint8_t delta[] = {0,0,1, h265 ? (uint8_t)(t << 1) : 0x41, 1, 0x77};
+            unsigned before = c->sent_frames;
+            process_video(delta, sizeof delta, h265, 101000000 + t * 33333, media_id, 0, 0, 0);
+            assert(c->sent_frames == before + 1);
+            // Key types prepend parameters; all other slices go alone.
+            size_t packets = h265 && t >= 19 && t <= 21 ? parameters + 1 : 1;
+            for (size_t j = 0; j < packets; j++)
+                recv_video(sv[1], c, plain, c->video_pt);
+        }
+        // Callback classification must queue HEVC VCL 0, not treat it as parameters.
+        if (h265) {
+            const uint8_t vcl0[] = {0,0,1,0,1,0x77};
+            pthread_mutex_lock(&video_lock);
+            video_active = 1;
+            video_head = video_count = 0;
+            pthread_mutex_unlock(&video_lock);
+            on_video(vcl0, sizeof vcl0, 0);
+            pthread_mutex_lock(&video_lock);
+            assert(video_count == 1 && video_queue[0].id == media_id && video_queue[0].h265 == h265);
+            assert(video_queue[0].n == sizeof vcl0 && !memcmp(video_queue[0].au, vcl0, sizeof vcl0));
+            free(video_queue[0].au);
+            video_count = video_active = 0;
+            pthread_mutex_unlock(&video_lock);
+            assert(video_ps_len == ps_len && !memcmp(video_ps, ps, ps_len));
+        }
+        uint16_t seq = c->seq_v - 1;
+        if (h265) {
+            // Largest FU payload survives RTP, RTX caching and retransmission (+3 bytes).
+            uint8_t big[4 + 2 + RTP_MTU + 17];
+            memcpy(big, "\0\0\0\1\x03\xad", 6);
+            memset(big + 6, 0x77, sizeof big - 6);
+            seq = c->seq_v;
+            process_video(big, sizeof big, h265, 103000000, media_id, 0, 0, 0);
+            assert(recv_video(sv[1], c, plain, PT_H265) == 12 + RTP_MTU + 3);
+            assert(plain[12] == 0x63 && plain[13] == 0xad && plain[14] == 0x81);
+            assert(!(plain[1] & 0x80));
+            assert(recv_video(sv[1], c, plain, PT_H265) == 12 + 17 + 3);
+            assert(plain[12] == 0x63 && plain[13] == 0xad && plain[14] == 0x41);
+            assert(plain[1] & 0x80);
+        }
+        // RTX uses this connection's RTX PT and original sequence/payload.
+        c->rtx_window_ms = mono_ms();
+        c->rtx_window_video = 100;
+        voice_rtx_packet *cached = voice_rtx_find(&c->rtx, seq);
+        assert(cached);
+        retransmit(c, &seq, 1);
+        size_t len = recv_video(sv[1], c, plain, c->video_rtx_pt);
+        assert(len == 14u + cached->len && plain[12] == (uint8_t)(seq >> 8) && plain[13] == (uint8_t)seq);
+        assert(!memcmp(plain + 14, cached->payload, cached->len));
+
+        // Failed DAVE frames drop; HEVC failures log once per five seconds.
+        fake_encrypt_fail = 1;
+        encrypt_logs = 0;
+        c->encrypt_error_logged = 0;
+        freeze_media_clock = 1;
+        unsigned before = c->sent_frames;
+        process_video(frame, sizeof frame, h265, 102000000, media_id, 0, 0, 0);
+        process_video(frame, sizeof frame, h265, 102033333, media_id, 0, 0, 0);
+        assert(c->sent_frames == before && encrypt_logs == h265);
+        if (h265)
+            assert(logged_nals == parameters + 2);
+        assert(recv(sv[1], plain, sizeof plain, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+        c->last_encrypt_error_ms -= 5000;
+        process_video(frame, sizeof frame, h265, 102066666, media_id, 0, 0, 0);
+        assert(encrypt_logs == 2 * h265);
+        freeze_media_clock = fake_encrypt_fail = 0;
+
+        // A DAVE-dropped recovery key must keep dependent frames suppressed.
+        c->need_idr = 1;
+        fake_encrypt_fail = 1;
+        process_video(frame, sizeof frame, h265, 104000000, media_id, 101, 100, 0);
+        assert(c->need_idr && c->sent_frames == before);
+        fake_encrypt_fail = 0;
+        uint8_t dependent[] = {0,0,1,0,1,0x55};
+        dependent[3] = h265 ? 1 << 1 : 1;
+        process_video(dependent, sizeof dependent, h265, 104033333, media_id, 102, 100, 0);
+        assert(c->need_idr && c->sent_frames == before);
+        process_video(frame, sizeof frame, h265, 104066666, media_id, 103, 100, 0);
+        assert(!c->need_idr && c->sent_frames == before + 1);
+        for (size_t j = 0; j <= parameters; j++)
+            recv_video(sv[1], c, plain, c->video_pt);
+
+        // On-time frames retain exact 90 kHz cadence at both supported rates.
+        for (int rate = 30; rate <= 60; rate += 30) {
+            fake_fps = rate;
+            c->last_ts_us = 0;
+            uint32_t previous_ts = 0;
+            for (int i = 0; i < 5; i++) {
+                process_video(dependent, sizeof dependent, h265, 105000123 + i * (1000000 / rate),
+                              media_id, 104 + i, 100, 0);
+                recv_video(sv[1], c, plain, c->video_pt);
+                if (i) assert(c->ts_v - previous_ts == (uint32_t)(90000 / rate));
+                else assert(c->ts_v == (uint32_t)(105000123LL * 90 / 1000 - c->t0 * 90));
+                previous_ts = c->ts_v;
+            }
+        }
+        fake_fps = 30;
+
+        // Missing codec in op14 is allowed; same codec stays live; changes stop media.
+        assert(on_text(c, "{\"op\":14,\"d\":{\"keyframe_interval\":2000}}") == 0 && c->media_ok);
+        assert(on_text(c, h265 ? "{\"op\":14,\"d\":{\"video_codec\":\"H265\"}}"
+                               : "{\"op\":14,\"d\":{\"video_codec\":\"H264\"}}") == 0);
+        codec_logs = 0;
+        int starts_before = fake_bc_starts;
+        assert(on_text(c, h265 ? "{\"op\":14,\"d\":{\"video_codec\":\"H264\"}}"
+                               : "{\"op\":14,\"d\":{\"video_codec\":\"H265\"}}") == -2);
+        assert(codec_logs == 1 && !c->media_ok && fake_bc_starts == starts_before);
+        assert(!strcmp(c->err, h265 ? "Discord did not accept H.265; turn it off in Settings."
+                                    : "Discord's stream server did not take H.264."));
+        // Initial mismatch also logs before rejecting, without needing a secret key.
+        assert(on_text(c, h265 ? "{\"op\":4,\"d\":{\"video_codec\":\"H264\"}}"
+                               : "{\"op\":4,\"d\":{\"video_codec\":\"H265\"}}") == -2);
+        assert(codec_logs == 2);
+        assert(on_text(c, "{\"op\":4,\"d\":{}}") == -2 && codec_logs == 3);
+        pthread_mutex_lock(&mlock);
+        media = NULL;
+        media_id = 0;
+        pthread_mutex_unlock(&mlock);
+        daveEncryptorDestroy(c->enc);
+        close(sv[0]);
+        close(sv[1]);
+        free(c);
+    }
+    // Same-codec stream starts preserve reusable headers.
+    assert(sps_pps_len && video_ps_len);
+    assert(stream_start() == 0);
+    assert(sps_pps_len && video_ps_len);
+    stream_stop();
+    stream_forget_gateway();
+    fake_bc_h265 = 0;
+    ws_sent_count = 0;
+}
+
 int main(void)
 {
+    test_video_cache_tags();
+    test_video_codecs();
     test_r1_4_golive_and_getters();
     test_failed_starts_without_gateway_drain();
     test_r7_7_generation_teardown();
     test_r1_17_pacing_generation();
+    test_remote_video_queue();
     test_r14_12_stream_cancel_and_wait();
     test_r13_2_bounded_readds();
-    printf("PASS: stream-test (R1-4, R7-7, R1-17, R14-12, R13-2)\n");
+    printf("PASS: stream-test (R1-4, R7-7, R1-17, R14-12, R13-2, Remote Play queue, H264/H265)\n");
     return 0;
 }

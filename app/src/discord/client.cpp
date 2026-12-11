@@ -1366,6 +1366,12 @@ bool Client::take(Snapshot &out)
     return true;
 }
 
+std::int32_t Client::console_user()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return snapshot_.console_user;
+}
+
 void Client::publish()
 {
     snapshot_.account = account_;
@@ -1757,6 +1763,15 @@ void Client::poll_state()
         // Requests queued under the previous account must not run as the next one.
         std::erase_if(queue_, [](const Request &r) { return account_owned(r.kind); });
     }
+    // After account resets: user-bound resources must wait for the core's real owner.
+    const double console_user = num(state, "console_user", -1.0);
+    const double console_generation = num(state, "console_generation", 0.0);
+    snapshot_.console_user = console_user >= 0 && console_user <= std::numeric_limits<std::int32_t>::max() &&
+                                     std::floor(console_user) == console_user
+                                 ? static_cast<std::int32_t>(console_user) : -1;
+    snapshot_.console_generation = console_generation >= 0 && console_generation <= std::numeric_limits<std::uint32_t>::max() &&
+                                           std::floor(console_generation) == console_generation
+                                       ? static_cast<std::uint32_t>(console_generation) : 0;
     snapshot_.reinstall_needed = flag(state, "reinstall_needed", false);
     if (s == "stopped") // Discord ended the session for good: say why, not a spinner
     {
@@ -1855,6 +1870,8 @@ void Client::poll_chat()
             Snapshot fresh;
             fresh.connection = snapshot_.connection;
             fresh.reinstall_needed = snapshot_.reinstall_needed;
+            fresh.console_user = snapshot_.console_user;
+            fresh.console_generation = snapshot_.console_generation;
             snapshot_ = std::move(fresh);
             prefetched_ = false;
             events_next_ = -1;
@@ -1961,13 +1978,25 @@ void Client::poll_voice()
             voice.pair_user = text(v["broadcast"], "pair_user");
             voice.pair_since = clamp_num<std::int64_t>(num(v["broadcast"], "pair_since", 0.0), 0);
             voice.rp_use = text(v["broadcast"], "use");
+            voice.broadcast_notice = text(v["broadcast"], "notice");
+            if (v["broadcast"].contains("dummy") && v["broadcast"]["dummy"].is_object())
+            {
+                const json &d = v["broadcast"]["dummy"];
+                voice.rp_dummy.exists = flag(d, "exists", false);
+                voice.rp_dummy.activated = flag(d, "activated", false);
+                voice.rp_dummy.paired = flag(d, "paired", false);
+                voice.rp_dummy.in_use = flag(d, "in_use", false);
+                voice.rp_dummy.active = flag(d, "active", false);
+                voice.rp_dummy.id = text(d, "id");
+            }
             if (v["broadcast"].contains("users") && v["broadcast"]["users"].is_array())
                 for (const json &u : v["broadcast"]["users"])
                     if (u.is_object())
                         voice.rp_users.push_back({text(u, "id"), text(u, "name"), flag(u, "account", false),
                                                   flag(u, "paired", false), flag(u, "on_screen", false),
                                                   text(u, "console"),
-                                                  clamp_num<std::int64_t>(num(u, "since", 0.0), 0)});
+                                                  clamp_num<std::int64_t>(num(u, "since", 0.0), 0),
+                                                  flag(u, "dummy", false)});
         }
         if (v.contains("prefs") && v["prefs"].is_object())
         {
@@ -1975,6 +2004,7 @@ void Client::poll_voice()
             Prefs &prefs = snapshot_.prefs;
             prefs.golive_quality = clamp_num(num(p, "golive_quality", 0.0), 0, 0, 3);
             prefs.golive_method = clamp_num(num(p, "golive_method", 0.0), 0, 0, 1);
+            prefs.golive_h265 = clamp_num(num(p, "golive_h265", 0.0), 0, 0, 1);
             prefs.golive_bitrate = clamp_num(num(p, "golive_bitrate", 0.0), 0, 0, 19);
             prefs.mic_gain = clamp_num(num(p, "mic_gain", 5.0), 5, 0, 10);
             prefs.mic_sensitivity = clamp_num(num(p, "mic_sensitivity", 5.0), 5, 0, 10);

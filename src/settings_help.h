@@ -58,8 +58,19 @@ static const struct SettingHelp kSettingHelp[] = {
      "Resolution and frame rate of your stream. Above 720p 30 fps may need Nitro or a boosted "
      "server. Applies from your next stream."},
     {"golive_bitrate", "Bitrate",
-     "How much data your stream uses. Recommended matches the quality. A higher bitrate gives a "
-     "sharper picture on a fast connection."},
+     "How much data your stream uses. Auto uses about 9 Mbit/s with Nitro, 4 Mbit/s without, due to "
+     "Discord limits. Applies to your next Go Live."},
+    {"golive_method", "Capture method",
+     "Hardware encoder streams directly without pairing. Remote Play connects as the offline-activated "
+     "dcord-live-dummy user while leaving your DualSense untouched; if no paired dummy user is ready, "
+     "Go Live falls back to the hardware encoder."},
+    {"golive_h265", "H.265 (experimental)",
+     "Sharper Remote Play streams at the same bitrate. Viewers need the Discord desktop app, or a "
+     "phone or browser that plays H.265; others see a stream that never loads. Applies from your "
+     "next stream."},
+    {"golive_pairing", "Pairing",
+     "Pairs the console's Remote Play service for Go Live. Offline-activate dcord-live-dummy, reboot "
+     "the PS5, then pair it here to enable Remote Play fallback."},
 
     // Overlay
     {"overlay", "Overlay",

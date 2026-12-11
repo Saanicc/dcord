@@ -23,7 +23,8 @@ typedef struct {
 
 static pref prefs[] = {
     {"golive_quality", 0, 3, 0, 0}, // broadcast.h bc_profile: 720p30, 720p60, 1080p30, 1080p60
-    {"golive_method", 0, 1, 0, 0}, // parked: effective_value forces 0; restore it and broadcast.c to enable Remote Play
+    {"golive_method", 0, 1, 0, 0}, // 0 hardware encoder (default), 1 Remote Play (dummy fallback)
+    {"golive_h265", 0, 1, 0, 0}, // experimental SDR HEVC, Remote Play only
     {"golive_bitrate", 0, 19, 0, 0}, // broadcast.c bitrate_for: 0 recommended, n: n + 1 Mbit/s (wireless)
     {"mic_gain", 0, 10, 5, 5},      // 5 = as captured, 10 = twice
     {"mic_sensitivity", 0, 10, 5, 5}, // 5 = RMS 150, 2 dB more sensitive per step
@@ -218,7 +219,7 @@ void prefs_load(const char *data_dir, int32_t user)
 static int effective_value(const pref *p)
 {
     if (!strcmp(p->key, "overlay") && overlay_preview) return 1;
-    if (!strcmp(p->key, "golive_method") || !strcmp(p->key, "controller_audio")) return 0;
+    if (!strcmp(p->key, "controller_audio")) return 0;
     if ((!strcmp(p->key, "speaker") || !strcmp(p->key, "microphone")) && p->value == 2) return 1;
     return p->value;
 }

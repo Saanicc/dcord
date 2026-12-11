@@ -124,7 +124,7 @@ int notify_quiet_now(void)
 
 #include <cJSON.h>
 
-#include "rp_pair.h"
+#include "console_user.h"
 
 typedef struct {
     char reserved[45];
@@ -197,9 +197,9 @@ void notify_system(const char *context, const char *text, const char *icon)
     snprintf(b, sizeof b, "%s", text);
     cut(t, 120);
     cut(b, 160);
-    const int32_t user = rp_foreground();
-    if (user < 0 || user != owner)
-        return; // the account's console user is not on screen: nobody else sees their messages
+    const int32_t user = owner;
+    if (user < 0 || user != console_effective_user())
+        return; // another real user is active: nobody else sees this account's messages
     if (!send_json) {
         debug_toast(t, b);
         return;

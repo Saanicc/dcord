@@ -19,6 +19,7 @@
 
 #include "app_path.h"
 #include "chat.h"
+#include "console_user.h"
 #include "gateway.h"
 #include "log.h"
 #include "data_paths.h"
@@ -244,7 +245,8 @@ static void *watch_user(void *arg)
     (void)arg;
     for (;;) {
         sleep(2);
-        check_user(rp_foreground());
+        console_user_poll();
+        check_user(console_effective_user());
         web_app_close_tick();
     }
     return NULL;
@@ -471,18 +473,43 @@ int main(void)
     // Started before anyone signed in to the console (elfldr at boot): wait for them, or
     // their sign-in would be read from token-ffffffff. A minute, in case nobody ever shows.
 #ifdef __PROSPERO__
-    for (int i = 0; i < 60 && rp_foreground() < 0; i++)
+    int wait_for_real = 0;
+    console_user_poll();
+    for (int i = 0; i < 60 && console_effective_user() < 0; i++) {
+        if (console_is_dummy(console_foreground_raw())) {
+            wait_for_real = 1;
+            status_note("Switch back to your console user to start Dcord.");
+        }
         sleep(1);
+        console_user_poll();
+    }
 #endif
     BOOT_STEP("console user known");
     pthread_t watcher;
-    if (pthread_create(&watcher, NULL, watch_user, NULL) == 0)
-        pthread_detach(watcher);
+    if (pthread_create(&watcher, NULL, watch_user, NULL) != 0) {
+        LOG("console user: could not start watcher thread");
+        log_flush(500);
+        _exit(1);
+    }
+    pthread_detach(watcher);
     for (;;) {
+        int32_t user = console_effective_user();
+#ifdef __PROSPERO__
+        // A dummy-first boot has no Discord owner. Keep serving the app while
+        // waiting, without migrating a token or preferences into the dummy.
+        while (user < 0 && (wait_for_real || console_is_dummy(console_foreground_raw()))) {
+            wait_for_real = 1;
+            status_note("Switch back to your console user to start Dcord.");
+            sleep(1);
+            user = console_effective_user();
+        }
+        if (wait_for_real) status_note(NULL);
+        wait_for_real = 0;
+#endif
         // Every account switch and fresh sign-in, including a rejected token's retry.
         // Gateway reconnects stay inside gateway_run and keep this generation.
         status_session_begin();
-        use_user(rp_foreground());
+        use_user(user);
         gateway_switch(0);
         int code = GATEWAY_SWITCH;
         if (read_token(token, sizeof token) == 0 || login(token, sizeof token) == 0) {
