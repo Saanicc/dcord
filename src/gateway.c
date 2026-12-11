@@ -396,9 +396,6 @@ static int send_game(gateway *g)
         }
 
         const char *detail = playing_detail();
-        if (!detail || !detail[0])
-            detail = "Playing on jailbroken PS5";
-
         cJSON_AddStringToObject(a, "details", detail);
 
         cJSON_AddItemToArray(acts, a);
