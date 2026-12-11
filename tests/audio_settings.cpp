@@ -492,6 +492,7 @@ int main()
             step(Direction::right); // Stream quality
             step(Direction::down);  // Bitrate
             step(Direction::down);  // Capture method
+            step(Direction::down);  // H.265 (experimental)
             step(Direction::down);  // Pairing
             cross();                // open pairing dialog (focus lands on dummy at index 4)
             assert(screens::SettingsTestAccess::pair_user_at(screen) == 4);
@@ -613,12 +614,20 @@ int main()
     s.voice.rp_dummy = {true, false, false, false, false, "00000200"};
     {
         auto gl = screens::rows_for(3, s, app, "test");
-        assert(gl.size() == 4 && !std::strcmp(gl[2].key, "golive_method") && gl[2].value == "Remote Play");
-        assert(gl[3].title == "Pairing" && gl[3].value == "Needs activation" &&
-               !std::strcmp(gl[3].help_id, "golive_pairing"));
+        assert(gl.size() == 5 && !std::strcmp(gl[2].key, "golive_method") && gl[2].value == "Remote Play");
+        assert(gl[3].title == "H.265 (experimental)" && !std::strcmp(gl[3].key, "golive_h265"));
+        assert(gl[3].desc.empty());
+        const auto *hevc_help = setting_help_entry("golive_h265");
+        assert(hevc_help && std::strstr(hevc_help->text, "desktop Discord") &&
+               std::strstr(hevc_help->text, "refuse") && std::strstr(hevc_help->text, "next stream"));
+        assert(gl[3].kind == screens::Kind::toggle && gl[3].act == screens::Act::pref && !gl[3].on);
+        s.prefs.set("golive_h265", 1);
+        assert(screens::rows_for(3, s, app, "test")[3].on);
+        assert(gl[4].title == "Pairing" && gl[4].value == "Needs activation" &&
+               !std::strcmp(gl[4].help_id, "golive_pairing"));
     }
     s.voice.rp_dummy = {true, true, true, true, false, "00000200"};
-    assert(screens::rows_for(3, s, app, "test")[3].value == "Paired (dummy)");
+    assert(screens::rows_for(3, s, app, "test")[4].value == "Paired (dummy)");
     s.voice.rp_dummy = {};
     s.prefs.golive_method = 0;
     s.prefs.speaker = s.prefs.microphone = 2;

@@ -4,7 +4,7 @@
 //     transport key and the DAVE group (group id rtc_server_id - 1), and asks the
 //     console for a keyframe every three seconds;
 //   - video arrives on the broadcast thread (Remote Play queues it to a sender):
-//     DAVE-encrypt the whole frame, then RTP (H.264 FU-A at 90 kHz, Opus at 48 kHz),
+//     DAVE-encrypt the whole frame, then RTP (H.264/H.265 at 90 kHz, Opus at 48 kHz),
 //     then the transport seal with one nonce counter for both.
 // Everything in conn that both halves touch is guarded by mlock.
 // ponytail: no resume; a dropped stream connection ends the broadcast with an error.
@@ -38,7 +38,9 @@
 #define PT_OPUS 120
 #define PT_H264 101
 #define PT_H264_RTX 102
-#define RTP_MTU VOICE_VIDEO_MTU // largest NAL or FU-A fragment data
+#define PT_H265 103
+#define PT_H265_RTX 104
+#define RTP_MTU VOICE_VIDEO_MTU // largest NAL or FU fragment data
 // The playout-delay header extension the reference clients put on video: with it Discord's
 // stream server drops every video packet (2026-10-28, error 2012 on viewers).
 #define VIDEO_EXT 0
@@ -61,6 +63,9 @@ typedef struct {
     char users[MAX_USERS][IDS];
     int n_users;
     // the media half (mlock)
+    int video_h265, video_pt, video_rtx_pt; // immutable backend codec snapshot
+    int encrypt_error_logged;
+    int64_t last_encrypt_error_ms;
     int media_ok, need_idr; // need_idr: viewers start from a keyframe, so P-frames wait
     uint16_t seq_a, seq_v, seq_rtx;
     uint32_t ts_a, counter;
@@ -104,6 +109,7 @@ static conn *media; // the live connection, for the frame senders (mlock)
 static uint64_t media_id, next_media_id; // unique per published media connection (mlock)
 static uint8_t sps_pps[512];
 static size_t sps_pps_len; // the latest parameter sets (mlock)
+static int sps_pps_h265;
 
 #define VIDEO_QUEUE_CAP 6
 struct queued_video {
@@ -111,6 +117,7 @@ struct queued_video {
     size_t n;
     int64_t arrived_us;
     uint64_t id, seq;
+    int h265;
 };
 // Never nest this lock with mlock: chiaki only copies/enqueues, never waits on sends/DAVE.
 static pthread_mutex_t video_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -121,6 +128,7 @@ static uint64_t video_id, video_seq, video_loss_seq;
 static int video_active;
 static uint8_t video_ps[512];
 static size_t video_ps_len; // parameter-only AUs can arrive before the stream worker exists
+static int video_ps_h265;
 
 static int64_t mono_ms(void)
 {
@@ -261,7 +269,7 @@ cJSON *stream_take_gateway(void)
 // mlock held. RTX shares the nonce space with both original media streams.
 static int send_packet(conn *c, const uint8_t *plain, size_t n)
 {
-    uint8_t out[12 + 8 + RTP_MTU + 2 + 32];
+    uint8_t out[12 + 8 + RTP_MTU + 3 + 32];
     if (c->counter >= 0xFFFF0000u) { // a 32-bit nonce must never repeat (about 24 days of stream)
         c->dropped++;
         c->spent = 1; // serve() ends the stream with a reason
@@ -299,7 +307,7 @@ static void rtx_window(conn *c, int64_t now)
 static void send_rtp(conn *c, int pt, uint32_t ssrc, uint16_t seq, uint32_t ts, int marker, int ext,
                      const uint8_t *p, size_t n)
 {
-    uint8_t plain[12 + 8 + RTP_MTU + 2];
+    uint8_t plain[12 + 8 + RTP_MTU + 3];
     size_t h = 12;
     if (n > sizeof plain - h - 8)
         return;
@@ -316,9 +324,9 @@ static void send_rtp(conn *c, int pt, uint32_t ssrc, uint16_t seq, uint32_t ts, 
     }
     memcpy(plain + h, p, n);
     // Cached before the send: a packet the socket refused left a gap a NACK can still fill.
-    if (pt == PT_H264)
+    if (pt == c->video_pt)
         voice_rtx_store(&c->rtx, seq, ts, marker, p, n);
-    if (send_packet(c, plain, h + n) && pt == PT_H264) {
+    if (send_packet(c, plain, h + n) && pt == c->video_pt) {
         rtx_window(c, mono_ms());
         c->rtx_window_video++;
     }
@@ -372,18 +380,21 @@ static void emit_video(void *user, const uint8_t *payload, size_t len, int marke
         }
     }
     v->in_batch++;
-    send_rtp(v->c, PT_H264, v->c->video_ssrc, v->c->seq_v++, v->ts, marker, VIDEO_EXT, payload, len);
+    send_rtp(v->c, v->c->video_pt, v->c->video_ssrc, v->c->seq_v++, v->ts, marker, VIDEO_EXT, payload, len);
 }
 
-// mlock held (released and retaken between batches). RFC 6184 (h264_packetize): a NAL up to
-// RTP_MTU whole, a larger one as FU-A. Returns 0 if the connection ended meanwhile: then c
+// mlock held (released and retaken between batches). RFC 6184 / 7798: a NAL up to
+// RTP_MTU whole, a larger one fragmented. Returns 0 if the connection ended meanwhile: then c
 // must not be touched.
 static int send_frame_rtp(conn *c, const uint8_t *f, size_t n, uint32_t ts)
 {
     static int64_t next_us; // shared across frames, so back-to-back frames keep the pace (mlock)
     // Start on a batch boundary so a frame's first packets keep the pace too.
     struct video_out v = {c, media_id, ts, PACE_BATCH, 0, next_us};
-    h264_packetize(f, n, RTP_MTU, emit_video, &v);
+    if (c->video_h265)
+        h265_packetize(f, n, RTP_MTU, emit_video, &v);
+    else
+        h264_packetize(f, n, RTP_MTU, emit_video, &v);
     next_us = v.next_us;
     return !v.gone;
 }
@@ -416,8 +427,8 @@ static void retransmit(conn *c, const uint16_t *nacks, size_t n)
             if ((p->last_rtx_ms >= 0 && now - p->last_rtx_ms < 100) ||
                 c->rtx_window_attempts >= c->rtx_window_video / 4)
                 continue;
-            uint8_t plain[14 + RTP_MTU + 2];
-            size_t len = voice_rtx_build(p, PT_H264_RTX, c->rtx_ssrc, c->seq_rtx, plain, sizeof plain);
+            uint8_t plain[14 + RTP_MTU + 3];
+            size_t len = voice_rtx_build(p, c->video_rtx_pt, c->rtx_ssrc, c->seq_rtx, plain, sizeof plain);
             if (!len)
                 continue;
             c->seq_rtx++;
@@ -456,30 +467,55 @@ static int read_rtcp(conn *c)
     return c->rtcp_v.pli + c->rtcp_v.fir != asked;
 }
 
-static void process_video(const uint8_t *au, size_t n, int64_t arrived_us,
+static int nal_type(const uint8_t *nal, size_t len, int h265)
+{
+    return len < (h265 ? 2u : 1u) ? -1 : h265 ? (nal[0] >> 1) & 0x3f : nal[0] & 0x1f;
+}
+
+static int nal_slice(int t, int h265)
+{
+    return h265 ? t >= 0 && t < 32 : t == 1 || t == 5;
+}
+
+static int nal_ps(int t, int h265)
+{
+    return h265 ? t == 32 || t == 33 || t == 34 : t == 7 || t == 8;
+}
+
+static void process_video(const uint8_t *au, size_t n, int h265, int64_t arrived_us,
                           uint64_t expected_id, uint64_t seq, uint64_t loss_seq, unsigned dropped)
 {
-    // Which NAL types the access unit holds; AUDs (9) are left out of what is sent.
+    // Which NAL types the access unit holds; AUDs are left out of what is sent.
     int has_slice = 0, has_idr = 0, has_ps = 0;
     size_t pos = 0, len, nals = 0, payload = 0;
     const uint8_t *nal;
     while ((nal = h264_next_nal(au, n, &pos, &len)) && len) {
-        int t = nal[0] & 0x1f;
+        const int t = nal_type(nal, len, h265);
         nals++;
         payload += len;
-        has_slice |= t == 1 || t == 5;
-        has_idr |= t == 5;
-        has_ps |= t == 7 || t == 8;
+        has_slice |= nal_slice(t, h265);
+        has_idr |= h265 ? t == 19 || t == 20 || t == 21 : t == 5;
+        has_ps |= nal_ps(t, h265);
     }
     pthread_mutex_lock(&mlock);
-    if (has_ps && !has_slice) { // Remote Play sends SPS and PPS as a frame of their own
+    // Invalidate from the running broadcast, never from an old queued frame's tag.
+    const int current_h265 = bc_video_h265();
+    if (sps_pps_h265 != current_h265) {
+        sps_pps_len = 0;
+        sps_pps_h265 = current_h265;
+    }
+    if (h265 != current_h265) {
+        pthread_mutex_unlock(&mlock);
+        return;
+    }
+    if (has_ps && !has_slice) { // Remote Play sends parameter sets as a frame of their own
         if (n <= sizeof sps_pps) {
             memcpy(sps_pps, au, n);
             sps_pps_len = n;
         }
     }
     conn *c = media;
-    if (!c || media_id != expected_id) {
+    if (!c || media_id != expected_id || h265 != c->video_h265) {
         pthread_mutex_unlock(&mlock);
         return;
     }
@@ -493,8 +529,17 @@ static void process_video(const uint8_t *au, size_t n, int64_t arrived_us,
         return;
     }
     c->need_idr = 0;
-    // Viewers who join late need SPS and PPS in front of every IDR.
+    // Late viewers need VPS/SPS/PPS (H.265) or SPS/PPS (H.264) before keys.
     size_t extra = has_idr && !has_ps ? sps_pps_len : 0;
+    size_t extra_nals = 2; // preserve H.264's original DAVE headroom
+    if (h265) {
+        extra_nals = 0;
+        pos = 0;
+        while (h264_next_nal(sps_pps, extra, &pos, &len))
+            extra_nals++;
+        if (extra_nals < 3)
+            extra_nals = 3;
+    }
     // Rebuilt with 4-byte start codes; Remote Play puts 3-byte ones between slices.
     uint8_t *frame = malloc(extra + payload + 4 * nals);
     size_t m = 0;
@@ -503,7 +548,8 @@ static void process_video(const uint8_t *au, size_t n, int64_t arrived_us,
         m = extra;
         pos = 0;
         while ((nal = h264_next_nal(au, n, &pos, &len)) && len) {
-            if ((nal[0] & 0x1f) == 9)
+            const int t = nal_type(nal, len, h265);
+            if (t < 0 || t == (h265 ? 35 : 9))
                 continue;
             static const uint8_t sc[4] = {0, 0, 0, 1};
             memcpy(frame + m, sc, 4);
@@ -516,13 +562,22 @@ static void process_video(const uint8_t *au, size_t n, int64_t arrived_us,
     if (frame && c->dave_version > 0) {
         // libdave's estimate leaves 64 bytes for the trailer, but the trailer lists every
         // NAL's clear range (~4 bytes each) and Remote Play's IDRs carry ~25 slices.
-        size_t cap = daveEncryptorGetMaxCiphertextByteSize(c->enc, DAVE_MEDIA_TYPE_VIDEO, m) + 8 * (nals + 2);
+        size_t cap = daveEncryptorGetMaxCiphertextByteSize(c->enc, DAVE_MEDIA_TYPE_VIDEO, m) + 8 * (nals + extra_nals);
         out = malloc(cap);
         if (!out || daveEncryptorEncrypt(c->enc, DAVE_MEDIA_TYPE_VIDEO, c->video_ssrc, frame, m, out, cap,
                                          &out_len) != DAVE_ENCRYPTOR_RESULT_CODE_SUCCESS) {
             free(out);
             out = NULL;
             c->dropped++;
+            if (h265) {
+                const int64_t now = mono_ms();
+                if (!c->encrypt_error_logged || now - c->last_encrypt_error_ms >= 5000) {
+                    c->encrypt_error_logged = 1;
+                    c->last_encrypt_error_ms = now;
+                    LOG("stream: DAVE %s encrypt failed, %zu NALs (%zu cached parameters), %zu bytes",
+                        "H265", nals + extra_nals, extra_nals, m);
+                }
+            }
         }
     }
     const uint8_t *send_buf = c->dave_version > 0 ? out : frame;
@@ -570,24 +625,34 @@ static void on_video(const uint8_t *au, size_t n, int keyframe)
 {
     (void)keyframe;
     const int64_t arrived_us = mono_us();
+    const int h265 = bc_video_h265();
     if (bc_paced()) { // wireless already owns a sending thread
         pthread_mutex_lock(&mlock);
         const uint64_t id = media_id;
         pthread_mutex_unlock(&mlock);
-        process_video(au, n, arrived_us, id, 0, 0, 0);
+        process_video(au, n, h265, arrived_us, id, 0, 0, 0);
         return;
     }
-    // Remote Play can send its only SPS/PPS before Discord has opened a connection.
+    // Remote Play can send its only parameter sets before Discord opens a connection.
     size_t pos = 0, len;
     const uint8_t *nal;
     int has_ps = 0, has_slice = 0;
     while ((nal = h264_next_nal(au, n, &pos, &len)) && len) {
-        const int type = nal[0] & 0x1f;
-        has_ps |= type == 7 || type == 8;
-        has_slice |= type == 1 || type == 5;
+        const int type = nal_type(nal, len, h265);
+        has_ps |= nal_ps(type, h265);
+        has_slice |= nal_slice(type, h265);
     }
     int lost = 0;
     pthread_mutex_lock(&video_lock);
+    const int current_h265 = bc_video_h265();
+    if (video_ps_h265 != current_h265) {
+        video_ps_len = 0;
+        video_ps_h265 = current_h265;
+    }
+    if (h265 != current_h265) {
+        pthread_mutex_unlock(&video_lock);
+        return;
+    }
     if (has_ps && !has_slice && n <= sizeof video_ps) {
         memcpy(video_ps, au, n);
         video_ps_len = n;
@@ -605,7 +670,7 @@ static void on_video(const uint8_t *au, size_t n, int keyframe)
                 lost = 1;
             }
             video_queue[(video_head + video_count++) % VIDEO_QUEUE_CAP] =
-                (struct queued_video){copy, n, arrived_us, video_id, seq};
+                (struct queued_video){copy, n, arrived_us, video_id, seq, h265};
         } else {
             video_lost(seq);
             lost = 1;
@@ -634,11 +699,12 @@ static void *video_main(void *unused)
         video_dropped = 0;
         uint8_t ps[sizeof video_ps];
         const size_t ps_len = video_ps_len;
+        const int ps_h265 = video_ps_h265;
         memcpy(ps, video_ps, ps_len);
         pthread_mutex_unlock(&video_lock);
         if (ps_len)
-            process_video(ps, ps_len, f.arrived_us, f.id, 0, 0, 0);
-        process_video(f.au, f.n, f.arrived_us, f.id, f.seq, loss, dropped);
+            process_video(ps, ps_len, ps_h265, f.arrived_us, f.id, 0, 0, 0);
+        process_video(f.au, f.n, f.h265, f.arrived_us, f.id, f.seq, loss, dropped);
         free(f.au);
         pthread_mutex_lock(&video_lock);
     }
@@ -802,11 +868,11 @@ static int select_protocol(conn *c, const char *address, uint16_t port)
     cJSON_AddNumberToObject(a, "payload_type", PT_OPUS);
     cJSON_AddItemToArray(codecs, a);
     cJSON *v = cJSON_CreateObject();
-    cJSON_AddStringToObject(v, "name", "H264");
+    cJSON_AddStringToObject(v, "name", c->video_h265 ? "H265" : "H264");
     cJSON_AddStringToObject(v, "type", "video");
     cJSON_AddNumberToObject(v, "priority", 1000);
-    cJSON_AddNumberToObject(v, "payload_type", PT_H264);
-    cJSON_AddNumberToObject(v, "rtx_payload_type", PT_H264_RTX);
+    cJSON_AddNumberToObject(v, "payload_type", c->video_pt);
+    cJSON_AddNumberToObject(v, "rtx_payload_type", c->video_rtx_pt);
     cJSON_AddTrueToObject(v, "encode");
     cJSON_AddTrueToObject(v, "decode");
     cJSON_AddItemToArray(codecs, v);
@@ -933,11 +999,27 @@ static int on_ready(conn *c, cJSON *d)
     return select_protocol(c, address, port) == 0 ? 0 : -1;
 }
 
-static int on_session(conn *c, cJSON *d)
+static int check_video_codec(conn *c, cJSON *d, int opcode)
 {
     const char *video = str(d, "video_codec");
-    if (!video || strcmp(video, "H264") != 0)
-        return fatal(c, "Discord's stream server did not take H.264.");
+    const char *audio = str(d, "audio_codec");
+    LOG("stream: op %d video_codec=%s audio_codec=%s keyframe_interval=%lld",
+        opcode, video ? video : "(missing)", audio ? audio : "(missing)",
+        (long long)num(d, "keyframe_interval"));
+    if ((!video && opcode == 4) || (video && strcmp(video, c->video_h265 ? "H265" : "H264"))) {
+        pthread_mutex_lock(&mlock);
+        c->media_ok = 0; // no media after a mid-session codec change
+        pthread_mutex_unlock(&mlock);
+        return fatal(c, c->video_h265 ? "Discord did not accept H.265; turn it off in Settings."
+                                     : "Discord's stream server did not take H.264.");
+    }
+    return 0;
+}
+
+static int on_session(conn *c, cJSON *d)
+{
+    if (check_video_codec(c, d, 4) != 0)
+        return -2;
     cJSON *k = cJSON_GetObjectItem(d, "secret_key");
     if (cJSON_GetArraySize(k) != 32)
         return fatal(c, "Discord's stream server sent a bad key.");
@@ -948,7 +1030,7 @@ static int on_session(conn *c, cJSON *d)
     c->enc = daveEncryptorCreate();
     if (c->enc) {
         daveEncryptorAssignSsrcToCodec(c->enc, c->audio_ssrc, DAVE_CODEC_OPUS);
-        daveEncryptorAssignSsrcToCodec(c->enc, c->video_ssrc, DAVE_CODEC_H264);
+        daveEncryptorAssignSsrcToCodec(c->enc, c->video_ssrc, c->video_h265 ? DAVE_CODEC_H265 : DAVE_CODEC_H264);
         daveEncryptorSetPassthroughMode(c->enc, false);
     }
     c->t0 = mono_ms();
@@ -961,7 +1043,7 @@ static int on_session(conn *c, cJSON *d)
     pthread_mutex_lock(&video_lock);
     video_id = id;
     pthread_mutex_unlock(&video_lock);
-    LOG("stream: session up, video H264, DAVE version %d", c->dave_version);
+    LOG("stream: session up, video %s, DAVE version %d", c->video_h265 ? "H265" : "H264", c->dave_version);
     // Soundshare speaking, then the video on, before any media.
     if (send_plain(c, voice_json_speaking(2, c->audio_ssrc)) != 0 || video_attributes(c, 1) != 0)
         return -1;
@@ -1106,6 +1188,9 @@ static int on_text(conn *c, const char *json)
         break;
     case 4:
         r = on_session(c, d);
+        break;
+    case 14: // SESSION_UPDATE: encoder cannot switch codecs during a run
+        r = check_video_codec(c, d, 14);
         break;
     case 6:
         c->hb_acked = 1;
@@ -1348,6 +1433,9 @@ static void connect_locked(void)
     if (!c)
         return;
     c->gen = gen;
+    c->video_h265 = bc_video_h265();
+    c->video_pt = c->video_h265 ? PT_H265 : PT_H264;
+    c->video_rtx_pt = c->video_h265 ? PT_H265_RTX : PT_H264_RTX;
     c->udp = -1;
     c->seq_ack = -1;
     copy(c->endpoint, sizeof c->endpoint, endpoint);

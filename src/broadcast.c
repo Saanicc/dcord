@@ -210,6 +210,13 @@ int bc_needs_pairing(void)
 
 // What start/stop/worker share; each backend's run() below uses them.
 static _Atomic int want, running, holding;
+static _Atomic int video_h265; // snapshotted with the actual backend, never changed during run()
+
+int bc_video_h265(void)
+{
+    return running_now ? video_h265 :
+        choose_backend(0, NULL, NULL) == REMOTE_PLAY && prefs_get("golive_h265");
+}
 // bc_start's test-and-set of running, and the worker's way out: two presses on two request
 // threads must not both start a session on the one struct of the Remote Play backend.
 static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -324,12 +331,16 @@ static void event_cb(ChiakiEvent *e, void *user)
         quit = 1;
 }
 
-// One Annex-B access unit. Its first frame carries only SPS and PPS (types 7, 8).
+// One Annex-B access unit; H.265 key pictures use IDR/CRA types 19, 20, 21.
 static int has_idr(const uint8_t *b, size_t n)
 {
-    for (size_t i = 0; i + 3 < n; i++)
-        if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 && ((b[i + 3] & 0x1f) == 5 || (b[i + 3] & 0x1f) == 7))
+    for (size_t i = 0; i + 3 < n; i++) {
+        if (b[i] != 0 || b[i + 1] != 0 || b[i + 2] != 1)
+            continue;
+        const int t = video_h265 ? (b[i + 3] >> 1) & 0x3f : b[i + 3] & 0x1f;
+        if (video_h265 ? (i + 4 < n && (t == 19 || t == 20 || t == 21)) : (t == 5 || t == 7))
             return 1;
+    }
     return 0;
 }
 
@@ -519,13 +530,13 @@ static const char *run_once(int32_t target_uid, int is_dummy, int *retry)
     info.host = "127.0.0.1";
     memcpy(info.regist_key, host.rp_regist_key, sizeof info.regist_key);
     memcpy(info.morning, host.rp_key, sizeof info.morning);
-    // Remote Play's presets stop at 1080p; Discord's viewers need H.264.
+    // Remote Play presets stop at 1080p; HEVC is SDR and experimental.
     chiaki_connect_video_profile_preset(&info.video_profile,
                                         profiles[profile].h == 1080 ? CHIAKI_VIDEO_RESOLUTION_PRESET_1080p
                                                                     : CHIAKI_VIDEO_RESOLUTION_PRESET_720p,
                                         profiles[profile].fps == 60 ? CHIAKI_VIDEO_FPS_PRESET_60
                                                                     : CHIAKI_VIDEO_FPS_PRESET_30);
-    info.video_profile.codec = CHIAKI_CODEC_H264;
+    info.video_profile.codec = video_h265 ? CHIAKI_CODEC_H265 : CHIAKI_CODEC_H264;
     // chiaki's presets (10/15 Mbit/s) outran a viewer's ~4 Mbit/s estimate and turned blocky
     // (console test 2026-12-10): use the same recommended or custom bitrate as wireless.
     info.video_profile.bitrate = (unsigned)(bitrate_for(profile) / 1000); // kbit/s
@@ -717,6 +728,7 @@ static void *worker(void *arg)
             int next_dummy = 0;
             profile = prefs_get("golive_quality");
             backend = choose_backend(1, &next_uid, &next_dummy);
+            video_h265 = backend == REMOTE_PLAY && prefs_get("golive_h265");
             rp_target_uid = next_uid;
             rp_target_dummy = next_dummy;
         }
@@ -787,8 +799,9 @@ int bc_start(void)
     }
     running = 1;
     user_changed = 0;
-    running_now = 1;
     backend = b;
+    video_h265 = b == REMOTE_PLAY && prefs_get("golive_h265");
+    running_now = 1;
     rp_target_uid = rp_user_id;
     rp_target_dummy = dummy;
     profile = prefs_get("golive_quality");

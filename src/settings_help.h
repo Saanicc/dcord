@@ -64,6 +64,9 @@ static const struct SettingHelp kSettingHelp[] = {
      "Hardware encoder streams directly without pairing. Remote Play connects as the offline-activated "
      "dcord-live-dummy user while leaving your DualSense untouched; if no paired dummy user is ready, "
      "Go Live falls back to the hardware encoder."},
+    {"golive_h265", "H.265 (experimental)",
+     "Uses H.265 for Remote Play streams. Viewers need desktop Discord, and Discord may refuse "
+     "H.265. Applies from your next stream."},
     {"golive_pairing", "Pairing",
      "Pairs the console's Remote Play service for Go Live. Offline-activate dcord-live-dummy, reboot "
      "the PS5, then pair it here to enable Remote Play fallback."},

@@ -34,7 +34,7 @@ static _Atomic int32_t fake_dummy_uid = -1, fake_fg_raw = 5, fake_eff_uid = 5, r
 static _Atomic unsigned fallback_logs, rp_used_calls;
 static int usb_probes;
 static int usb_probe(void) { usb_probes++; return usb_on; }
-static int pref_quality, pref_method, pref_bitrate;
+static int pref_quality, pref_method, pref_bitrate, pref_h265;
 static _Atomic unsigned stops_of_stream, alerts;
 static char alert_text[160];
 
@@ -62,6 +62,7 @@ int prefs_get(const char *key)
 {
     return !strcmp(key, "golive_quality")   ? pref_quality
            : !strcmp(key, "golive_method")  ? pref_method
+           : !strcmp(key, "golive_h265")    ? pref_h265
            : !strcmp(key, "golive_bitrate") ? pref_bitrate
                                             : 0;
 }
@@ -1142,6 +1143,7 @@ int main(void)
     assert(!strcmp(bc_state(), "off") && !bc_error()[0]);
     cases++;
 
+    pref_h265 = 1; // H.265 opt-in must never affect wireless capture or fallback.
     // Phase-1 backend choice: hardware encoder is default; Remote Play is allowed only when a
     // paired managed dummy user is selected, without requiring USB or claiming the controller.
     pref_method = 0;
@@ -1151,7 +1153,7 @@ int main(void)
         rp_paired = setup == 2 ? 5 : -1;
         usb_probes = 0;
         bc_set_usb_probe(usb_probe);
-        assert(!bc_needs_pairing() && !strcmp(bc_controller(), "ok"));
+        assert(!bc_needs_pairing() && !bc_video_h265() && !strcmp(bc_controller(), "ok"));
         reset(H_NORMAL);
         assert(bc_start() == 0);
         WAIT(!strcmp(bc_state(), "live"), 5000);
@@ -1171,7 +1173,7 @@ int main(void)
         usb_probes = 0;
         fallback_logs = 0;
         bc_set_usb_probe(usb_probe);
-        assert(!bc_needs_pairing() && !strcmp(bc_controller(), "ok"));
+        assert(!bc_needs_pairing() && !bc_video_h265() && !strcmp(bc_controller(), "ok"));
         reset(H_NORMAL);
         assert(bc_start() == 0);
         WAIT(!strcmp(bc_state(), "live"), 5000);
@@ -1188,7 +1190,7 @@ int main(void)
     usb_probes = 0;
     fallback_logs = 0;
     bc_set_usb_probe(usb_probe);
-    assert(!bc_needs_pairing() && !strcmp(bc_controller(), "ok"));
+    assert(!bc_needs_pairing() && !bc_video_h265() && !strcmp(bc_controller(), "ok"));
     reset(H_NORMAL);
     assert(bc_start() == 0);
     WAIT(!strcmp(bc_state(), "live"), 5000);
@@ -1203,16 +1205,19 @@ int main(void)
     usb_on = 0;
     usb_probes = 0;
     bc_set_usb_probe(usb_probe);
-    assert(!bc_needs_pairing() && !strcmp(bc_controller(), "ok"));
+    assert(!bc_needs_pairing() && !bc_video_h265() && !strcmp(bc_controller(), "ok"));
     reset(H_NORMAL);
     assert(bc_start() == 0);
     WAIT(!strcmp(bc_state(), "live"), 5000);
     pref_method = 1; // Changing pref mid-stream does not switch a running wireless Go Live.
-    assert(!bc_needs_pairing() && !strcmp(bc_controller(), "ok"));
+    assert(!bc_needs_pairing() && !bc_video_h265() && !strcmp(bc_controller(), "ok"));
     assert(bc_start() == 0 && launches == 1);
     bc_stop();
     check_stopped_clean();
     WAIT(bc_needs_pairing(), 2000); // Stopped: next Go Live now sees paired dummy -> Remote Play.
+    assert(bc_video_h265());
+    pref_h265 = 0;
+    assert(!bc_video_h265());
     pref_method = 0;
     reset(H_RECOVER_ERROR);
     WAIT(bc_start() == 0, 2000);

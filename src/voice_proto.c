@@ -384,3 +384,43 @@ void h264_packetize(const uint8_t *au, size_t n, size_t mtu,
         nal = next;
     }
 }
+
+void h265_packetize(const uint8_t *au, size_t n, size_t mtu,
+                    void (*emit)(void *user, const uint8_t *payload, size_t len, int marker), void *user)
+{
+    if (!au || !emit || mtu < 3)
+        return;
+    if (mtu > 1500)
+        mtu = 1500;
+    size_t pos = 0, len;
+    const uint8_t *nal = h264_next_nal(au, n, &pos, &len);
+    uint8_t frag[1500 + 3];
+    while (nal) {
+        const size_t nlen = len;
+        const uint8_t *next;
+        // Invalid short NALs cannot be sent and must not steal the last marker.
+        do {
+            next = h264_next_nal(au, n, &pos, &len);
+        } while (next && len < 2);
+        if (nlen >= 2) {
+            if (nlen <= mtu) {
+                emit(user, nal, nlen, next == NULL);
+            } else {
+                frag[0] = (uint8_t)((nal[0] & 0x81) | (49 << 1));
+                frag[1] = nal[1]; // preserve LayerId and TID
+                for (size_t off = 2; off < nlen;) {
+                    size_t chunk = nlen - off > mtu ? mtu : nlen - off;
+                    // RFC 7798 forbids S and E in the same FU, even just above mtu.
+                    if (off == 2 && chunk == nlen - off)
+                        chunk--;
+                    frag[2] = (uint8_t)((off == 2 ? 0x80 : 0) |
+                        (off + chunk == nlen ? 0x40 : 0) | ((nal[0] >> 1) & 0x3f));
+                    memcpy(frag + 3, nal + off, chunk);
+                    off += chunk;
+                    emit(user, frag, chunk + 3, next == NULL && off == nlen);
+                }
+            }
+        }
+        nal = next;
+    }
+}
