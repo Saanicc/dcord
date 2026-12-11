@@ -52,6 +52,27 @@ static inline int cap_gap_bucket(long long gap_us, long long period_us)
 
 #define CAP_VERSION 1u
 #define CAP_TOKEN_BYTES 16
+#define CAP_HEVC_ERROR "H.265 failed on the hardware encoder; turn it off in Settings"
+
+// Only the measured FW13 full configuration is allowed. Ignore SDK patch bits.
+static inline int cap_hardware_h265(uint32_t firmware)
+{
+    return (firmware & 0xffff0000u) == 0x13000000u;
+}
+
+static inline int cap_video_key(const uint8_t *p, size_t n, int h265)
+{
+    for (size_t i = 0; i + 3 < n; i++) {
+        if (p[i] || p[i + 1] || p[i + 2] != 1) continue;
+        unsigned t = h265 ? (p[i + 3] >> 1) & 63 : p[i + 3] & 31;
+        // Single-layer HEVC: forbidden_zero_bit=0, nuh_layer_id=0,
+        // nuh_temporal_id_plus1 != 0. Never count a malformed IRAP as progress.
+        if (h265 ? (i + 4 < n && !(p[i + 3] & 0x81) &&
+                    !(p[i + 4] & 0xf8) && (p[i + 4] & 7) &&
+                    (t == 19 || t == 20 || t == 21)) : t == 5) return 1;
+    }
+    return 0;
+}
 #define CAP_HEADER_BYTES 8
 #define CAP_MAX_PAYLOAD (2u * 1024u * 1024u)
 
@@ -59,14 +80,15 @@ enum cap_type {
     // helper -> core
     CAP_HELLO = 1,   // u32 version, token[CAP_TOKEN_BYTES]; always first
     CAP_VIDEO = 2,   // one Annex-B access unit; flags & CAP_KEY: it holds an IDR
-    CAP_HEADERS = 3, // the real SPS and PPS (Annex-B, 4-byte start codes); sent before the first IDR and again after a recovery
+    CAP_HEADERS = 3, // the real VPS (HEVC), SPS and PPS (Annex-B, 4-byte start codes); sent before the first IDR and again after a recovery
     CAP_PROFILE = 4, // u32 width, height, fps, output mode: what the encoder actually runs
     CAP_STATE = 5,   // u8 cap_state, then text (no NUL): why, for CAP_ERROR
     // core -> helper
-    CAP_START = 16,    // u32 selector (3 720p, 4 1080p), fps flag (0 30, 1 60), bitrate (bit/s), width, height, fps
+    CAP_START = 16,    // u32 selector (3 720p, 4 1080p), fps flag (0 30, 1 60), bitrate (bit/s), width, height, fps; CAP_START_H265 requests HEVC
     CAP_STOP = 17,     // end the session cleanly, then close
     CAP_KEYFRAME = 18, // request an IDR (the encoder emits them only on request)
 };
+#define CAP_START_H265 1u // CAP_START only; absent means AVC
 #define CAP_KEY 1u
 #define CAP_PAUSED 2u // CAP_STATE(CAP_RECOVERING): intentionally paused (e.g. 120 Hz mode)
 

@@ -501,14 +501,14 @@ static void test_r1_4_golive_and_getters(void)
 
     // 5. Not in a call fails before starting broadcast.
     fake_bc_mode = BC_START_OK;
-    fake_voice_in_call = 0;
+    fake_voice_in_call = fake_voice_wanted = 0;
     fake_bc_starts = 0;
     why = NULL;
     assert(stream_golive(1, &why) == -1);
     assert(why && strcmp(why, "Join a call first.") == 0);
     assert(fake_bc_starts == 0);
     stream_forget_error();
-    fake_voice_in_call = 1;
+    fake_voice_in_call = fake_voice_wanted = 1;
 }
 
 static void test_failed_starts_without_gateway_drain(void)

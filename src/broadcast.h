@@ -36,7 +36,7 @@ const char *bc_state(void); // "off", "starting", "live" or "error"
 const char *bc_error(void); // why it stopped or could not start; "" when none
 // 1 when Go Live would (or does) run as Remote Play, which needs a pairing; 0 for the wireless capture.
 int bc_needs_pairing(void);
-// Fixed for the actual backend run; wireless always uses H.264. Before start: next run.
+// Fixed for the actual backend run; wireless HEVC requires core-detected FW13. Before start: next run.
 int bc_video_h265(void);
 // 1 when a Remote Play session for user with physical foreground fg takes over the USB
 // controller ("mine"). The managed dummy never claims the player's controller.

@@ -229,8 +229,19 @@ static void load_sample(void)
 enum mode { H_NORMAL, H_BAD_TOKEN_FIRST, H_RECOVER, H_PAUSE_120HZ, H_DIES, H_ERROR, H_GARBAGE, H_NONE, H_WRONG_PROFILE, H_DEAF, H_FRAGMENTED, H_COALESCED, H_FLOOD, H_SLOW_HELLO,
             H_SILENT, H_PARTIAL, H_NO_IDR, H_NO_PROGRESS, H_RECOVER_HANG,
             H_EOF_HELLO, H_EOF_PROFILE, H_EOF_HEADERS, H_SHORT_COMMANDS, H_COMMAND_STALL, H_STOP_ERROR, H_STOP_OTHER_ERROR, H_RECOVER_ERROR, H_BUSY_FIRST, H_LAUNCH_DELAY, H_BAD_PROFILE_DIM, H_BAD_PROFILE_FPS,
-            H_BAD_PROFILE_FLAGS, H_BAD_HEADERS_FLAGS, H_BAD_VIDEO_FLAGS, H_BAD_STATE_FLAGS, H_BAD_STATE };
+            H_BAD_PROFILE_FLAGS, H_BAD_HEADERS_FLAGS, H_BAD_VIDEO_FLAGS, H_BAD_STATE_FLAGS, H_BAD_STATE, H_HEVC_ERROR, H_HEVC_BAD_KEY, H_HEVC_ZERO_TEMPORAL, H_HEVC_FORBIDDEN, H_HEVC_LAYER_HIGH, H_HEVC_LAYER_LOW };
 static enum mode mode;
+static uint32_t core_kernel = 0x10200000u, core_sdk;
+static size_t core_sdk_size = sizeof(uint32_t);
+static int core_sdk_rc, core_kernel_calls, core_sdk_calls;
+uint32_t capture_kernel_firmware(void) { core_kernel_calls++; return core_kernel; }
+int capture_sdk_firmware(uint32_t *sdk, size_t *size)
+{
+    assert(*size == sizeof *sdk);
+    core_sdk_calls++;
+    *sdk = core_sdk; *size = core_sdk_size;
+    return core_sdk_rc;
+}
 static _Atomic int key_partly_sent, finish_key;
 static unsigned command_writes;
 static pthread_mutex_t stop_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -273,7 +284,7 @@ static char conn_path[200];
 static _Atomic unsigned launches;
 static struct {
     _Atomic int rejected, started, saw_eof, conn_mode_ok;
-    uint32_t start[6];
+    uint32_t start[7];
     _Atomic unsigned keyframes, keyframes_after_live2, stops;
     uint32_t port;
     char hex[40];
@@ -316,7 +327,15 @@ static void send_profile(int fd, uint32_t w, uint32_t h, uint32_t fps)
 }
 static void send_au(int fd, unsigned i)
 {
-    send_msg(fd, CAP_VIDEO, is_key[i] ? CAP_KEY : 0, sample + offsets[i], (uint32_t)sizes[i]);
+    if (hs.start[6]) {
+        uint8_t au[] = {0, 0, 0, 1, (uint8_t)((19 + (i - 1) % 3) << 1), 1};
+        if (mode == H_HEVC_BAD_KEY) au[4] = 2; // P slice falsely marked as key
+        if (mode == H_HEVC_ZERO_TEMPORAL) au[5] = 0;
+        if (mode == H_HEVC_FORBIDDEN) au[4] |= 0x80;
+        if (mode == H_HEVC_LAYER_HIGH) au[4] |= 1;
+        if (mode == H_HEVC_LAYER_LOW) au[5] |= 8;
+        send_msg(fd, CAP_VIDEO, CAP_KEY, au, sizeof au);
+    } else send_msg(fd, CAP_VIDEO, is_key[i] ? CAP_KEY : 0, sample + offsets[i], (uint32_t)sizes[i]);
 }
 
 static int connect_core(const uint8_t *token)
@@ -377,6 +396,10 @@ static int poll_msg(int fd, int wait_ms, int *eof, uint8_t *body, size_t *len)
         *eof = 1;
         return 0;
     }
+    if (hh.type == CAP_START) {
+        assert(!(hh.flags & ~CAP_START_H265));
+        hs.start[6] = !!(hh.flags & CAP_START_H265);
+    }
     *len = hh.len;
     return hh.type;
 }
@@ -436,6 +459,11 @@ static void *helper_body(void *arg)
     for (int i = 0; i < 6; i++)
         hs.start[i] = cap_get32(body + 4 * i);
     hs.started = 1;
+    if (mode == H_HEVC_ERROR) {
+        assert(hs.start[6] == 1);
+        send_state(fd, CAP_ERROR, CAP_HEVC_ERROR);
+        close(fd); return NULL;
+    }
     if (mode == H_SILENT || mode == H_PARTIAL) {
         if (mode == H_PARTIAL) {
             uint8_t partial[CAP_HEADER_BYTES + 3];
@@ -460,7 +488,10 @@ static void *helper_body(void *arg)
             send_msg(fd, CAP_HEADERS, CAP_KEY, sample, (uint32_t)header_len);
         else if (mode == H_BAD_VIDEO_FLAGS) {
             send_msg(fd, CAP_PROFILE, 0, profile, sizeof profile);
-            send_msg(fd, CAP_HEADERS, 0, sample, (uint32_t)header_len);
+            if (hs.start[6]) {
+                static const uint8_t headers[] = {0,0,0,1,64,1,0,0,0,1,66,1,0,0,0,1,68,1};
+                send_msg(fd, CAP_HEADERS, 0, headers, sizeof headers);
+            } else send_msg(fd, CAP_HEADERS, 0, sample, (uint32_t)header_len);
             send_msg(fd, CAP_VIDEO, CAP_PAUSED, sample + offsets[1], (uint32_t)sizes[1]);
         } else send_msg(fd, CAP_STATE, mode == H_BAD_STATE_FLAGS ? CAP_PAUSED : 0, &state, 1);
         struct pollfd pf = {.fd = fd, .events = POLLIN};
@@ -491,7 +522,10 @@ static void *helper_body(void *arg)
         }
         send_profile(fd, wrong ? 1920 : hs.start[3], wrong ? 1080 : hs.start[4], wrong ? 60 : hs.start[5]);
         if (mode == H_EOF_PROFILE) { close(fd); return NULL; }
-        send_msg(fd, CAP_HEADERS, 0, sample, (uint32_t)header_len);
+        if (hs.start[6]) {
+            static const uint8_t headers[] = {0,0,0,1,64,1,0,0,0,1,66,1,0,0,0,1,68,1};
+            send_msg(fd, CAP_HEADERS, 0, headers, sizeof headers);
+        } else send_msg(fd, CAP_HEADERS, 0, sample, (uint32_t)header_len);
         if (mode == H_EOF_HEADERS) { close(fd); return NULL; }
         send_state(fd, CAP_LIVE, "");
     }
@@ -567,7 +601,10 @@ static void *helper_body(void *arg)
                 usleep(150000);
             }
             send_profile(fd, hs.start[3], hs.start[4], hs.start[5]);
-            send_msg(fd, CAP_HEADERS, 0, sample, (uint32_t)header_len);
+            if (hs.start[6]) {
+                static const uint8_t headers[] = {0,0,0,1,64,1,0,0,0,1,66,1,0,0,0,1,68,1};
+                send_msg(fd, CAP_HEADERS, 0, headers, sizeof headers);
+            } else send_msg(fd, CAP_HEADERS, 0, sample, (uint32_t)header_len);
             send_state(fd, CAP_LIVE, "");
             lives = 2;
             send_au(fd, 1); // the first IDR again
@@ -686,6 +723,7 @@ static void normal_run(int quality, unsigned selector, unsigned flag, unsigned b
     WAIT(!strcmp(bc_state(), "live"), 5000);
     assert(launches == 1 && hs.conn_mode_ok && hs.started);
     expect_start(selector, flag, bitrate, w, h, fps);
+    assert(!hs.start[6]); // AVC keeps original 24-byte START with zero flags.
     int pw, ph, pfps;
     bc_profile(&pw, &ph, &pfps);
     assert((unsigned)pw == w && (unsigned)ph == h && (unsigned)pfps == fps);
@@ -755,6 +793,48 @@ static void *racer_thread(void *arg)
     return NULL;
 }
 
+static void firmware_cases(void)
+{
+    const uint32_t fw[] = {0x13000000u, 0x13000009u, 0x1300ffffu,
+                           0x10200000u, 0x13600000u, 0x14000000u, 0};
+    unsigned before = launches;
+    for (unsigned i = 0; i < sizeof fw / sizeof *fw; i++) {
+        core_kernel = fw[i]; core_sdk = 0;
+        pref_method = 0;
+        core_kernel_calls = core_sdk_calls = 0;
+        pref_h265 = 0;
+        assert(!bc_video_h265() && !core_kernel_calls && !core_sdk_calls);
+        pref_h265 = 1;
+        int expected = i < 3;
+        assert(cap_hardware_h265(fw[i]) == expected);
+        assert(bc_video_h265() == expected);
+        assert(core_kernel_calls == 1 && core_sdk_calls == !fw[i]);
+        pref_method = 1; fake_dummy_uid = -1;
+        assert(!bc_needs_pairing() && bc_video_h265() == expected);
+        fake_dummy_uid = rp_paired = 0x200;
+        core_kernel_calls = core_sdk_calls = 0;
+        assert(bc_needs_pairing() && bc_video_h265());
+        assert(!core_kernel_calls && !core_sdk_calls); // Remote Play ignores core firmware.
+        pref_h265 = 0;
+        assert(!bc_video_h265());
+        fake_dummy_uid = rp_paired = -1;
+    }
+    core_kernel = 0; core_sdk = 0x13000009u;
+    pref_method = 0; pref_h265 = 1;
+    assert(capture_firmware() == core_sdk && bc_video_h265());
+    core_sdk_rc = -1;
+    assert(!capture_firmware() && !bc_video_h265());
+    core_sdk_rc = 0; core_sdk_size = 3;
+    assert(!capture_firmware() && !bc_video_h265());
+    core_sdk_size = 8;
+    assert(!capture_firmware() && !bc_video_h265());
+    core_kernel = 0x10200009u;
+    assert(capture_firmware() == core_kernel && !bc_video_h265()); // Kernel wins.
+    core_sdk_size = sizeof(uint32_t); core_sdk = 0;
+    assert(launches == before && !helpers_alive && access(conn_path, F_OK) != 0);
+    pref_h265 = 0;
+}
+
 static void deadline_cases(void)
 {
     for (int payload = 0; payload < 2; payload++) {
@@ -802,6 +882,7 @@ int main(void)
     capture_set_timeouts(3000, 2500);
     bc_set_sink(&sink);
     int cases = 0;
+    firmware_cases();
     for (enum mode invalid = H_BAD_PROFILE_DIM; invalid <= H_BAD_STATE; invalid++) {
         reset(invalid);
         assert(bc_start() == 0);
@@ -1168,7 +1249,47 @@ int main(void)
     assert(!strcmp(bc_state(), "off") && !bc_error()[0]);
     cases++;
 
-    pref_h265 = 1; // H.265 opt-in must never affect wireless capture or fallback.
+    // Preference-off stays byte identical on FW13; preference-on snapshots HEVC directly.
+    core_kernel = 0x13000009u;
+    pref_h265 = 0; pref_method = 0;
+    normal_run(0, 3, 0, 4000000, 1280, 720, 30);
+    assert(!bc_video_h265());
+    pref_h265 = 1;
+    assert(bc_video_h265());
+    pref_method = 1; fake_dummy_uid = -1;
+    assert(!bc_needs_pairing() && bc_video_h265()); // fallback chooses actual hardware HEVC
+    pref_method = 0;
+    reset(H_NORMAL);
+    assert(!bc_start());
+    WAIT(!strcmp(bc_state(), "live"), 5000);
+    WAIT(count_videos() >= 4, 3000);
+    assert(hs.start[6] == 1 && bc_video_h265());
+    pthread_mutex_lock(&seen_mu);
+    for (unsigned i = 1; i < n_videos; i++) {
+        assert(videos[i].key && videos[i].len == 6);
+        unsigned t = videos[i].first[4] >> 1;
+        assert(t == 19 || t == 20 || t == 21);
+    }
+    pthread_mutex_unlock(&seen_mu);
+    bc_stop(); check_stopped_clean(); cases++;
+    reset(H_HEVC_ERROR);
+    assert(!bc_start());
+    WAIT(!strcmp(bc_state(), "error"), 5000);
+    check_stopped_clean();
+    assert(!strcmp(bc_error(), CAP_HEVC_ERROR) && launches == 1 && hs.start[6] == 1);
+    cases++;
+    for (enum mode malformed = H_HEVC_BAD_KEY; malformed <= H_HEVC_LAYER_LOW; malformed++) {
+        reset(malformed);
+        assert(!bc_start());
+        WAIT(!strcmp(bc_state(), "error"), 5000);
+        check_stopped_clean();
+        assert(count_videos() == 1); // only headers, never false-key picture
+        cases++;
+    }
+    core_kernel = 0x10200000u; pref_h265 = 0;
+    normal_run(0, 3, 0, 4000000, 1280, 720, 30);
+
+    pref_h265 = 1; // Unsupported core firmware keeps wireless capture/fallback on AVC.
     // Phase-1 backend choice: hardware encoder is default; Remote Play is allowed only when a
     // paired managed dummy user is selected, without requiring USB or claiming the controller.
     pref_method = 0;

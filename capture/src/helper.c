@@ -83,11 +83,11 @@ int sceKernelSetProcessName(const char *name); // the SDK's kernel header does n
 
 enum function {
     INITIALIZE, TERMINATE, MODE, OPEN_VIDEO, START, STOP, CLOSE, HEADERS, KEYFRAME, READ_VIDEO,
-    RA_REGISTER, RA_UNREGISTER, RA_REQUEST, RA_LIST, FUNCTION_COUNT
+    RA_REGISTER, RA_UNREGISTER, RA_REQUEST, RA_LIST, READ_VIDEO2, RESERVE_MEMORY, FREE_MEMORY, FUNCTION_COUNT
 };
 static const char *const symbols[FUNCTION_COUNT] = {
     "Initialize", "Terminate", "GetVideoOutMode", "OpenVideo", "Start", "Stop", "Close",
-    "GetNonVclNalUnitStream", "RequestKeyFrame", "ReadVideo", "RA register", "RA unregister", "RA request", "RA list"
+    "GetNonVclNalUnitStream", "RequestKeyFrame", "ReadVideo", "RA register", "RA unregister", "RA request", "RA list", "ReadVideo2", "reserve encoder memory", "free encoder memory"
 };
 
 struct progress { _Atomic int function; _Atomic uint64_t heartbeat_ms; };
@@ -263,7 +263,7 @@ static int net_state(enum cap_state s, const char *text)
     return rc;
 }
 
-struct start_req { uint32_t selector, fps_flag, bitrate, width, height, fps; };
+struct start_req { uint32_t selector, fps_flag, bitrate, width, height, fps, h265; };
 
 // What the core sent, if anything, without waiting. Returns when the socket has nothing more.
 // Only three messages exist and all are tiny; anything else ends the connection.
@@ -281,7 +281,8 @@ static void net_poll(struct start_req *start, int *got_start, int wait_ms)
         for (;;) {
             cap_header h;
             if (inbox_len < CAP_HEADER_BYTES) break;
-            if (cap_parse_header(inbox, &h) || h.flags || h.len > sizeof inbox - CAP_HEADER_BYTES) { net_dead = 1; return; }
+            if (cap_parse_header(inbox, &h) ||
+                (h.flags & ~(h.type == CAP_START ? CAP_START_H265 : 0)) || h.len > sizeof inbox - CAP_HEADER_BYTES) { net_dead = 1; return; }
             if (inbox_len < CAP_HEADER_BYTES + h.len) break;
             const uint8_t *p = inbox + CAP_HEADER_BYTES;
             if (h.type == CAP_STOP && !h.len) stop_requested = 1;
@@ -290,6 +291,7 @@ static void net_poll(struct start_req *start, int *got_start, int wait_ms)
                 start->selector = cap_get32(p), start->fps_flag = cap_get32(p + 4);
                 start->bitrate = cap_get32(p + 8), start->width = cap_get32(p + 12);
                 start->height = cap_get32(p + 16), start->fps = cap_get32(p + 20);
+                start->h265 = !!(h.flags & CAP_START_H265);
                 *got_start = 1;
             } else { net_dead = 1; return; }
             memmove(inbox, inbox + CAP_HEADER_BYTES + h.len, inbox_len - CAP_HEADER_BYTES - h.len);
@@ -403,19 +405,22 @@ static int annexb_ok(const uint8_t *p, size_t n)
 }
 
 // The block carries 64-bit sizes; reject malformed lengths before copying any NAL.
-static int headers_annexb(const uint8_t *h, size_t n, uint8_t *out, size_t cap, size_t *len)
+static int headers_annexb(const uint8_t *h, size_t n, uint8_t *out, size_t cap, size_t *len, int h265)
 {
-    static const size_t order[] = {0x10, 0x98, 0x120};
+    static const size_t orders[][3] = {{0x10, 0x98, 0x120}, {0x120, 0x10, 0x98}};
+    const size_t *order = orders[!!h265];
     size_t used = 0;
     if (n < 0x1a8) return -1;
     for (unsigned i = 0; i < 3; i++) {
         uint64_t count;
         memcpy(&count, h + order[i], sizeof count);
-        if (count > 0x80 || (i < 2 && count < (i ? 2u : 5u)) ||
+        if (count > 0x80 || (!h265 && i < 2 && count < (i ? 2u : 5u)) ||
             (count && (cap < used || count + 4 > cap - used))) return -1;
+        if (h265 && count < 2) return -1;
         if (!count) continue;
         const uint8_t *nal = h + order[i] + 8;
-        if (i < 2 && (nal[0] & 31) != (i ? 8 : 7)) return -1;
+        if (h265 && ((nal[0] & 0x81) || (nal[1] & 0xf8) || !(nal[1] & 7) || (((unsigned)nal[0] >> 1) & 63u) != 32u + i)) return -1;
+        if (!h265 && i < 2 && (nal[0] & 31) != (i ? 8 : 7)) return -1;
         memcpy(out + used, "\0\0\0\1", 4);
         memcpy(out + used + 4, nal, (size_t)count);
         used += (size_t)count + 4;
@@ -457,6 +462,9 @@ struct avcap_api {
     int (*headers)(intptr_t, void *);
     int (*keyframe)(intptr_t);
     int (*read)(intptr_t, void *, size_t, void *, uint32_t);
+    int (*read2)(intptr_t, void *, size_t, void *, uint32_t);
+    int (*reserve_memory)(const void *, void *, void *);
+    int (*free_memory)(void *, void *);
 };
 static struct avcap_api avcap;
 static uint32_t firmware_sdk;
@@ -476,6 +484,8 @@ struct capture {
     uint64_t startup_deadline;
     int cleaning, had_grant, mode_valid;
     int initialized, registered, requested, opened, started, cleanup_failed;
+    int has_memory;
+    uint8_t memory[0x40];
     uint32_t output_mode, final_mode, last_mode;
 };
 struct session_result {
@@ -586,6 +596,10 @@ static int resolve_api(void)
     SYM(start, "sceAvcap2Start"); SYM(stop, "sceAvcap2Stop"); SYM(close, "sceAvcap2Close");
     SYM(headers, "sceAvcap2GetNonVclNalUnitStream"); SYM(keyframe, "sceAvcap2RequestKeyFrame");
     SYM(read, "sceAvcap2ReadVideo");
+    // Optional for AVC: missing HEVC exports fail only an HEVC session.
+    avcap.read2 = (void *)kernel_dynlib_dlsym(-1, av, "sceAvcap2ReadVideo2");
+    avcap.reserve_memory = (void *)kernel_dynlib_resolve(-1, av, "yN0w4tWivqs");
+    avcap.free_memory = (void *)kernel_dynlib_resolve(-1, av, "96UQhNnBlxc");
 #undef SYM
     api_state = 1;
 #else
@@ -632,6 +646,18 @@ static size_t build_config(uint8_t *p, int shift, uint32_t mode, const struct st
     }
     put32(p, (size_t)(0x2a0 + shift), mode); put32(p, (size_t)(0x2a4 + shift), 2);
     put32(p, (size_t)(0x2b0 + shift), 1); p[0x2b4 + shift] = 1;
+    if (r->h265 && cap_hardware_h265(firmware_sdk)) {
+        // FW13 full Remote Play config; HEVC Main, 8-bit SDR. No layout discovery.
+        put32(p, 0x24, 1);
+        put32(p, 0x44, 1); put32(p, 0x48, 1); p[0x58] = 1;
+        put32(p, 0x5c, 9); put64(p, 0x60, 0x18); p[0x68] = 1;
+        put32(p, 0x98, 1); put32(p, 0xd4, 35); put32(p, 0xd8, 0x33);
+        p[0x108] = 1; put32(p, 0x10c, r->selector == 4 ? 0x60000 : 0x40000);
+        p[0x128] = 1; put32(p, 0x12c, 0x19); put64(p, 0x188, 0x10);
+        p[0x190] = 1; put32(p, 0x194, 1);
+        memset(p + 0x220, 0xff, 0x80);
+        put64(p, 0x2b8, 0x10); put32(p, 0x2c0, 1); put32(p, 0x2c4, 0x6e);
+    }
     return (size_t)(0x2e0 + shift);
 }
 
@@ -790,6 +816,8 @@ static void cleanup(struct capture *c)
     if (rc < 0 || (id == RA_UNREGISTER && rc)) { c->cleanup_failed = 1; } c->flag = 0; } } while (0)
     CLEAN(started, STOP, stop, c->video);
     CLEAN(opened, CLOSE, close, c->video);
+    // Reference order: Close -> free Memory Mode1 -> Terminate, even after failures.
+    CLEAN(has_memory, FREE_MEMORY, free_memory, c->memory, c->memory + 0x20);
     if (c->output_mode) {
         uint32_t after = 0;
         if (read_mode(c, &after)) log_line("HDMI mode before=0x%x after=unavailable", c->output_mode);
@@ -821,13 +849,18 @@ static int open_layout(struct capture *c, const struct start_req *req, int pause
                        uint8_t *annexb, size_t *annexb_len, uint32_t *mode)
 {
     int plan[15], count = 0;
-    if (have_winner) plan[count++] = winner.shift;
-    int table = record_shift(firmware_sdk);
-    if (!count || plan[0] != table) plan[count++] = table;
-    for (unsigned i = 0; i < sizeof layout_shifts / sizeof *layout_shifts; i++) {
-        int seen = 0;
-        for (int j = 0; j < count; j++) if (plan[j] == layout_shifts[i]) seen = 1;
-        if (!seen) plan[count++] = layout_shifts[i];
+    if (req->h265) {
+        // Fixed measured FW13 layout. Do not consult the AVC cache or candidate list.
+        plan[count++] = 0;
+    } else {
+        if (have_winner) plan[count++] = winner.shift;
+        int table = record_shift(firmware_sdk);
+        if (!count || plan[0] != table) plan[count++] = table;
+        for (unsigned i = 0; i < sizeof layout_shifts / sizeof *layout_shifts; i++) {
+            int seen = 0;
+            for (int j = 0; j < count; j++) if (plan[j] == layout_shifts[i]) seen = 1;
+            if (!seen) plan[count++] = layout_shifts[i];
+        }
     }
     for (int candidate = 0; candidate < count; candidate++) {
         if (candidate && layout_attempts >= 12) break;
@@ -857,6 +890,21 @@ static int open_layout(struct capture *c, const struct start_req *req, int pause
         log_line("HDMI output mode=0x%x; display settings will not be changed", *mode);
         uint8_t record[RECORD_CAPACITY];
         size_t size = build_config(record, plan[candidate], *mode, req);
+        if (req->h265) {
+            if (!cap_hardware_h265(firmware_sdk) || !avcap.read2 || !avcap.reserve_memory || !avcap.free_memory) {
+                why(CAP_HEVC_ERROR); return -1;
+            }
+            uint8_t request[0x90] = {0};
+            put64(request, 0, sizeof request);
+            memcpy(request + 8, record + 8, 0x28);
+            memcpy(request + 0x30, record + 0x30, 0x58);
+            put64(record, 0x198, 0x50); put32(record, 0x1a0, 1);
+            int rc = AVCALL(RESERVE_MEMORY, reserve_memory, request, record + 0x1a8, record + 0x1c8);
+            if (rc) { why(CAP_HEVC_ERROR); return -1; }
+            memcpy(c->memory, record + 0x1a8, sizeof c->memory);
+            c->has_memory = 1;
+            // Reserve as late as possible. All subsequent exits go through cleanup.
+        }
         int rc = 0, failed_at_start = 0;
         layout_attempts++;
         uint64_t open_begin = now_ms(), busy_until = open_begin + OPEN_BUSY_MS;
@@ -924,7 +972,7 @@ static int open_layout(struct capture *c, const struct start_req *req, int pause
                         if (candidate || (uint32_t)rc == CAPTURE_STUCK) goto next_candidate;
                         why("The encoder gave no picture headers."); return -1;
                     }
-                    if (!headers_annexb(headers, sizeof headers, annexb, 512, annexb_len)) {
+                    if (!headers_annexb(headers, sizeof headers, annexb, 512, annexb_len, req->h265)) {
                         if (!owned() || cancelled()) return -1;
                         if (now_ms() >= c->startup_deadline) {
                             if (candidate) goto no_layout;
@@ -941,6 +989,7 @@ static int open_layout(struct capture *c, const struct start_req *req, int pause
             }
         }
 next_candidate:
+        if (req->h265) { why(CAP_HEVC_ERROR); return -1; }
         if ((uint32_t)rc == CAPTURE_STUCK) {
             log_line("encoder answers 0xffffffff: capture path stuck, only a console restart frees it");
             break;
@@ -1013,9 +1062,12 @@ static enum session_end capture_session(const struct start_req *req,
     size_t annexb_len = 0;
 
     uint32_t mode = 0;
-    if (resolve_api()) { why("Capture could not start."); goto done; }
-    if (open_layout(&c, req, paused, annexb, &annexb_len, &mode)) goto done;
-    if (capture_h264_timing(annexb, &annexb_len, sizeof annexb, req->fps)) {
+    if (resolve_api()) { why(req->h265 ? CAP_HEVC_ERROR : "Capture could not start."); goto done; }
+    if (open_layout(&c, req, paused, annexb, &annexb_len, &mode)) {
+        if (req->h265 && !cancelled()) snprintf(segment.why, sizeof segment.why, "%s", CAP_HEVC_ERROR);
+        goto done;
+    }
+    if (!req->h265 && capture_h264_timing(annexb, &annexb_len, sizeof annexb, req->fps)) {
         why("The encoder gave unsupported picture timing.");
         goto done;
     }
@@ -1088,9 +1140,10 @@ static enum session_end capture_session(const struct start_req *req,
             why("The picture stopped."); goto done;
         }
         if (cancelled() || !owned()) goto done;
-        uint8_t desc[0x70] = {0};
-        put64(desc, 0, sizeof desc);
-        int n = AVCALL(READ_VIDEO, read, c.video, frame + CAP_HEADER_BYTES, FRAME_CAP, desc, 1);
+        uint8_t desc[0x88] = {0};
+        put64(desc, 0, req->h265 ? 0x88 : 0x70);
+        int n = req->h265 ? AVCALL(READ_VIDEO2, read2, c.video, frame + CAP_HEADER_BYTES, FRAME_CAP, desc, 1) :
+                            AVCALL(READ_VIDEO, read, c.video, frame + CAP_HEADER_BYTES, FRAME_CAP, desc, 1);
         if (!owned()) {
             goto done;
         }
@@ -1119,14 +1172,14 @@ static enum session_end capture_session(const struct start_req *req,
         }
         uint8_t *au = frame + CAP_HEADER_BYTES;
         if (!annexb_ok(au, (size_t)n)) { log_line("invalid frame (not Annex-B)"); why("The encoder sent a bad picture."); goto done; }
-        const int idr = has_nal(au, (size_t)n, 5);
+        const int idr = req->h265 ? cap_video_key(au, (size_t)n, 1) : has_nal(au, (size_t)n, 5);
         if (!first_idr && !idr) continue; // wait for the first IDR; nothing earlier is decodable
         if (!first_idr) {
             log_line("first idr: %zu bytes", (size_t)n);
             if (n < 3000) log_line("warning: picture may be black; send this log");
             // A discovered layout is remembered only once it gave a real picture: a wrong record the
             // service happened to accept must not stick to this console.
-            else if (!have_winner || winner.shift != opened_shift) {
+            else if (!req->h265 && (!have_winner || winner.shift != opened_shift)) {
                 cache_save(opened_shift);
                 if (opened_by_discovery)
                     log_line("layout: found shift %+d (record 0x%x) on firmware 0x%08x; please share this log",
@@ -1136,7 +1189,7 @@ static enum session_end capture_session(const struct start_req *req,
             if (net_state(CAP_LIVE, "")) goto done;
         }
         size_t au_len = (size_t)n;
-        if (has_nal(au, au_len, 7) && capture_h264_timing(au, &au_len, FRAME_CAP, req->fps)) {
+        if (!req->h265 && has_nal(au, au_len, 7) && capture_h264_timing(au, &au_len, FRAME_CAP, req->fps)) {
             why("The encoder gave unsupported picture timing."); goto done;
         }
         {   // when each frame came out of the encoder, against the frame period
@@ -1221,7 +1274,6 @@ static int helper_run(void)
 #endif
     firmware_sdk = firmware_select(kernel, sdk, sdk_len, sdk_rc);
     log_line("fw: sdk=0x%08x kernel=0x%08x using=0x%08x", sdk, kernel, firmware_sdk);
-    cache_load();
     layout_attempts = 0;
     if (net_connect()) return helper_finish(1);
     struct start_req req = {0};
@@ -1239,7 +1291,9 @@ static int helper_run(void)
         net_close();
         return helper_finish(1);
     }
+    if (req.h265 && !cap_hardware_h265(firmware_sdk)) { net_state(CAP_ERROR, CAP_HEVC_ERROR); net_close(); return helper_finish(1); }
     if (!firmware_sdk) { net_state(CAP_ERROR, "The console firmware could not be detected."); net_close(); return helper_finish(1); }
+    if (!req.h265) cache_load(); // HEVC never even reads the AVC layout cache.
     log_line("start: %ux%u@%u bitrate=%u", req.width, req.height, req.fps, req.bitrate);
     if (ALLOW_MODE_40)
         log_line("test build: the 120 Hz output mode (0x40) is allowed");
@@ -1314,6 +1368,9 @@ static void *watchdog_run(void *unused)
             log_best_effort("watchdog exiting capture process; stage=%s; encoder cleanup unconfirmed",
                      id > 0 && id <= FUNCTION_COUNT ? symbols[id - 1] : "local work");
             if (atomic_load(&watchdog_stop)) return NULL;
+            // A wedged service call cannot safely be raced by Close/free on this thread.
+            // Graceful cleanup was requested first; hard exit can leave Mode1 memory reserved
+            // until reboot. Reserve only immediately before OpenVideo; free immediately after Close.
             WATCHDOG_EXIT(1);
             return NULL;
         }

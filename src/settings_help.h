@@ -65,7 +65,8 @@ static const struct SettingHelp kSettingHelp[] = {
      "dcord-live-dummy user while leaving your DualSense untouched; if no paired dummy user is ready, "
      "Go Live falls back to the hardware encoder."},
     {"golive_h265", "H.265 (experimental)",
-     "Sharper Remote Play streams at the same bitrate. Viewers need the Discord desktop app, or a "
+     "Sharper streams at the same bitrate. Hardware encoder uses 8-bit SDR H.265 only on firmware 13.00; "
+     "other firmware uses H.264. Viewers need the Discord desktop app, or a "
      "phone or browser that plays H.265; others see a stream that never loads. Applies from your "
      "next stream."},
     {"golive_pairing", "Pairing",

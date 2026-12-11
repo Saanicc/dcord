@@ -25,6 +25,7 @@
 #include <time.h>
 
 #include "capture_bc.h"
+#include "capture_proto.h"
 #include "chat.h"
 #include "console_user.h"
 #include "controller_voice.h"
@@ -221,10 +222,15 @@ int bc_needs_pairing(void)
 static _Atomic int want, running, holding;
 static _Atomic int video_h265; // snapshotted with the actual backend, never changed during run()
 
+static int codec_h265(int b)
+{
+    return prefs_get("golive_h265") && (b == REMOTE_PLAY || cap_hardware_h265(capture_firmware()));
+}
+
 int bc_video_h265(void)
 {
     return running_now ? video_h265 :
-        choose_backend(0, NULL, NULL) == REMOTE_PLAY && prefs_get("golive_h265");
+        codec_h265(choose_backend(0, NULL, NULL));
 }
 // bc_start's test-and-set of running, and the worker's way out: two presses on two request
 // threads must not both start a session on the one struct of the Remote Play backend.
@@ -265,6 +271,7 @@ static const char *run_wireless(void)
                               .height = profiles[profile].h,
                               .fps = profiles[profile].fps,
                               .bitrate = bitrate_for(profile),
+                              .h265 = video_h265,
                               .keep_going = wireless_wanted,
                               .video = wireless_video,
                               .audio = wireless_audio,
@@ -738,7 +745,7 @@ static void *worker(void *arg)
             int next_dummy = 0;
             profile = prefs_get("golive_quality");
             backend = choose_backend(1, &next_uid, &next_dummy);
-            video_h265 = backend == REMOTE_PLAY && prefs_get("golive_h265");
+            video_h265 = codec_h265(backend);
             rp_target_uid = next_uid;
             rp_target_dummy = next_dummy;
         }
@@ -810,7 +817,7 @@ int bc_start(void)
     running = 1;
     user_changed = 0;
     backend = b;
-    video_h265 = b == REMOTE_PLAY && prefs_get("golive_h265");
+    video_h265 = codec_h265(b);
     running_now = 1;
     rp_target_uid = rp_user_id;
     rp_target_dummy = dummy;
