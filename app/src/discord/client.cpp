@@ -2005,6 +2005,7 @@ void Client::poll_voice()
             prefs.golive_quality = clamp_num(num(p, "golive_quality", 0.0), 0, 0, 3);
             prefs.golive_method = clamp_num(num(p, "golive_method", 0.0), 0, 0, 1);
             prefs.golive_h265 = clamp_num(num(p, "golive_h265", 0.0), 0, 0, 1);
+            prefs.golive_rp_hevc = clamp_num(num(p, "golive_rp_hevc", 1.0), 1, 0, 1);
             prefs.golive_bitrate = clamp_num(num(p, "golive_bitrate", 0.0), 0, 0, 19);
             prefs.mic_gain = clamp_num(num(p, "mic_gain", 5.0), 5, 0, 10);
             prefs.mic_sensitivity = clamp_num(num(p, "mic_sensitivity", 5.0), 5, 0, 10);

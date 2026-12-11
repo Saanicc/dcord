@@ -617,6 +617,7 @@ int main()
         auto gl = screens::rows_for(3, s, app, "test");
         assert(gl.size() == 4 && !std::strcmp(gl[2].key, "golive_method") && gl[2].value == "Hardware encoder");
         assert(!std::strcmp(gl[3].key, "golive_h265") && gl[3].kind == screens::Kind::toggle);
+        assert(gl[3].title == "H.265 (experimental)" && !gl[3].on); // encoder H.265 defaults off
         assert(setting_help_entry("golive_method") && setting_help_entry("golive_pairing"));
     }
     s.prefs.golive_method = 1;
@@ -624,7 +625,10 @@ int main()
     {
         auto gl = screens::rows_for(3, s, app, "test");
         assert(gl.size() == 5 && !std::strcmp(gl[2].key, "golive_method") && gl[2].value == "Remote Play");
-        assert(gl[3].title == "H.265 (experimental)" && !std::strcmp(gl[3].key, "golive_h265"));
+        // Remote Play shows its own H.265 switch, on by default.
+        assert(gl[3].title == "H.265" && !std::strcmp(gl[3].key, "golive_rp_hevc") && gl[3].on);
+        assert(setting_help_entry("golive_rp_hevc") &&
+               std::strstr(setting_help_entry("golive_rp_hevc")->text, "Turn it off"));
         assert(gl[3].desc.empty());
         const auto *hevc_help = setting_help_entry("golive_h265");
         assert(hevc_help && std::strstr(hevc_help->text, "Discord desktop app") &&
@@ -632,9 +636,10 @@ int main()
                std::strstr(hevc_help->text, "never loads") && std::strstr(hevc_help->text, "next stream") &&
                std::strstr(hevc_help->text, "8-bit SDR") && std::strstr(hevc_help->text, "13.00") &&
                std::strstr(hevc_help->text, "other firmware uses H.264"));
-        assert(gl[3].kind == screens::Kind::toggle && gl[3].act == screens::Act::pref && !gl[3].on);
-        s.prefs.set("golive_h265", 1);
-        assert(screens::rows_for(3, s, app, "test")[3].on);
+        assert(gl[3].kind == screens::Kind::toggle && gl[3].act == screens::Act::pref);
+        s.prefs.set("golive_rp_hevc", 0);
+        assert(!screens::rows_for(3, s, app, "test")[3].on);
+        s.prefs.set("golive_rp_hevc", 1);
         assert(gl[4].title == "Pairing" && gl[4].value == "Needs activation" &&
                !std::strcmp(gl[4].help_id, "golive_pairing"));
     }
