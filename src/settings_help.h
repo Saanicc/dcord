@@ -58,8 +58,8 @@ static const struct SettingHelp kSettingHelp[] = {
      "Resolution and frame rate of your stream. Above 720p 30 fps may need Nitro or a boosted "
      "server. Applies from your next stream."},
     {"golive_bitrate", "Bitrate",
-     "How much data your stream uses. Recommended matches the quality. A higher bitrate gives a "
-     "sharper picture on a fast connection."},
+     "How much data your stream uses. Auto uses about 9 Mbit/s with Nitro, 4 Mbit/s without, due to "
+     "Discord limits. Applies to your next Go Live."},
     {"golive_method", "Capture method",
      "Hardware encoder streams directly without pairing. Remote Play connects as the offline-activated "
      "dcord-live-dummy user while leaving your DualSense untouched; if no paired dummy user is ready, "

@@ -121,6 +121,31 @@ static void test_zstream(void)
     deflateEnd(&d);
 }
 
+static void test_chat_premium(void)
+{
+    chat_reset();
+    assert(chat_premium_type() == -1);
+    const char *values[] = {"0", "1", "2", "3", "99", "null", "\"2\"", "1.5", "1e30"};
+    const int expected[] = {0, 1, 2, 3, 99, -1, -1, -1, -1};
+    for (unsigned i = 0; i < sizeof values / sizeof *values; i++) {
+        cJSON *ready = cJSON_Parse("{\"user\":{\"id\":\"1\"}}");
+        cJSON *user = cJSON_GetObjectItem(ready, "user");
+        cJSON_AddItemToObject(user, "premium_type", cJSON_Parse(values[i]));
+        chat_dispatch("READY", ready);
+        assert(chat_premium_type() == expected[i]);
+        // A new READY without premium_type must not retain the old subscription.
+        cJSON_DeleteItemFromObject(user, "premium_type");
+        chat_dispatch("READY", ready);
+        assert(chat_premium_type() == -1);
+        cJSON_AddNumberToObject(user, "premium_type", 2);
+        chat_dispatch("READY", ready);
+        assert(chat_premium_type() == 2);
+        chat_reset();
+        assert(chat_premium_type() == -1);
+        cJSON_Delete(ready);
+    }
+}
+
 static void test_chat(void)
 {
     cJSON *ready = cJSON_Parse(
@@ -1941,6 +1966,7 @@ int main(void)
     test_overlay_sink();
     test_account_cleanup_order();
     test_account_reset();
+    test_chat_premium();
     puts("selftest ok");
     return 0;
 }

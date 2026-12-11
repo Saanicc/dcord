@@ -78,6 +78,14 @@ struct SettingsTestAccess
 
 int main()
 {
+    for (int quality = 0; quality < 4; quality++) {
+        const auto row = screens::bitrate_row(quality, 0);
+        assert(row.value == "Auto" && row.level == 0);
+        assert(row.count == (quality < 2 ? 10 : 20));
+        assert(row.desc.find("Recommended") == std::string::npos);
+        const auto manual = screens::bitrate_row(quality, 19);
+        assert(manual.value == (quality < 2 ? "10 Mbit/s" : "20 Mbit/s"));
+    }
     // A request target is short-lived, never inferred from focus or a connected address.
     {
         discord::Bluetooth b;
@@ -618,8 +626,8 @@ int main()
         assert(gl[3].title == "H.265 (experimental)" && !std::strcmp(gl[3].key, "golive_h265"));
         assert(gl[3].desc.empty());
         const auto *hevc_help = setting_help_entry("golive_h265");
-        assert(hevc_help && std::strstr(hevc_help->text, "desktop Discord") &&
-               std::strstr(hevc_help->text, "refuse") && std::strstr(hevc_help->text, "next stream"));
+        assert(hevc_help && std::strstr(hevc_help->text, "Discord desktop app") &&
+               std::strstr(hevc_help->text, "never loads") && std::strstr(hevc_help->text, "next stream"));
         assert(gl[3].kind == screens::Kind::toggle && gl[3].act == screens::Act::pref && !gl[3].on);
         s.prefs.set("golive_h265", 1);
         assert(screens::rows_for(3, s, app, "test")[3].on);

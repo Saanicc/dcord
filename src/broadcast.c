@@ -25,6 +25,7 @@
 #include <time.h>
 
 #include "capture_bc.h"
+#include "chat.h"
 #include "console_user.h"
 #include "controller_voice.h"
 #include "log.h"
@@ -97,18 +98,23 @@ static const struct {
 } profiles[] = {{1280, 720, 30}, {1280, 720, 60}, {1920, 1080, 30}, {1920, 1080, 60}};
 static _Atomic int profile;
 
-// The wireless encoder's bitrate, taken once before it starts (it cannot change mid-stream).
-// Recommended per profile (2026-11-09): chiaki's 10/15 Mbit/s froze a viewer of a Wi-Fi console
-// at 1080p; Discord's own experiments cap 1080p30 at 3.5-5 Mbit/s. prefs golive_bitrate n > 0 is
+// Both encoders take this once at stream start. Auto follows the account's Discord limits.
+// prefs golive_bitrate n > 0 is
 // n + 1 Mbit/s, kept within what stream.c tells Discord (max_bitrate: 10 at 720p, 20 at 1080p).
-// The app's settings (kRecommendedMbps) show the same numbers.
 static const int recommended_mbps[] = {4, 6, 6, 8};
 static int bitrate_for(int prof)
 {
+    static const int nitro_mbps[] = {6, 8, 9, 9};
     const int custom = prefs_get("golive_bitrate");
+    const int premium = chat_premium_type();
+    const int nitro = premium == 1 || premium == 2;
     const int cap = profiles[prof].h >= 1080 ? 20 : 10;
-    const int mbps = custom > 0 ? custom + 1 : recommended_mbps[prof];
-    return (mbps > cap ? cap : mbps) * 1000000;
+    int mbps = custom > 0 ? custom + 1 : nitro ? nitro_mbps[prof] :
+        (recommended_mbps[prof] < 4 ? recommended_mbps[prof] : 4);
+    mbps = mbps > cap ? cap : mbps;
+    LOG("broadcast: bitrate %d bit/s (%s)", mbps * 1000000,
+        custom > 0 ? "manual" : nitro ? "auto Nitro" : "auto no Nitro");
+    return mbps * 1000000;
 }
 
 enum { WIRELESS = 1, REMOTE_PLAY = 2 };
@@ -541,7 +547,7 @@ static const char *run_once(int32_t target_uid, int is_dummy, int *retry)
                                                                     : CHIAKI_VIDEO_FPS_PRESET_30);
     info.video_profile.codec = video_h265 ? CHIAKI_CODEC_H265 : CHIAKI_CODEC_H264;
     // chiaki's presets (10/15 Mbit/s) outran a viewer's ~4 Mbit/s estimate and turned blocky
-    // (console test 2026-12-10): use the same recommended or custom bitrate as wireless.
+    // (console test 2026-12-10): use the same Auto or manual bitrate as wireless.
     info.video_profile.bitrate = (unsigned)(bitrate_for(profile) / 1000); // kbit/s
     info.packet_loss_max = 0.05;
     info.enable_idr_on_fec_failure = true;

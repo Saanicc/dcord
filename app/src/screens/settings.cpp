@@ -81,14 +81,13 @@ constexpr const char *kOverlayOpen[] = {"Hold Options", "Custom buttons"};
 // Prefs::golive_quality. Remote Play streams 1080p at most.
 constexpr const char *kQualities[] = {"720p · 30 fps", "720p · 60 fps", "1080p · 30 fps", "1080p · 60 fps"};
 constexpr const char *kMethods[] = {"Hardware encoder", "Remote Play"};
-// Prefs::golive_bitrate: 0 follows the quality (the core's broadcast.c recommended_mbps), level n
+// Prefs::golive_bitrate: 0 is Auto (Nitro-aware in the core), level n
 // is n + 1 Mbit/s. Custom stops at what the stream tells Discord it may send: 10 Mbit/s at 720p,
 // 20 at 1080p (src/stream.c max_bitrate).
-constexpr const char *kBitrates[] = {"Recommended", "2 Mbit/s",  "3 Mbit/s",  "4 Mbit/s",  "5 Mbit/s",
+constexpr const char *kBitrates[] = {"Auto",        "2 Mbit/s",  "3 Mbit/s",  "4 Mbit/s",  "5 Mbit/s",
                                      "6 Mbit/s",    "7 Mbit/s",  "8 Mbit/s",  "9 Mbit/s",  "10 Mbit/s",
                                      "11 Mbit/s",   "12 Mbit/s", "13 Mbit/s", "14 Mbit/s", "15 Mbit/s",
                                      "16 Mbit/s",   "17 Mbit/s", "18 Mbit/s", "19 Mbit/s", "20 Mbit/s"};
-constexpr int kRecommendedMbps[] = {4, 6, 6, 8}; // per golive_quality, as the core's broadcast.c
 
 Row bitrate_row(int quality, int level)
 {
@@ -97,9 +96,7 @@ Row bitrate_row(int quality, int level)
     Row r{Kind::choice, "Bitrate", "", "", 0};
     r.level = std::clamp(level, 0, count - 1);
     r.value = kBitrates[r.level];
-    const std::string rec = std::to_string(kRecommendedMbps[q]) + " Mbit/s";
-    r.desc = r.level ? "Recommended for this quality: " + rec + ". Lower it if viewers stutter."
-                     : rec + " for this quality. Lower it if viewers stutter.";
+    r.desc = "Auto adjusts for Nitro. Lower it if viewers stutter. Applies to your next Go Live.";
     r.act = Act::pref;
     r.key = "golive_bitrate";
     r.options = kBitrates;

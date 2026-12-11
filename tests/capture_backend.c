@@ -35,6 +35,8 @@ static _Atomic unsigned fallback_logs, rp_used_calls;
 static int usb_probes;
 static int usb_probe(void) { usb_probes++; return usb_on; }
 static int pref_quality, pref_method, pref_bitrate, pref_h265;
+static int premium_type = -1;
+int chat_premium_type(void) { return premium_type; }
 static _Atomic unsigned stops_of_stream, alerts;
 static char alert_text[160];
 
@@ -809,13 +811,36 @@ int main(void)
         cases++;
     }
 
-    // Every profile the prefs offer reaches the encoder as selector/flag/size/fps/bitrate (the
-    // recommended 4, 6, 6 and 8 Mbit/s), and each run delivers the recording exactly. Only 720p30
+    // Every profile reaches the encoder at the non-Nitro Auto limit of 4 Mbit/s.
+    // Each run delivers the recording exactly. Only 720p30
     // and 1080p60 are console-tested; 720p60 and 1080p30 pass through.
     normal_run(0, 3, 0, 4000000, 1280, 720, 30), cases++;
-    normal_run(1, 3, 1, 6000000, 1280, 720, 60), cases++;
-    normal_run(2, 4, 0, 6000000, 1920, 1080, 30), cases++;
-    normal_run(3, 4, 1, 8000000, 1920, 1080, 60), cases++;
+    normal_run(1, 3, 1, 4000000, 1280, 720, 60), cases++;
+    normal_run(2, 4, 0, 4000000, 1920, 1080, 30), cases++;
+    normal_run(3, 4, 1, 4000000, 1920, 1080, 60), cases++;
+    // Getter results: missing/reset (-1), none, Classic, Nitro, Basic, unknown.
+    const int premiums[] = {-1, 0, 1, 2, 3, 99};
+    const unsigned nitro_mbps[] = {6, 8, 9, 9};
+    const int manual_levels[] = {2, 19, 25};
+    for (unsigned p = 0; p < sizeof premiums / sizeof *premiums; p++) {
+        premium_type = premiums[p];
+        for (int q = 0; q < 4; q++) {
+            unsigned w = q < 2 ? 1280 : 1920, h = q < 2 ? 720 : 1080;
+            unsigned fps = q % 2 ? 60 : 30, selector = q < 2 ? 3 : 4;
+            unsigned mbps = premium_type == 1 || premium_type == 2 ? nitro_mbps[q] : 4;
+            pref_bitrate = 0;
+            normal_run(q, selector, q % 2, mbps * 1000000, w, h, fps), cases++;
+            // Manual mapping and caps stay independent of Nitro, for every quality.
+            for (unsigned m = 0; m < sizeof manual_levels / sizeof *manual_levels; m++) {
+                pref_bitrate = manual_levels[m];
+                unsigned cap = q < 2 ? 10 : 20;
+                mbps = (unsigned)pref_bitrate + 1;
+                normal_run(q, selector, q % 2, (mbps < cap ? mbps : cap) * 1000000,
+                           w, h, fps), cases++;
+            }
+        }
+    }
+    premium_type = -1;
     // A custom bitrate (prefs level n: n + 1 Mbit/s), held to what the stream announces to
     // Discord: 10 Mbit/s at 720p, 20 at 1080p.
     pref_bitrate = 2;
