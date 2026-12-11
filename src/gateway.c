@@ -384,6 +384,7 @@ static int send_game(gateway *g)
         cJSON *a = cJSON_CreateObject();
         cJSON_AddNumberToObject(a, "type", 0);
         cJSON_AddStringToObject(a, "name", name);
+        cJSON_AddStringToObject(a, "platform", "ps5");
         cJSON_AddNumberToObject(cJSON_AddObjectToObject(a, "timestamps"), "start", (double)g->since);
         if (PLAYING_APP_ID[0]) // its icon when there is no cover
             cJSON_AddStringToObject(a, "application_id", PLAYING_APP_ID);
